@@ -2,8 +2,8 @@
 __pycache__/
 *.pyc
 .env
-data/
-tools/
+/data/
+/tools/
 web/node_modules/
 web/dist/
 .pytest_cache/
