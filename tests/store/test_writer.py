@@ -79,4 +79,7 @@ def test_timestamps_read_back_as_utc_aware(tmp_path):
     start, end = a.query("SELECT range_start, range_end FROM markets")[0]
     assert start == datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
     assert (end - start).total_seconds() == 900
+    # Yerel saat dilimi donerse an dogru olsa bile serilestirme makineye gore degisir
+    assert start.utcoffset() == timedelta(0)
+    assert start.strftime("%Y-%m-%dT%H:%M:%S%z") == "2026-09-10T12:00:00+0000"
     a.close()

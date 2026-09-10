@@ -33,11 +33,22 @@ def parse_slug(slug: str) -> tuple[str, int, int] | None:
     return asset, _HORIZONS[horizon], epoch
 
 
-def _token_ids(raw) -> list[str]:
-    """clobTokenIds JSON string ya da liste olarak gelebilir."""
+# Gamma outcome sirasi token sirasiyla eslesir: tokens[0] -> Up, tokens[1] -> Down.
+_EXPECTED_OUTCOMES = ["Up", "Down"]
+
+
+def _json_list(raw) -> list | None:
+    """clobTokenIds / outcomes JSON string ya da liste olarak gelebilir.
+
+    Liste disi her sey (ornegin '"ab"') None doner; aksi halde string
+    karakterleri token id sanilir.
+    """
     if isinstance(raw, str):
-        return json.loads(raw)
-    return list(raw or [])
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    return raw if isinstance(raw, list) else None
 
 
 def market_from_event(event: dict) -> Market | None:
@@ -50,14 +61,22 @@ def market_from_event(event: dict) -> Market | None:
     if not markets:
         return None
     inner = markets[0]
+    tokens = _json_list(inner.get("clobTokenIds"))
+    if tokens is None or len(tokens) < 2:
+        log.warning("token id okunamadi: %s", event.get("slug"))
+        return None
+    outcomes = _json_list(inner.get("outcomes"))
+    if outcomes != _EXPECTED_OUTCOMES:
+        # Sira tersse token_up/token_down sessizce ters yazilir ve arsivde bunu
+        # sonradan tespit edecek bir alan yok. Sessiz ters kayit yerine reddet.
+        log.warning("beklenmeyen outcomes %r: %s", outcomes, event.get("slug"))
+        return None
     try:
-        tokens = _token_ids(inner.get("clobTokenIds"))
-    except (json.JSONDecodeError, TypeError):
-        log.warning("token id parse edilemedi: %s", event.get("slug"))
+        start = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        # Ornegin milisaniye epoch'lu slug. Tek bozuk event tum kesfi durdurmamali.
+        log.warning("gecersiz epoch: %s", event.get("slug"))
         return None
-    if len(tokens) < 2:
-        return None
-    start = datetime.fromtimestamp(epoch, tz=timezone.utc)
     return Market(
         market_id=str(inner.get("id") or event.get("slug")),
         slug=event["slug"],

@@ -57,6 +57,56 @@ def test_market_from_event_returns_none_on_bad_slug():
     assert market_from_event({"slug": "nope", "markets": [{}]}) is None
 
 
+def test_market_from_event_returns_none_on_out_of_range_epoch():
+    """Milisaniye epoch'lu slug OSError firlatmali degil, None donmeli."""
+    ev = {
+        "slug": "btc-updown-5m-1789154700000",       # saniye degil milisaniye
+        "markets": [{"id": "m3", "clobTokenIds": '["a", "b"]',
+                     "outcomes": '["Up", "Down"]'}],
+    }
+    assert market_from_event(ev) is None
+
+
+def test_market_from_event_rejects_inverted_outcomes():
+    """Up/Down sirasi tersse token esleme bozulur; sessizce ters yazmak yerine reddet."""
+    ev = {
+        "slug": "btc-updown-15m-1789152300",
+        "markets": [{"id": "m4", "clobTokenIds": '["a", "b"]',
+                     "outcomes": '["Down", "Up"]'}],
+    }
+    assert market_from_event(ev) is None
+
+
+def test_market_from_event_rejects_missing_outcomes():
+    """outcomes yoksa etiketleme dogrulanamaz."""
+    ev = {
+        "slug": "btc-updown-15m-1789152300",
+        "markets": [{"id": "m5", "clobTokenIds": '["a", "b"]'}],
+    }
+    assert market_from_event(ev) is None
+
+
+def test_market_from_event_accepts_outcomes_as_list():
+    """outcomes clobTokenIds gibi liste olarak da gelebilir."""
+    ev = {
+        "slug": "btc-updown-15m-1789152300",
+        "markets": [{"id": "m6", "clobTokenIds": ["a", "b"],
+                     "outcomes": ["Up", "Down"]}],
+    }
+    m = market_from_event(ev)
+    assert m is not None and m.token_up == "a"
+
+
+def test_market_from_event_rejects_non_list_token_ids():
+    """clobTokenIds='"ab"' string karakterlerini token id sanmamali."""
+    ev = {
+        "slug": "btc-updown-15m-1789152300",
+        "markets": [{"id": "m7", "clobTokenIds": '"ab"',
+                     "outcomes": '["Up", "Down"]'}],
+    }
+    assert market_from_event(ev) is None
+
+
 def test_real_fixture_all_parse():
     events = json.loads(FIX.read_text(encoding="utf-8"))
     markets = [market_from_event(e) for e in events]
@@ -108,3 +158,21 @@ async def test_discover_filters_by_config_assets_and_dedupes():
     assert len(set(m.slug for m in markets)) == len(markets)
     assert len(client.calls) == 2               # bos sayfada durur
     assert client.calls[0][1]["User-Agent"] == config.user_agent
+
+
+async def test_discover_survives_one_malformed_event():
+    """Tek bozuk event tum kesif dongusunu oldurmemeli; Gorev 10 arsivi durur."""
+    from polybot.core.config import load_config
+    from polybot.feed.gamma import discover
+
+    events = json.loads(FIX.read_text(encoding="utf-8"))
+    bad = {
+        "slug": "btc-updown-5m-1789154700000",       # milisaniye epoch
+        "markets": [{"id": "bad", "clobTokenIds": '["a", "b"]',
+                     "outcomes": '["Up", "Down"]'}],
+    }
+    client = _FakeClient([[bad] + events, []])
+
+    markets = await discover(client, load_config())
+
+    assert [m.asset for m in markets] == ["xrp", "sol", "eth"]

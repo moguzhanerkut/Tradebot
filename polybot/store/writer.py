@@ -15,6 +15,8 @@ class Archive:
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
         self._con = duckdb.connect(str(data_dir / "polybot.duckdb"))
+        # TIMESTAMPTZ okumalari makinenin yerel saatine cevrilmesin; hep UTC donsun.
+        self._con.execute("SET TimeZone='UTC'")
         for stmt in SCHEMA:
             self._con.execute(stmt)
         self._flush_every = flush_every
