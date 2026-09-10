@@ -1,8 +1,13 @@
 """
-LSTM Predictor — Ağırlaştırılmış Yapay Zeka Motoru
-===================================================
-15 teknik gösterge girdisi ile çalışan derin LSTM mimarisi.
-4 katman, 512 nöron, 1024 dense çıkış.
+LSTM + Ensemble Predictor — Yapay Zeka Motoru v2
+==================================================
+Saniyelik algılama + çoklu model ensemble:
+- LSTM: 60s pencere, 15 gösterge (mevcut eğitilmiş model)
+- LightGBM: 1s pencere, 25 gösterge (hızlı sinyal)
+- Rejim Filtresi: Hurst + GARCH (strateji ağırlıklandırma)
+
+Her saniye fast feature hesaplanır ve LightGBM + rejim çalışır.
+Her 60 saniyede LSTM çıkarım yapılır ve ensemble güncellenir.
 """
 import torch
 import torch.nn as nn
@@ -10,30 +15,34 @@ import asyncio
 import os
 import json
 import logging
+import time
 import ccxt.async_support as ccxt
+from typing import Optional, Dict
 from src.core.redis_client import RedisManager
 from src.models.feature_engineering import FeatureEngineer, NUM_FEATURES
-from src.config import SETTINGS
+from src.models.regime_detector import RegimeDetector, MarketRegime
+from src.models.ensemble_predictor import EnsemblePredictor
+from src.config import SETTINGS, get_regime_config, get_multi_tf_config
 
 
 def setup_logger():
     logger = logging.getLogger("ML_Engine")
     logger.setLevel(logging.INFO)
-    ch = logging.StreamHandler()
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    ch.setFormatter(formatter)
-    logger.addHandler(ch)
+    if not logger.handlers:
+        ch = logging.StreamHandler()
+        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+        ch.setFormatter(formatter)
+        logger.addHandler(ch)
     return logger
 
 
 class LSTMPredictor(nn.Module):
-    def __init__(self, input_size=NUM_FEATURES, hidden_layer_size=512, output_size=1):
+    """4 katmanlı, 512 nöronlu derin LSTM ağı."""
+    
+    def __init__(self, input_size: int = NUM_FEATURES, 
+                 hidden_layer_size: int = 512, 
+                 output_size: int = 1) -> None:
         super().__init__()
-        # Ağırlaştırılmış Mimari:
-        # - Giriş: 15 teknik gösterge (RSI, MACD, Bollinger, EMA, SMA, ROC, Vol)
-        # - 4 Katman LSTM, 512 gizli nöron
-        # - Dropout %20 (aşırı ezberlemeyi engeller)
-        # - Dense: 512 -> 1024 -> 1
         self.lstm = nn.LSTM(input_size, hidden_layer_size, num_layers=4,
                             batch_first=True, dropout=0.2)
         self.fc1 = nn.Linear(hidden_layer_size, 1024)
@@ -41,7 +50,7 @@ class LSTMPredictor(nn.Module):
         self.dropout = nn.Dropout(0.1)
         self.fc2 = nn.Linear(1024, output_size)
 
-    def forward(self, input_seq):
+    def forward(self, input_seq: torch.Tensor) -> torch.Tensor:
         lstm_out, _ = self.lstm(input_seq)
         x = self.fc1(lstm_out[:, -1, :])
         x = self.relu(x)
@@ -51,17 +60,48 @@ class LSTMPredictor(nn.Module):
 
 
 class MLEngine:
-    def __init__(self, logger):
+    """
+    Yapay Zeka Motoru — Saniyelik algılama.
+    Her saniye fast features → LightGBM + rejim
+    Her 60 saniye LSTM inference → ensemble birleşim
+    """
+    
+    def __init__(self, logger) -> None:
         self.logger = logger
         self.running = False
         self.redis_mgr = RedisManager()
-        self.fe = FeatureEngineer(window_size=SETTINGS['model']['feature_window_size'])
-
-        # Cihaz seçimi: CUDA varsa GPU kullan
+        
+        # Konfigürasyon
+        regime_cfg = get_regime_config()
+        tf_cfg = get_multi_tf_config()
+        model_cfg = SETTINGS.get('model', {})
+        
+        # Feature engineering (multi-timeframe)
+        self.fe = FeatureEngineer(window_size=tf_cfg['feature_window_size'])
+        
+        # Rejim detektörü
+        self.regime = RegimeDetector(
+            hurst_window=regime_cfg['hurst_window'],
+            trending_threshold=regime_cfg['hurst_trending_threshold'],
+            mean_revert_threshold=regime_cfg['hurst_mean_revert_threshold'],
+            vol_high_pctile=regime_cfg['volatility_high_percentile'],
+            vol_low_pctile=regime_cfg['volatility_low_percentile'],
+            update_interval=regime_cfg['regime_update_interval'],
+        )
+        
+        # Ensemble predictor
+        ensemble_w = model_cfg.get('ensemble_weights', {})
+        self.ensemble = EnsemblePredictor(
+            lstm_weight=ensemble_w.get('lstm', 0.4),
+            lgbm_weight=ensemble_w.get('lightgbm', 0.35),
+            regime_weight=ensemble_w.get('regime', 0.25),
+        )
+        
+        # Cihaz seçimi
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         self.logger.info(f"PyTorch işlem cihazı: {self.device}")
 
-        # Model: 15 feature girdili ağır LSTM
+        # LSTM model
         self.model = LSTMPredictor(
             input_size=NUM_FEATURES,
             hidden_layer_size=512
@@ -73,7 +113,7 @@ class MLEngine:
                 torch.load('tradebot_model.pth', map_location=self.device)
             )
             self.logger.info(
-                f"Eğitilmiş Yapay Zeka Ağı yüklendi! "
+                f"LSTM Ağırlıkları Yüklendi! "
                 f"(Giriş: {NUM_FEATURES} gösterge, Mimari: 4×512 LSTM)"
             )
         else:
@@ -83,86 +123,129 @@ class MLEngine:
             )
 
         self.model.eval()
+        
+        # Sinyal ayarları
+        self.signal_threshold = model_cfg.get('signal_threshold', 0.003)
+        self.confirmation_count = model_cfg.get('confirmation_count', 2)
+        self.cooldown_seconds = model_cfg.get('cooldown_seconds', 30)
 
-        # İnference sayacı (dashboard'da göstermek için)
+        # Sinyal onaylama ve cooldown
+        self.signal_confirmations: Dict[str, dict] = {}
+        self.trade_cooldowns: Dict[str, float] = {}
+        
+        # LSTM skorları cache (ensemble için)
+        self.lstm_scores: Dict[str, float] = {}
+        
+        # İstatistikler
         self.inference_count = 0
-        # Sinyal onaylama: aynı yönde 2 ardışık sinyal gerekir
-        self.signal_confirmations = {}  # symbol -> {'direction': str, 'count': int}
-        # Cooldown: aynı sembolde 120 saniye bekleme
-        self.trade_cooldowns = {}  # symbol -> last_trade_timestamp
+        self.fast_inference_count = 0
+        self.signal_count = 0
 
-    async def listen_redis(self):
+    async def listen_redis(self) -> None:
+        """Redis'ten gelen piyasa verisini dinler ve işler."""
         await self.redis_mgr.connect()
         pubsub = await self.redis_mgr.subscribe('market_data')
-        self.logger.info("ML motoru Redis 'market_data' kanalını dinlemeye başladı.")
+        self.logger.info(
+            "ML motoru Redis 'market_data' kanalını dinlemeye başladı. "
+            "Saniyelik algılama AKTIF."
+        )
 
         while self.running:
             try:
                 message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=0.1
+                    ignore_subscribe_messages=True, timeout=0.05
                 )
                 if message and message['type'] == 'message':
                     data = json.loads(message['data'])
                     symbol = data.get('s', 'BTCUSDT')
+                    
+                    # === 1. FAST PIPELINE (her tick) ===
+                    fast_features = self.fe.process_fast_data(data)
+                    
+                    if fast_features is not None:
+                        self.fast_inference_count += 1
+                        
+                        # Fiyat al
+                        price = 0.0
+                        if 'bids' in data and data['bids']:
+                            price = (float(data['bids'][0][0]) + float(data['asks'][0][0])) / 2.0
+                        
+                        # Rejim güncelle
+                        if price > 0:
+                            regime = self.regime.detect_regime(symbol, price)
+                            regime_weights = self.regime.get_strategy_weights(regime)
+                        else:
+                            regime_weights = {'momentum': 0.33, 'mean_reversion': 0.33, 'breakout': 0.34}
+                        
+                        # Ensemble tahmin (LSTM skoru cache'ten)
+                        lstm_score = self.lstm_scores.get(symbol, 0.0)
+                        final_score, signal, details = self.ensemble.predict(
+                            symbol, lstm_score, fast_features, regime_weights
+                        )
+                        
+                        # Online eğitim kaydı
+                        if price > 0:
+                            self.ensemble.record_for_training(symbol, price, fast_features)
+                            self.ensemble.update_training(symbol, price)
+                        
+                        # Dashboard için skor yaz
+                        regime_str = self.regime.get_regime(symbol).value[:4]
+                        await self.redis_mgr.hset(
+                            'ml_scores', symbol,
+                            f"{final_score:.6f}|{signal}|{regime_str}"
+                        )
+                        
+                        # Sinyal onaylama ve yayınlama
+                        if signal != "NEUTRAL":
+                            await self._process_signal(symbol, signal, final_score)
+                    
+                    # === 2. LSTM PIPELINE (60s) ===
                     tensor = self.fe.process_new_data(data)
-
                     if tensor is not None:
-                        # GPU'ya gönder ve çıkarım yap
                         tensor = tensor.to(self.device)
                         with torch.no_grad():
                             prediction = self.model(tensor)
-
+                        
                         pred_val = prediction.item()
+                        self.lstm_scores[symbol] = pred_val
                         self.inference_count += 1
-
-                        # Sinyal belirle — eşik 10× yükseltildi (gürültüyü filtreler)
-                        signal = "NEUTRAL"
-                        if pred_val > 0.003:
-                            signal = "LONG"
-                        elif pred_val < -0.003:
-                            signal = "SHORT"
-
-                        # SİNYAL ONAYLAMA: Aynı yönde 2 ardışık sinyal gerekir
-                        if signal != "NEUTRAL":
-                            prev = self.signal_confirmations.get(symbol, {})
-                            if prev.get('direction') == signal:
-                                prev['count'] = prev.get('count', 0) + 1
-                            else:
-                                prev = {'direction': signal, 'count': 1}
-                            self.signal_confirmations[symbol] = prev
-
-                            # 2 ardışık onay + 120 saniye cooldown
-                            import time as _time
-                            now = _time.time()
-                            last_trade_time = self.trade_cooldowns.get(symbol, 0)
-                            
-                            if prev['count'] >= 2 and (now - last_trade_time) >= 120:
-                                sig_data = {
-                                    'symbol': symbol,
-                                    'signal': signal,
-                                    'confidence': pred_val,
-                                    'sender': 'MLEngine'
-                                }
-                                await self.redis_mgr.publish('trading_signals', sig_data)
-                                self.trade_cooldowns[symbol] = now
-                                self.signal_confirmations[symbol] = {'direction': None, 'count': 0}
-                        else:
-                            # NEUTRAL sinyali ardışık sayacı sıfırlar
-                            self.signal_confirmations[symbol] = {'direction': None, 'count': 0}
-
-                        # Dashboard için skoru Redis Hash'e yaz
-                        await self.redis_mgr.redis.hset(
-                            'ml_scores', symbol,
-                            f"{pred_val:.6f}|{signal}"
-                        )
 
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 self.logger.error(f"ML dinleme hatası: {e}")
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.5)
 
-    async def warmup_all_symbols(self):
+    async def _process_signal(self, symbol: str, signal: str, score: float) -> None:
+        """Sinyal onaylama ve cooldown mantığı."""
+        prev = self.signal_confirmations.get(symbol, {})
+        
+        if prev.get('direction') == signal:
+            prev['count'] = prev.get('count', 0) + 1
+        else:
+            prev = {'direction': signal, 'count': 1}
+        self.signal_confirmations[symbol] = prev
+        
+        # N ardışık onay + cooldown kontrolü
+        now = time.time()
+        last_trade_time = self.trade_cooldowns.get(symbol, 0)
+        
+        if prev['count'] >= self.confirmation_count and \
+           (now - last_trade_time) >= self.cooldown_seconds:
+            
+            sig_data = {
+                'symbol': symbol,
+                'signal': signal,
+                'confidence': score,
+                'sender': 'EnsembleEngine',
+                'regime': self.regime.get_regime(symbol).value,
+            }
+            await self.redis_mgr.publish('trading_signals', sig_data)
+            self.trade_cooldowns[symbol] = now
+            self.signal_confirmations[symbol] = {'direction': None, 'count': 0}
+            self.signal_count += 1
+
+    async def warmup_all_symbols(self) -> None:
         """Binance'ten tüm semboller için geçmiş verileri çeker ve modelleri ısıtır."""
         symbols_config = SETTINGS['exchange']['symbols']
         self.logger.info("📡 Borsa piyasa verileri yükleniyor...")
@@ -179,11 +262,9 @@ class MLEngine:
         try:
             markets = await exchange.load_markets()
             
-            # Sadece borsada var olan ve USDT çifti olanları filtrele
-            valid_symbols_map = {} # ccxt_symbol -> api_symbol
+            valid_symbols_map = {}
             for s in symbols_config:
                 normalized = s.replace('USDT', '/USDT') if '/' not in s else s
-                # CCXT Futures formatları: 'BTC/USDT' veya 'BTC/USDT:USDT'
                 candidates = [normalized, normalized + ':USDT']
                 for cand in candidates:
                     if cand in markets:
@@ -204,10 +285,13 @@ class MLEngine:
                         if candles and len(candles) >= 50:
                             prices = [c[4] for c in candles]
                             self.fe.warmup_history(api_sym, prices)
+                            
+                            # Rejim detektörünü de ısıt
+                            for p in prices:
+                                self.regime.detect_regime(api_sym, p)
                         else:
                             self.logger.warning(f"  [{api_sym}] Yetersiz veri.")
-                    except Exception as e:
-                        # Hataları daha sessiz geç, logları kirletme
+                    except Exception:
                         pass
 
             tasks = [fetch_one(ccxt_s, api_s) for ccxt_s, api_s in valid_symbols_map.items()]
@@ -218,32 +302,58 @@ class MLEngine:
         finally:
             try:
                 await exchange.close()
-            except:
+            except Exception:
                 pass
 
-    async def start(self):
+    async def _stats_loop(self) -> None:
+        """Periyodik istatistik raporu."""
+        while self.running:
+            await asyncio.sleep(120)
+            
+            ensemble_status = self.ensemble.get_component_status()
+            regimes = self.regime.get_all_regimes()
+            regime_summary = {}
+            for sym, info in regimes.items():
+                r = info['regime']
+                regime_summary[r] = regime_summary.get(r, 0) + 1
+            
+            lgbm_status = 'Eğitimli' if ensemble_status['lgbm_trained'] else f"Isınıyor ({ensemble_status['lgbm_training_samples']}/{ensemble_status['lgbm_min_required']})"
+            self.logger.info(
+                f"📊 ML İstatistik | "
+                f"LSTM: {self.inference_count} çıkarım | "
+                f"Fast: {self.fast_inference_count} çıkarım | "
+                f"Sinyal: {self.signal_count} | "
+                f"LightGBM: {lgbm_status} | "
+                f"Rejimler: {regime_summary}"
+            )
+
+    async def start(self) -> None:
+        """ML motorunu başlatır."""
         self.running = True
         try:
             await self.warmup_all_symbols()
-            await self.listen_redis()
+            
+            tasks = [
+                asyncio.create_task(self.listen_redis()),
+                asyncio.create_task(self._stats_loop()),
+            ]
+            await asyncio.gather(*tasks)
         except Exception as e:
             self.logger.error(f"MLEngine Hatası: {e}")
         finally:
-            # Shutdown sırasında 'no running event loop' hatasını yut
             try:
                 await self.redis_mgr.close()
-            except RuntimeError:
-                pass
             except Exception:
                 pass
 
 
-def run_ml_engine():
-    """Multiprocessing için ML fonksiyonu"""
+def run_ml_engine() -> None:
+    """Multiprocessing için ML fonksiyonu."""
     logger = setup_logger()
     logger.info(
         f"ML Predictor başlatılıyor — "
-        f"{NUM_FEATURES} Teknik Gösterge × 4-Katmanlı 512-Nöron Ağır LSTM"
+        f"Ensemble: LSTM + LightGBM + Rejim Filtresi | "
+        f"Saniyelik algılama AKTIF"
     )
 
     engine = MLEngine(logger)

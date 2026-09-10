@@ -1,164 +1,123 @@
-arbitrage:
-  correlation_threshold: 0.85
-  min_spread_bps: 10
 exchange:
   id: binance
+  testnet: true
   symbols:
   - BTC/USDT
-  - NIGHT/USDT
   - ETH/USDT
   - SOL/USDT
   - XRP/USDT
-  - XAUT/USDT
-  - BCH/USDT
   - BNB/USDT
-  - TRX/USDT
-  - TAO/USDT
   - DOGE/USDT
   - ADA/USDT
-  - SUI/USDT
-  - ZEC/USDT
-  - STO/USDT
-  - SENT/USDT
-  - PEPE/USDT
+  - AVAX/USDT
+  - DOT/USDT
   - LINK/USDT
-  - FET/USDT
-  - KAT/USDT
-  - NOM/USDT
-  - KITE/USDT
-  - WLD/USDT
+  - SUI/USDT
   - NEAR/USDT
   - LTC/USDT
-  - AVAX/USDT
-  - CHZ/USDT
-  - ANKR/USDT
-  - BARD/USDT
-  - C/USDT
-  - U/USDT
-  - CFG/USDT
-  - 币安人生/USDT
-  - ENA/USDT
-  - FIL/USDT
-  - TRUMP/USDT
-  - ONDO/USDT
-  - ENJ/USDT
-  - ASTER/USDT
-  - ONT/USDT
-  - SIGN/USDT
-  - GIGGLE/USDT
-  - XLM/USDT
-  - AAVE/USDT
-  - DOT/USDT
-  - XUSD/USDT
-  - ZBT/USDT
-  - UNI/USDT
-  - HEMI/USDT
-  - PUMP/USDT
-  - STEEM/USDT
-  - WLFI/USDT
-  - VANA/USDT
-  - PENGU/USDT
-  - TON/USDT
-  - ROBO/USDT
-  - THE/USDT
+  - PEPE/USDT
+  - WLD/USDT
+  - FET/USDT
+  - TRX/USDT
   - HBAR/USDT
-  - RLUSD/USDT
-  - HUMA/USDT
-  - ICP/USDT
-  - SEI/USDT
-  - OPN/USDT
-  - ARB/USDT
-  - SHIB/USDT
-  - XPL/USDT
-  - BONK/USDT
+  - TON/USDT
+  - INJ/USDT
   - RENDER/USDT
   - APT/USDT
-  - POL/USDT
-  - VIRTUAL/USDT
-  - BFUSD/USDT
-  - CFX/USDT
-  - BANANAS31/USDT
-  - CRV/USDT
-  - SANTOS/USDT
-  - LA/USDT
-  - BANANA/USDT
-  - BIFI/USDT
-  - GUN/USDT
-  - RDNT/USDT
   - OP/USDT
-  - D/USDT
-  - LDO/USDT
-  - ETHFI/USDT
-  - CAKE/USDT
-  - PIXEL/USDT
-  - SOPH/USDT
-  - SAHARA/USDT
-  - WBTC/USDT
-  - WIF/USDT
-  - ZRO/USDT
-  - OG/USDT
-  - OGN/USDT
-  - DASH/USDT
-  - EIGEN/USDT
-  - TIA/USDT
-  - RNDR/USDT
-  - ZK/USDT
-  - JST/USDT
-  - PROVE/USDT
-  - COCOS/USDT
-  - PARTI/USDT
-  - MAGIC/USDT
-  - POLY/USDT
-  - ZAMA/USDT
+  - ARB/USDT
+  - FIL/USDT
+  - ICP/USDT
+  - SEI/USDT
+  - UNI/USDT
+  - AAVE/USDT
   - ETC/USDT
-  - DYDX/USDT
-  - A2Z/USDT
-  - LINEA/USDT
-  - CETUS/USDT
-  - STG/USDT
-  - RVN/USDT
-  - ENSO/USDT
-  - CATI/USDT
-  - FTM/USDT
-  - RESOLV/USDT
-  - GAL/USDT
-  - INJ/USDT
-  - DEGO/USDT
-  - COS/USDT
-  - AR/USDT
-  - DIA/USDT
-  - SOLV/USDT
-  - MANTRA/USDT
-  - KNC/USDT
-  - SKY/USDT
-  - USDE/USDT
-  - AXS/USDT
-  - PENDLE/USDT
-  - VET/USDT
-  - ARKM/USDT
-  - FLOKI/USDT
-  - OMNI/USDT
-  - LUMIA/USDT
-  - TOMO/USDT
-  - FLOW/USDT
-  - MATIC/USDT
-  - SAND/USDT
-  - GALA/USDT
-  - QNT/USDT
-  - W/USDT
-  - DEXE/USDT
-  testnet: true
+
+# ============== WebSocket Ayarları ==============
+websocket:
+  heartbeat_interval: 20          # Ping aralığı (saniye)
+  reconnect_base_delay: 1.0       # Exponential backoff başlangıç (saniye)
+  reconnect_max_delay: 60.0       # Maksimum bekleme (saniye)
+  stale_data_timeout: 30          # Bayat veri eşiği (saniye)
+  max_streams_per_connection: 50  # Bağlantı başına max stream sayısı
+  connection_timeout: 15          # Bağlantı zaman aşımı (saniye)
+
+# ============== Multi-Timeframe Ayarları ==============
+multi_timeframe:
+  fast_sample_interval: 1         # 1 saniye — saniyelik algılama
+  medium_sample_interval: 5       # 5 saniye
+  slow_sample_interval: 15        # 15 saniye
+  lstm_sample_interval: 60        # 1 dakika (mevcut LSTM uyumu)
+  feature_window_size: 60         # Pencere boyutu
+  warmup_size: 50                 # Isınma periyodu
+
+# ============== Emir İletim Ayarları ==============
 execution:
   mode: paper
   paper:
     fee_pct: 0.001
     initial_balance: 1000.0
     max_margin_per_trade: 10.0
+
+# ============== Model Ayarları ==============
 model:
   batch_size: 16
   feature_window_size: 60
+  ensemble_weights:
+    lstm: 0.45
+    lightgbm: 0.35
+    regime: 0.20
+  signal_threshold: 0.003
+  confirmation_count: 3           # 3 ardışık saniye teyidi ile ani iğne/gürültü filtreleme
+  cooldown_seconds: 120           # Sembol başına 2 dakika bekleme (over-trading engelleme)
+
+# ============== Risk Yönetimi ==============
 risk_management:
+  max_leverage: 10
+  max_open_positions: 10          # Eş zamanlı en fazla 10 yüksek güvenli pozisyon
   daily_drawdown_limit_pct: 5.0
+  hourly_loss_limit_pct: 2.0
   kill_switch_enabled: true
-  max_leverage: 20
-  max_open_positions: 100
+  max_correlation: 0.85
+  kelly_fraction: 0.20
+  atr_risk_multiplier: 1.5
+  spread_filter_multiplier: 2.5
+  max_slippage_bps: 30
+
+# ============== Çıkış Stratejisi ==============
+exit_strategy:
+  tp1_pct: 1.8                    # İlk kâr alma seviyesi
+  tp1_close_ratio: 0.50           # %50 kâr al
+  tp2_pct: 3.5                    # İkinci kâr alma seviyesi
+  tp2_close_ratio: 0.30           # %30 kâr al
+  tp3_trailing: true              # Kalan %20 trendi Chandelier ATR ile sürer
+  tp3_close_ratio: 0.20
+  trailing_atr_multiplier: 2.0
+  stop_loss_atr_multiplier: 1.4
+  breakeven_trigger_pct: 0.75     # %0.75 kâra ulaşınca SL komisyon dahil başabaşa taşınır
+
+# ============== Piyasa Rejim Filtresi ==============
+regime_filter:
+  hurst_window: 100
+  hurst_trending_threshold: 0.55
+  hurst_mean_revert_threshold: 0.45
+  garch_window: 252
+  volatility_high_percentile: 80
+  volatility_low_percentile: 20
+  regime_update_interval: 60
+
+# ============== Arbitraj Ayarları ==============
+arbitrage:
+  correlation_threshold: 0.85
+  min_spread_bps: 10
+  cointegration_pvalue: 0.05
+  zscore_entry: 2.0
+  zscore_exit: 0.5
+
+# ============== Smart Order Routing ==============
+smart_routing:
+  use_post_only: true
+  twap_slices: 5
+  twap_interval_seconds: 10
+  iceberg_visible_pct: 0.20
+  max_retry_attempts: 3
