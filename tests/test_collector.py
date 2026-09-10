@@ -193,6 +193,7 @@ async def test_book_message_updates_memory_but_never_writes_to_archive(tmp_path)
     tamponluyor, yazsak da sayac sifir gorunurdu."""
     archive = Archive(tmp_path)
     c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({TOKEN_UP})     # abonelik yalnizca izlenen token'a acilir
 
     c.handle_book_message(BOOK_UP)
 
@@ -241,6 +242,7 @@ async def test_price_change_without_snapshot_creates_no_book(tmp_path):
 async def test_sample_books_loop_writes_rows(tmp_path):
     archive = Archive(tmp_path)
     c = Collector(_config(tmp_path, book_sample_hz=200.0), archive)
+    c._set_tracked_tokens({TOKEN_UP})
     c.handle_book_message(BOOK_UP)
     sampled = asyncio.Event()
     _spy(archive, "write_book", sampled)
@@ -258,9 +260,12 @@ async def test_sample_books_loop_writes_rows(tmp_path):
 def test_empty_books_are_not_sampled(tmp_path):
     archive = Archive(tmp_path)
     c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"bos_token"})
     c.book_store.books["bos_token"] = OrderBook("bos_token")
 
     c.sample_books_once()
+
+    assert "bos_token" in c.book_store.books   # izleniyor: dusurulmedi, atlandi
 
     archive.flush()
     assert archive.query("SELECT count(*) FROM books")[0][0] == 0
@@ -330,7 +335,7 @@ def test_repeated_sink_failures_escalate_and_name_the_consequence(tmp_path, capl
         for _ in range(collector.SINK_FAILURE_ALERT_EVERY):
             c.handle_price(tick)
 
-    assert c.sink_failures == collector.SINK_FAILURE_ALERT_EVERY
+    assert c.sink_failures["price"] == collector.SINK_FAILURE_ALERT_EVERY
     # Her arizada log basilmaz; esikte yukseltilir.
     assert len(caplog.records) < collector.SINK_FAILURE_ALERT_EVERY
     escalated = [r for r in caplog.records
@@ -352,11 +357,11 @@ def test_sink_recovery_resets_the_failure_count(tmp_path):
     tick = PriceTick(datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc),
                      "polymarket_rtds", "btcusdt", 1.0)
     c.handle_price(tick)
-    assert c.sink_failures == 1
+    assert c.sink_failures["price"] == 1
 
     archive.write_price = real
     c.handle_price(tick)
-    assert c.sink_failures == 0
+    assert c.sink_failures.get("price", 0) == 0
     archive.close()
 
 
@@ -647,4 +652,158 @@ async def test_clob_supervisor_restarts_a_stream_that_died_on_its_own(
     await _cancel(task)
 
     assert starts == [["a"], ["a"]]
+    archive.close()
+
+
+# --- duzeltme turu 1 ------------------------------------------------------
+
+async def test_books_stop_being_archived_once_discovery_goes_to_zero(
+        monkeypatch, tmp_path):
+    """C3 senaryosunun ta kendisi: kesif kalici olarak sifir market donerse
+    (outcomes etiketleri degisti) marketler suresi dolup dusuyor ama abonelik
+    ayakta kaliyordu. Donmus defterler TAZE ts ile 1 Hz'de sonsuza kadar
+    yazilirsa arsiv bayat veriyi canli veri diye kaydeder."""
+    base = collector.utc_now()
+    live = _market(slug="btc-updown-5m-1", up="up1", down="down1", start=base)
+    stub = _StubDiscover([live], [])          # once bir market, sonra hep bos
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    await c.run_discovery_once()
+    c.handle_book_message({**BOOK_UP, "asset_id": "up1"})
+    assert c.sample_books_once() == 1                  # market canli
+
+    # Saat ilerledi: market bitti ve kesif artik hicbir sey dondurmuyor.
+    monkeypatch.setattr(collector, "utc_now", lambda: base + timedelta(hours=1))
+    await c.run_discovery_once()
+
+    assert c.tracked_tokens == set()
+    assert c.sample_books_once() == 0
+    assert "up1" not in c.book_store.books
+    archive.flush()
+    rows = archive.query("SELECT count(*) FROM books")[0][0]
+    for _ in range(3):                                 # kadans donmeye devam etsin
+        c.sample_books_once()
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM books")[0][0] == rows
+    archive.close()
+
+
+async def test_expiry_is_applied_even_when_discovery_raises(monkeypatch, tmp_path):
+    """Kesif istisna atarsa _refresh_tracked_tokens hic calismaz ve suresi
+    dolmus marketler sonsuza kadar izlenir; bayat arsivin ikinci yolu budur."""
+    base = collector.utc_now()
+    live = _market(slug="btc-updown-5m-1", up="up1", down="down1", start=base)
+    stub = _StubDiscover([live], RuntimeError("gamma patladi"))
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    await c.run_discovery_once()
+    assert c.tracked_tokens == {"up1", "down1"}
+
+    monkeypatch.setattr(collector, "utc_now", lambda: base + timedelta(hours=1))
+    try:
+        await c.run_discovery_once()
+    except RuntimeError:
+        pass
+
+    assert c.tracked_tokens == set()
+    archive.close()
+
+
+# --- duzeltme turu 3: guard'in gercek tuketicisi -------------------------
+
+class _FakeGuard:
+    """is_healthy() cagrilarini sayar; testin sabit sleep'siz beklemesini saglar."""
+
+    def __init__(self, healthy=True, checks_needed=3):
+        self.healthy = healthy
+        self.checks = 0
+        self._needed = checks_needed
+        self.checked = asyncio.Event()
+
+    def is_healthy(self) -> bool:
+        self.checks += 1
+        if self.checks >= self._needed:
+            self.checked.set()
+        return self.healthy
+
+
+async def test_discovery_is_skipped_while_the_connection_is_unhealthy(
+        monkeypatch, tmp_path, caplog):
+    """Olu bir baglantidan Gamma'yi dovmek anlamsiz; guard'in durumu da
+    loglardan gorunmeli."""
+    stub = _StubDiscover([_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+    archive = Archive(tmp_path)
+    guard = _FakeGuard(healthy=False)
+    c = Collector(_config(tmp_path), archive, guard)
+    discovered = asyncio.Event()
+    _spy(archive, "write_market", discovered)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        task = asyncio.create_task(c._discovery_loop())
+        await asyncio.wait_for(guard.checked.wait(), timeout=2)
+        assert stub.calls == 0, "bozuk baglantida kesif denenmemeli"
+
+        guard.healthy = True
+        await asyncio.wait_for(discovered.wait(), timeout=2)
+        await _cancel(task)
+
+    assert stub.calls >= 1
+    # Gecisler loglanir, her turda degil: tur basina log saniyede bir satir
+    # olurdu ve gercek gecis kaybolurdu.
+    unhealthy = [r for r in caplog.records if "kesif duraklatildi" in r.getMessage()]
+    healthy = [r for r in caplog.records if "kesif suruyor" in r.getMessage()]
+    assert len(unhealthy) == 1
+    assert len(healthy) == 1
+
+
+async def test_discovery_runs_without_a_guard(monkeypatch, tmp_path):
+    """guard=None (testler ve arac scriptleri) kesfi durdurmamali."""
+    stub = _StubDiscover([_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive, guard=None)
+    discovered = asyncio.Event()
+    _spy(archive, "write_market", discovered)
+
+    task = asyncio.create_task(c._discovery_loop())
+    await asyncio.wait_for(discovered.wait(), timeout=2)
+    await _cancel(task)
+    archive.close()
+
+
+# --- duzeltme turu 4: sink basina sayac ----------------------------------
+
+async def test_one_failing_sink_escalates_even_while_others_succeed(
+        monkeypatch, tmp_path, caplog):
+    """write_market tamponsuz calisir: sayac genel-ardisik oldugunda araya
+    giren basarili bir fiyat yazimi onu sifirliyor ve C4 ERROR'u hic
+    atesledigi olmuyordu."""
+    monkeypatch.setattr(collector.gamma, "discover", _StubDiscover([_market()]))
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    tick = PriceTick(collector.utc_now(), "polymarket_rtds", "btcusdt", 1.0)
+
+    def boom(_m):
+        raise OSError("disk dolu")
+
+    archive.write_market = boom
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        for _ in range(collector.SINK_FAILURE_ALERT_EVERY):
+            await c.run_discovery_once()
+            c.handle_price(tick)          # basarili yazim baskasini sifirlamaz
+
+    assert c.sink_failures["market"] == collector.SINK_FAILURE_ALERT_EVERY
+    assert c.sink_failures.get("price", 0) == 0
+    escalated = [r for r in caplog.records
+                 if r.levelno >= logging.ERROR and "market" in r.getMessage()
+                 and str(collector.SINK_FAILURE_ALERT_EVERY) in r.getMessage()]
+    assert escalated, "basarisiz sink icin C4 ERROR'u atesleme"
     archive.close()

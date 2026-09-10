@@ -99,43 +99,51 @@ class Collector:
         self.markets: dict[str, Market] = {}
         # Arka arkaya sifir market donen kesif turu sayisi (C3).
         self.empty_discovery_cycles = 0
-        # Arka arkaya basarisiz arsiv yazimi sayisi (C4).
-        self.sink_failures = 0
+        # Sink basina ardisik basarisiz arsiv yazimi sayisi (C4).
+        self.sink_failures: dict[str, int] = {}
         self.clob_restarts = 0
+        # None = guard'a hic bakilmadi; gecis loglari icin.
+        self._connection_healthy: bool | None = None
         self._tokens_changed = asyncio.Event()
 
     # --- arsiv erisimi ---------------------------------------------------
 
-    def _write(self, what: str, fn, *args) -> bool:
-        """Arsive yazar; ardisik arizalari sayar ve esikte yukseltir.
+    def _write(self, sink: str, fn, *args) -> bool:
+        """Arsive yazar; ardisik arizalari SINK BASINA sayar ve esikte yukseltir.
 
         Kalici bir sink arizasi (dolu disk, kapali DB kolu) gelen HER kaydi
         kaybettirir. Her seferinde traceback basmak bunu siradan gurultuye
         cevirirdi; ilk ariza tam izle, sonrakiler seyreltilerek ve esikte
         sonucu adiyla anan bir ERROR ile loglanir.
+
+        Sayac neden sink basina: `write_market` tamponsuz calisir, yani yalnizca
+        o INSERT bozulursa tur basina bir ariza olusur; genel-ardisik bir sayac
+        araya giren basarili bir fiyat yazimiyla sifirlanir ve C4 ERROR'u hic
+        atesledigi olmazdi - geriye 60 saniyede bir traceback ve yaniltici bir
+        "toparlandi" satiri kalirdi.
         """
         try:
             fn(*args)
         except Exception:
-            self.sink_failures += 1
-            count = self.sink_failures
+            count = self.sink_failures.get(sink, 0) + 1
+            self.sink_failures[sink] = count
             if count >= SINK_FAILURE_ALERT_EVERY and count % SINK_FAILURE_ALERT_EVERY == 0:
                 log.error(
-                    "arsiv yazimi arka arkaya %d kez basarisiz (%s): bu sure "
-                    "boyunca gelen HER kayit kalici olarak kayboldu. Toplayici "
-                    "calisiyor gorunuyor ama arsive hicbir sey yazilmiyor "
+                    "%s yazimi arka arkaya %d kez basarisiz: bu sure boyunca "
+                    "gelen HER %s kaydi kalici olarak kayboldu. Toplayici "
+                    "calisiyor gorunuyor ama bu veri arsive hic yazilmiyor "
                     "(dolu disk / kapali DB kolu?). Elle mudahale gerekli.",
-                    count, what, exc_info=True,
+                    sink, count, sink, exc_info=True,
                 )
             elif count == 1:
-                log.exception("arsive yazilamadi (%s), kayit dusuruldu", what)
+                log.exception("arsive yazilamadi (%s), kayit dusuruldu", sink)
             return False
-        if self.sink_failures:
+        previous = self.sink_failures.pop(sink, 0)
+        if previous:
             log.warning(
-                "arsiv yazimi toparlandi; %d yazim denemesi kaybedilmisti",
-                self.sink_failures,
+                "%s yazimi toparlandi; %d yazim denemesi kaybedilmisti",
+                sink, previous,
             )
-            self.sink_failures = 0
         return True
 
     # --- kesif -----------------------------------------------------------
@@ -165,7 +173,20 @@ class Collector:
         self._set_tracked_tokens(tokens)
 
     async def run_discovery_once(self) -> list[Market]:
-        """Bir kesif turu: marketleri arsivler ve izlenen token'lari gunceller."""
+        """Bir kesif turu: marketleri arsivler ve izlenen token'lari gunceller.
+
+        Suresi dolmus marketlerin birakilmasi `finally` icindedir: kesif
+        istisna atarsa `_refresh_tracked_tokens` hic calismaz, biten marketler
+        sonsuza kadar izlenir ve donmus defterleri taze zaman damgasiyla
+        arsivlenmeye devam ederdi.
+        """
+        try:
+            markets = await self._discover_and_store()
+        finally:
+            self._refresh_tracked_tokens()
+        return markets
+
+    async def _discover_and_store(self) -> list[Market]:
         markets = await gamma.discover(self.client, self.config)
         if not markets:
             # C3: gamma zaten varlik basina uyariyor; buradaki mesaj farkli ve
@@ -190,13 +211,36 @@ class Collector:
             for m in markets:
                 self._write("market", self.archive.write_market, m)
                 self.markets[m.slug] = m
-        self._refresh_tracked_tokens()
         return markets
+
+    def _connection_ok(self) -> bool:
+        """Guard baglantiyi bozuk BILIYORSA False; saglik gecislerini loglar.
+
+        Yalnizca `is_healthy()` okunur: `trading_allowed` bu fazda anlamsizdir
+        (islem yok) ve bayatlik olcutu guard dongusu olurse kesfi de sessizce
+        durdururdu. Kural "bilerek bozuksa deneme"dir; guard yoksa ya da bir
+        sey bilmiyorsa kesif calisir - arsivlemeyi durduran varsayilan olmaz.
+        """
+        if self.guard is None:
+            return True
+        healthy = bool(self.guard.is_healthy())
+        if healthy != self._connection_healthy:
+            self._connection_healthy = healthy
+            if healthy:
+                log.info("baglanti saglikli, kesif suruyor")
+            else:
+                log.warning(
+                    "baglanti bozuk (guard yoklamasi basarisiz): kesif "
+                    "duraklatildi, olu link uzerinden Gamma dovulmeyecek"
+                )
+        return healthy
 
     async def _discovery_loop(self) -> None:
         """Periyodik kesif. Kesif hatasi toplayiciyi dusurmez."""
         while True:
             await asyncio.sleep(DISCOVERY_INTERVAL_S)
+            if not self._connection_ok():
+                continue
             try:
                 await self.run_discovery_once()
             except asyncio.CancelledError:
@@ -208,7 +252,7 @@ class Collector:
 
     def handle_price(self, tick: PriceTick) -> None:
         """RTDS tick'ini arsivler (tamponlu, ucuz)."""
-        self._write("fiyat tick'i", self.archive.write_price, tick)
+        self._write("price", self.archive.write_price, tick)
 
     def handle_book_message(self, msg) -> None:
         """CLOB mesajini isler. ARSIVE DEFTER YAZMAZ.
@@ -242,9 +286,13 @@ class Collector:
         satir yazmak arsivde "defter bostu" ile "veri yoktu"yu birbirine
         karistirirdi.
 
-        Izlenmeyen token'larin defterleri bellekten dusurulur. Dusurulmezse
-        suresi dolmus marketlerin donmus defterleri 1 Hz ile sonsuza kadar
-        arsivlenir; saatler sonra arsivin cogunlugu olu veri olur.
+        Suresi dolmus marketlerin defterleri bellekten dusurulur; olcut
+        defterin canli bir markete ait olmasidir. Dusurulmezse donmus defter
+        her turda TAZE bir zaman damgasiyla yazilir, yani bayat veri arsive
+        canli veri diye girer - bu projede coken bir surecten daha kotudur.
+        Temizligi "kume bos ise atla" diye sinirlamak (onceki hali) tam da C3
+        senaryosunda - kesif kalici olarak sifir market donduren etiket
+        degisikliginde - temizligi kapatirdi.
         """
         ts = utc_now()
         written = 0
@@ -252,14 +300,12 @@ class Collector:
         tracked = self.tracked_tokens
         # Liste kopyasi: callback ayni dongude yeni defter ekleyebilir.
         for token_id, book in list(self.book_store.books.items()):
-            # tracked bosken temizlik yapilmaz: kesif gecici olarak coktuyse
-            # elimizdeki canli defterleri atmak veri kaybi olurdu.
-            if tracked and token_id not in tracked:
+            if token_id not in tracked:
                 self.book_store.books.pop(token_id, None)
                 continue
             if not book.bids and not book.asks:
                 continue
-            if self._write("defter", self.archive.write_book, book.to_snapshot(ts)):
+            if self._write("book", self.archive.write_book, book.to_snapshot(ts)):
                 written += 1
         return written
 

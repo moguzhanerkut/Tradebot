@@ -1,5 +1,8 @@
 # tests/store/test_writer.py
+import logging
 from datetime import datetime, timedelta, timezone
+
+import polybot.store.writer as writer
 from polybot.core.types import Market, PriceTick, BookSnapshot, BookLevel
 from polybot.store.writer import Archive
 
@@ -107,3 +110,44 @@ def test_trade_buffer_counts_toward_the_flush_threshold(tmp_path):
     a.write_trade(ts, "tok_up", 0.6, 1.0, "BUY", 0.0)
     assert a.query("SELECT count(*) FROM trades")[0][0] == 2
     a.close()
+
+
+class _BrokenSink:
+    """Yazimi reddeden ama okumaya izin veren baglanti (dolu disk taklidi)."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def executemany(self, *args, **kwargs):
+        raise OSError("disk dolu")
+
+    def execute(self, *args, **kwargs):
+        return self._con.execute(*args, **kwargs)
+
+    def close(self):
+        self._con.close()
+
+
+def test_buffer_is_capped_while_the_sink_is_down(tmp_path, caplog, monkeypatch):
+    """flush basarisiz olunca tampon temizlenmiyor (dogru); ama sinirlanmazsa
+    her yeni yazim gitgide buyuyen bir executemany'yi olay dongusu icinde
+    yeniden dener. Bir saatlik dolu disk, CLOB callback'ini durdurup olculmus
+    1013 slow consumer kopmasini da ustune getirirdi."""
+    monkeypatch.setattr(writer, "MAX_BUFFERED_ROWS", 20)
+    a = Archive(tmp_path, flush_every=5)
+    a._con = _BrokenSink(a._con)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+
+    with caplog.at_level(logging.WARNING, logger="polybot.store.writer"):
+        for i in range(200):
+            try:
+                a.write_price(PriceTick(t0 + timedelta(seconds=i), "polymarket_rtds",
+                                        "btcusdt", float(i)))
+            except OSError:
+                pass                      # cagiran taraf (Collector._write) sayar
+
+    assert len(a._prices) <= writer.MAX_BUFFERED_ROWS
+    dropped = [r for r in caplog.records if "dusuruldu" in r.getMessage()]
+    assert dropped, "dusurulen satirlar loglanmali"
+    # En yeni veri korunur: kaybedilecekse en eskisi kaybedilmeli.
+    assert a._prices[-1][3] == 199.0
