@@ -16,6 +16,9 @@ const MARKETS_MS = 15000;
 // Son kayit bundan eskiyse akis durmus sayilir (1 Hz kadans + paylar).
 const STALE_S = 15;
 
+// Toplayici durumu: sessiz token'lar ve KALICI satir kaybi arsivden okunamaz
+// (bkz. polybot/collector.py::Collector.feed_status). Ayri surecte kosan bir
+// API bunu bilemez ve `null` doner - "sifir" degil.
 function status(health, connected, nowMs) {
   if (!connected) {
     return {
@@ -40,7 +43,66 @@ function status(health, connected, nowMs) {
       detail: `Son kayıt ${Math.round(age)} saniye önce.`,
     };
   }
+  const col = health?.collector;
+  // Düşen satır KALICI kayıptır: arşivde iz bırakmaz, sadece burada görünür.
+  if (col?.dropped_total > 0) {
+    return {
+      text: "satır kaybı",
+      dot: "bg-ask",
+      detail: `Arşiv tamponu ${count(col.dropped_total)} satırı kalıcı olarak düşürdü. Sink yazmıyor: disk dolu ya da DB kolu kapalı olabilir.`,
+    };
+  }
+  // "Kısmi" ile "tam" toplama ayırt edilebilmeli: son kayıt zamanı bütün
+  // token'ların MAX'ı olduğu için 48 token'ın 8'i tamamen sussa bile taze
+  // kalır ve bu satır yeşil görünürdü.
+  //
+  // Ölçüt token değil PARÇA: tek bir token'ın susması olağandır (henüz işlem
+  // görmeyen market hiç güncelleme üretmez, defteri gerçekten değişmiyordur).
+  // Bir bağlantı parçasının TAMAMEN susması ise ölü bağlantı demektir.
+  if (col?.shards_silent > 0) {
+    return {
+      text: "kısmi arşivleme",
+      dot: "bg-warn",
+      detail: `${col.shards_tracked} CLOB bağlantısının ${col.shards_silent} tanesi ${Math.round(col.silence_threshold_s ?? 30)} saniyedir tek mesaj getirmiyor. O token'lar arşivde "defter değişmedi" ile aynı şekle bürünür; toplayıcı aboneliği yeniliyor.`,
+    };
+  }
   return { text: "arşivliyor", dot: "bg-bid", detail: null };
+}
+
+/** Toplayıcının kendi sayaçları: arşivden okunamayan, ama en çok önemli olanlar. */
+function FeedStrip({ collector }) {
+  if (!collector) return null;
+  const deadShard = collector.shards_silent > 0;
+  const quiet = collector.tokens_silent > 0;
+  const dropped = collector.dropped_total > 0;
+  return (
+    <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-rule px-4 py-2 text-micro">
+      <span className={deadShard ? "text-warn" : "text-dim"}>
+        CLOB bağlantısı{" "}
+        <span className="num text-ink">
+          {count((collector.shards_tracked ?? 0) - (collector.shards_silent ?? 0))}/
+          {count(collector.shards_tracked ?? 0)}
+        </span>
+        {deadShard ? " · biri ölü" : " canlı"}
+      </span>
+      {/* Sessiz token alarm değil: işlem görmeyen market güncelleme üretmez. */}
+      <span className="text-dim">
+        Akan token{" "}
+        <span className="num text-ink">
+          {count(collector.tokens_live)}/{count(collector.tokens_tracked)}
+        </span>
+        {quiet ? ` · ${count(collector.tokens_silent)} sessiz` : ""}
+      </span>
+      <span className={dropped ? "text-ask" : "text-dim"}>
+        Düşen satır <span className="num text-ink">{count(collector.dropped_total)}</span>
+        {dropped ? " · kalıcı kayıp" : ""}
+      </span>
+      <span className="text-dim">
+        CLOB yeniden bağlanma{" "}
+        <span className="num text-ink">{count(collector.clob_restarts)}</span>
+      </span>
+    </div>
+  );
 }
 
 function Counter({ label, value, foot }) {
@@ -115,7 +177,7 @@ export default function App() {
           <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} aria-hidden="true" />
           <span className="text-micro text-ink">{st.text}</span>
           <span className="num text-micro text-faint">
-            {clock(health?.last_book_ts ?? health?.last_price_ts)}
+            {clock(health?.last_book_ts ?? health?.last_price_ts)} UTC
           </span>
         </div>
       </header>
@@ -130,22 +192,24 @@ export default function App() {
         <Pulse health={health} />
       </div>
 
+      <FeedStrip collector={health?.collector} />
+
       <div className="grid grid-cols-2 divide-x divide-y divide-rule border-b border-rule sm:grid-cols-4 sm:divide-y-0">
         <Counter label="Market" value={count(health?.markets)} />
         <Counter
           label="Fiyat tick’i"
           value={count(health?.prices)}
-          foot={`son ${clock(health?.last_price_ts)}`}
+          foot={`son ${clock(health?.last_price_ts)} UTC`}
         />
         <Counter
           label="Defter satırı"
           value={count(health?.books)}
-          foot={`son ${clock(health?.last_book_ts)}`}
+          foot={`son ${clock(health?.last_book_ts)} UTC`}
         />
         <Counter
           label="İşlem"
           value={count(health?.trades)}
-          foot={`son ${clock(health?.last_trade_ts)}`}
+          foot={`son ${clock(health?.last_trade_ts)} UTC`}
         />
       </div>
 

@@ -75,7 +75,7 @@ export default function OrderBook({ book, loading, tokenLabel }) {
       </ul>
 
       <p className="px-3 pt-2 text-micro text-faint">
-        Anlık {clock(book?.ts)}
+        Anlık {clock(book?.ts)} UTC
       </p>
     </div>
   );

@@ -17,7 +17,7 @@ export default function Trades({ trades, loading }) {
     <table className="w-full">
       <thead>
         <tr className="text-micro text-faint">
-          <th className="px-3 pb-1 text-left font-normal">Saat</th>
+          <th className="px-3 pb-1 text-left font-normal">Saat (UTC)</th>
           <th className="px-3 pb-1 text-left font-normal">Yön</th>
           <th className="px-3 pb-1 text-right font-normal">Fiyat</th>
           <th className="px-3 pb-1 text-right font-normal">Miktar</th>

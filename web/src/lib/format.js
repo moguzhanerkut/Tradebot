@@ -2,8 +2,18 @@ const NUM = new Intl.NumberFormat("tr-TR");
 
 export const count = (n) => (n == null ? "—" : NUM.format(n));
 
+// Saatler HER ZAMAN UTC. Arsivdeki her damga UTC ve dogrulama belgelerindeki
+// her sayi da oyle; yerel saate cevirmek (bu makinede UTC+3) panoyu kendi
+// verisiyle uc saat cakisir hale getiriyordu. Bolgeyi gosteren etiket
+// cagiranda durur (ornegin "son 12:33:07 UTC"), boylece tablo satirlarinda
+// her hucreye "UTC" yazmak gerekmez.
 export const clock = (iso) =>
-  iso ? new Date(iso).toLocaleTimeString("tr-TR", { hour12: false }) : "—";
+  iso
+    ? new Date(iso).toLocaleTimeString("tr-TR", {
+        hour12: false,
+        timeZone: "UTC",
+      })
+    : "—";
 
 /** Saniyeyi mm:ss'e cevirir; negatifse "00:00". */
 export function mmss(seconds) {
