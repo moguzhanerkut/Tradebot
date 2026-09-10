@@ -22,6 +22,7 @@ class Archive:
         self._flush_every = flush_every
         self._prices: list[tuple] = []
         self._books: list[tuple] = []
+        self._trades: list[tuple] = []
 
     def write_market(self, m: Market) -> None:
         """Marketi kaydeder. Ayni slug tekrar gelirse yok sayilir."""
@@ -42,8 +43,16 @@ class Archive:
             self._books.append((s.ts, s.token_id, "ask", lvl.price, lvl.size, s.seq))
         self._maybe_flush()
 
+    def write_trade(self, ts, token_id: str, price: float, size: float,
+                    side: str, fee_rate_bps: float | None = None) -> None:
+        """Gerceklesen islem (`last_trade_price`). Faz 3 kalibrasyonu icin."""
+        self._trades.append((ts, token_id, price, size, side, fee_rate_bps))
+        self._maybe_flush()
+
     def _maybe_flush(self) -> None:
-        if len(self._prices) + len(self._books) >= self._flush_every:
+        # Trade'ler de sayilir: sayilmasaydi yalnizca trade akan bir donemde
+        # tampon esige hic ulasmaz ve kayitlar kapanisa kadar diske inmezdi.
+        if len(self._prices) + len(self._books) + len(self._trades) >= self._flush_every:
             self.flush()
 
     def flush(self) -> None:
@@ -54,6 +63,9 @@ class Archive:
         if self._books:
             self._con.executemany("INSERT INTO books VALUES (?,?,?,?,?,?)", self._books)
             self._books.clear()
+        if self._trades:
+            self._con.executemany("INSERT INTO trades VALUES (?,?,?,?,?,?)", self._trades)
+            self._trades.clear()
 
     def query(self, sql: str) -> list[tuple]:
         return self._con.execute(sql).fetchall()

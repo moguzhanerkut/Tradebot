@@ -1,0 +1,460 @@
+"""Toplayici orkestrator: 7/24 calisip veri kaybetmeden arsiv biriktiren surec.
+
+Market kesfi, RTDS fiyat akisi ve CLOB emir defteri tek bir asenkron surecte
+birlestirilip arsive yazilir. Bu fazda emir gonderilmez; tek amac boslugsuz
+arsivlemektir, bu yuzden "sessizce hicbir sey toplamamak" cokmekten daha
+kotudur ve her sessiz ariza yolu loga cikarilir.
+
+Mimariyi belirleyen canli olcum (2026-09-10):
+
+  - TEK marketin iki token'i 70 saniyede 17.665 mesaj uretti (~252 msg/sn).
+    Her mesajda tam defter snapshot'i yazmak saniyede ~25.000 satir demekti.
+    Bu yuzden `recv` callback'i ASLA arsive yazmaz; yalnizca bellekteki
+    defteri gunceller. Arsivleme ayri ve sabit kadansli bir gorevde
+    (varsayilan 1 Hz, `config.book_sample_hz`) yapilir.
+  - Callback'ten kacan bir istisna bir yeniden baglanmaya ve o parcadaki tum
+    mesajlarin kaybina mal olur; bu yuzden callback ucuz ve savunmacidir.
+"""
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+
+from polybot.core.clock import utc_now
+from polybot.core.config import Config, load_config
+from polybot.core.types import Market, PriceTick
+from polybot.feed import clob_ws, gamma, rtds
+from polybot.feed.clob_ws import BookStore
+from polybot.net.goodbyedpi import GoodbyeDPI
+from polybot.net.guard import ConnectionGuard
+from polybot.store.writer import Archive
+
+log = logging.getLogger(__name__)
+
+# Kesif turlari arasi bekleme. 5dk'lik marketler surekli yenileniyor.
+DISCOVERY_INTERVAL_S = 60.0
+# Tampon esige ulasmasa bile diske inmesi icin.
+FLUSH_INTERVAL_S = 10.0
+# Guard'in saglik denetim araligi. AÇIKÇA gecilir (bkz. _run_collector).
+GUARD_INTERVAL_S = 15.0
+# Token kumesi degismese bile supervizorun yeniden bakacagi ust sinir; olay
+# sinyali kaybolursa abonelik sonsuza kadar bayat kalmasin.
+SUPERVISOR_RECHECK_S = 30.0
+# Marketin bitisinden sonra bu kadar sure daha izlenir (kapanis anindaki
+# defter degerli), sonra token'lar birakilir. Birakilmazsa token sayisi
+# saatler icinde yuzlere cikar ve her 8 token icin bir baglanti acilir.
+MARKET_RETENTION_S = 120.0
+# Ardisik sink arizasi bu sayida birikince ERROR ile yukseltilir. Her arizada
+# traceback basmak (canlida ~6 tick/sn) kalici veri kaybini siradan log
+# gurultusu gibi gosterirdi.
+SINK_FAILURE_ALERT_EVERY = 50
+GAMMA_PROBE_TIMEOUT_S = 20.0
+DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
+
+
+def _to_float(raw) -> float | None:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _trade_row(msg: dict) -> tuple | None:
+    """`last_trade_price` mesajini `trades` satirina cevirir; bozuksa None.
+
+    Alanlar canli yakalamada string geliyor (`"price": "0.999"`), zaman
+    damgasi milisaniye epoch'u.
+    """
+    token_id = msg.get("asset_id")
+    price = _to_float(msg.get("price"))
+    size = _to_float(msg.get("size"))
+    stamp = _to_float(msg.get("timestamp"))
+    if not isinstance(token_id, str) or price is None or size is None:
+        return None
+    if stamp is None:
+        return None
+    try:
+        ts = datetime.fromtimestamp(stamp / 1000.0, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    side = msg.get("side")
+    return (ts, token_id, price, size,
+            side if isinstance(side, str) else None,
+            _to_float(msg.get("fee_rate_bps")))
+
+
+class Collector:
+    """Kesif + fiyat + defter akislarini arsive baglayan orkestrator."""
+
+    def __init__(self, config: Config, archive: Archive, guard=None,
+                 client=None) -> None:
+        self.config = config
+        self.archive = archive
+        self.guard = guard
+        self.client = client
+        self.book_store = BookStore()
+        self.tracked_tokens: set[str] = set()
+        self.markets: dict[str, Market] = {}
+        # Arka arkaya sifir market donen kesif turu sayisi (C3).
+        self.empty_discovery_cycles = 0
+        # Arka arkaya basarisiz arsiv yazimi sayisi (C4).
+        self.sink_failures = 0
+        self.clob_restarts = 0
+        self._tokens_changed = asyncio.Event()
+
+    # --- arsiv erisimi ---------------------------------------------------
+
+    def _write(self, what: str, fn, *args) -> bool:
+        """Arsive yazar; ardisik arizalari sayar ve esikte yukseltir.
+
+        Kalici bir sink arizasi (dolu disk, kapali DB kolu) gelen HER kaydi
+        kaybettirir. Her seferinde traceback basmak bunu siradan gurultuye
+        cevirirdi; ilk ariza tam izle, sonrakiler seyreltilerek ve esikte
+        sonucu adiyla anan bir ERROR ile loglanir.
+        """
+        try:
+            fn(*args)
+        except Exception:
+            self.sink_failures += 1
+            count = self.sink_failures
+            if count >= SINK_FAILURE_ALERT_EVERY and count % SINK_FAILURE_ALERT_EVERY == 0:
+                log.error(
+                    "arsiv yazimi arka arkaya %d kez basarisiz (%s): bu sure "
+                    "boyunca gelen HER kayit kalici olarak kayboldu. Toplayici "
+                    "calisiyor gorunuyor ama arsive hicbir sey yazilmiyor "
+                    "(dolu disk / kapali DB kolu?). Elle mudahale gerekli.",
+                    count, what, exc_info=True,
+                )
+            elif count == 1:
+                log.exception("arsive yazilamadi (%s), kayit dusuruldu", what)
+            return False
+        if self.sink_failures:
+            log.warning(
+                "arsiv yazimi toparlandi; %d yazim denemesi kaybedilmisti",
+                self.sink_failures,
+            )
+            self.sink_failures = 0
+        return True
+
+    # --- kesif -----------------------------------------------------------
+
+    def _set_tracked_tokens(self, tokens: set[str]) -> None:
+        """Izlenen token kumesini YENIDEN BAGLAR (yerinde degistirmez).
+
+        Supervizor kumeyi okurken kesif dongusu ayni nesneyi degistirseydi
+        iterasyon sirasinda mutasyon riski olurdu; yeni nesne baglamak
+        okuyucuya her zaman tutarli bir goruntu verir.
+        """
+        new = set(tokens)
+        if new == self.tracked_tokens:
+            return
+        self.tracked_tokens = new
+        self._tokens_changed.set()
+
+    def _refresh_tracked_tokens(self) -> None:
+        """Suresi dolmus marketleri birakir, token kumesini yeniden kurar."""
+        cutoff = utc_now() - timedelta(seconds=MARKET_RETENTION_S)
+        live = {slug: m for slug, m in self.markets.items() if m.range_end >= cutoff}
+        dropped = len(self.markets) - len(live)
+        if dropped:
+            log.info("%d market suresi doldu, izlemeden cikarildi", dropped)
+        self.markets = live
+        tokens = {t for m in live.values() for t in (m.token_up, m.token_down) if t}
+        self._set_tracked_tokens(tokens)
+
+    async def run_discovery_once(self) -> list[Market]:
+        """Bir kesif turu: marketleri arsivler ve izlenen token'lari gunceller."""
+        markets = await gamma.discover(self.client, self.config)
+        if not markets:
+            # C3: gamma zaten varlik basina uyariyor; buradaki mesaj farkli ve
+            # daha yuksek sesli: "sistem hicbir market gormuyor". Gorev 6
+            # outcomes dogrulamasi beklenmedik etiketlerde (ornegin "Yes"/"No")
+            # her marketi sessizce dusurur; bu sayac o arizanin tek isaretidir.
+            self.empty_discovery_cycles += 1
+            log.error(
+                "kesif hicbir market dondurmedi (ardisik %d tur): muhtemel "
+                "format degisikligi (slug semasi ya da outcomes etiketleri) "
+                "veya Gamma erisilemiyor. Bu haliyle arsive hicbir defter ve "
+                "hicbir market yazilmiyor.",
+                self.empty_discovery_cycles,
+            )
+        else:
+            if self.empty_discovery_cycles:
+                log.info(
+                    "kesif toparlandi: %d bos turdan sonra %d market",
+                    self.empty_discovery_cycles, len(markets),
+                )
+            self.empty_discovery_cycles = 0
+            for m in markets:
+                self._write("market", self.archive.write_market, m)
+                self.markets[m.slug] = m
+        self._refresh_tracked_tokens()
+        return markets
+
+    async def _discovery_loop(self) -> None:
+        """Periyodik kesif. Kesif hatasi toplayiciyi dusurmez."""
+        while True:
+            await asyncio.sleep(DISCOVERY_INTERVAL_S)
+            try:
+                await self.run_discovery_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("kesif turu basarisiz, toplayici devam ediyor")
+
+    # --- sicak yol: callback'ler -----------------------------------------
+
+    def handle_price(self, tick: PriceTick) -> None:
+        """RTDS tick'ini arsivler (tamponlu, ucuz)."""
+        self._write("fiyat tick'i", self.archive.write_price, tick)
+
+    def handle_book_message(self, msg) -> None:
+        """CLOB mesajini isler. ARSIVE DEFTER YAZMAZ.
+
+        Bu callback saniyede yuzlerce kez cagriliyor; tek isi bellekteki
+        defteri guncellemek. Defterler ayri bir gorevde sabit kadansta
+        arsivlenir. Gerceklesen islemler (`last_trade_price`) defteri
+        degistirmedigi icin nadirdir ve dogrudan arsivlenir.
+
+        Istisna sizdirmaz: kacan bir istisna soketi kapatir ve o parcaya
+        gelen butun mesajlar yeniden baglanma suresince kaybolur.
+        """
+        try:
+            self.book_store.handle(msg)
+            if isinstance(msg, dict) and msg.get("event_type") == "last_trade_price":
+                row = _trade_row(msg)
+                if row is None:
+                    log.warning("bozuk last_trade_price atlandi: %s",
+                                msg.get("asset_id"))
+                else:
+                    self._write("trade", self.archive.write_trade, *row)
+        except Exception:
+            log.exception("defter mesaji islenemedi, mesaj atlandi")
+
+    # --- sabit kadansli defter ornekleme ---------------------------------
+
+    def sample_books_once(self) -> int:
+        """Izlenen her defterin o anki goruntusunu arsivler; yazilan defter sayisi.
+
+        Bos defterler atlanir: henuz snapshot'i gelmemis bir token icin bos
+        satir yazmak arsivde "defter bostu" ile "veri yoktu"yu birbirine
+        karistirirdi.
+
+        Izlenmeyen token'larin defterleri bellekten dusurulur. Dusurulmezse
+        suresi dolmus marketlerin donmus defterleri 1 Hz ile sonsuza kadar
+        arsivlenir; saatler sonra arsivin cogunlugu olu veri olur.
+        """
+        ts = utc_now()
+        written = 0
+        # Kumenin tek okumasi: kesif dongusu araya girip yeniden baglayabilir.
+        tracked = self.tracked_tokens
+        # Liste kopyasi: callback ayni dongude yeni defter ekleyebilir.
+        for token_id, book in list(self.book_store.books.items()):
+            # tracked bosken temizlik yapilmaz: kesif gecici olarak coktuyse
+            # elimizdeki canli defterleri atmak veri kaybi olurdu.
+            if tracked and token_id not in tracked:
+                self.book_store.books.pop(token_id, None)
+                continue
+            if not book.bids and not book.asks:
+                continue
+            if self._write("defter", self.archive.write_book, book.to_snapshot(ts)):
+                written += 1
+        return written
+
+    async def _sample_books_loop(self) -> None:
+        """`config.book_sample_hz` kadansiyla defterleri arsivler."""
+        hz = self.config.book_sample_hz
+        if not hz or hz <= 0:
+            log.error("book_sample_hz gecersiz (%r), defter arsivlenmeyecek", hz)
+            return
+        period = 1.0 / hz
+        log.info("defter ornekleme kadansi: %.3g Hz", hz)
+        while True:
+            await asyncio.sleep(period)
+            try:
+                self.sample_books_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("defter ornekleme turu basarisiz")
+
+    # --- CLOB supervizoru -------------------------------------------------
+
+    async def _clob_supervisor(self) -> None:
+        """Token kumesi degistiginde CLOB akisini yeniden baslatir.
+
+        Bu olmadan collector yalnizca acilistaki marketlere abone kalir;
+        5dk'lik marketler surekli yenilendigi icin abonelik kisa surede
+        olu marketlere isaret eder ve surec saglikli gorunurken arsiv bosalir.
+        """
+        task: asyncio.Task | None = None
+        current: frozenset[str] = frozenset()
+        try:
+            while True:
+                # Once temizle, sonra oku: arada gelen degisiklik kaybolmasin.
+                self._tokens_changed.clear()
+                wanted = frozenset(self.tracked_tokens)   # canli kumenin kopyasi
+                # Gorev kendiliginden bitmis olabilir (butun parcalar hata ile
+                # sonlandi). Fark edilmezse CLOB verisi bir daha hic gelmez ve
+                # surec saglikli gorunmeye devam eder.
+                died = task is not None and task.done()
+                if wanted and (wanted != current or died):
+                    if died:
+                        log.error("CLOB akisi kendiliginden sonlandi, "
+                                  "yeniden baslatiliyor")
+                    task = await self._restart_clob(task, wanted)
+                    current = wanted
+                elif not wanted and current:
+                    log.warning(
+                        "izlenecek token kalmadi; mevcut CLOB aboneligi "
+                        "korunuyor (kesif toparlanabilir)"
+                    )
+                try:
+                    await asyncio.wait_for(self._tokens_changed.wait(),
+                                           timeout=SUPERVISOR_RECHECK_S)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            await _stop(task)
+
+    async def _restart_clob(self, task, tokens: frozenset[str]):
+        await _stop(task)
+        self.clob_restarts += 1
+        # sorted(...) hem deterministik hem de canli kumeden bagimsiz bir liste.
+        token_ids = sorted(tokens)
+        log.info("CLOB aboneligi yenileniyor: %d token (%d. kez)",
+                 len(token_ids), self.clob_restarts)
+        return asyncio.create_task(
+            clob_ws.stream(self.config, token_ids, self.handle_book_message)
+        )
+
+    # --- tampon ------------------------------------------------------------
+
+    async def _flush_loop(self) -> None:
+        while True:
+            await asyncio.sleep(FLUSH_INTERVAL_S)
+            self._write("flush", self.archive.flush)
+
+    # --- calistir ----------------------------------------------------------
+
+    async def run(self) -> None:
+        """Once bir kesif turu, sonra tum dongulerin eszamanli calismasi."""
+        try:
+            await self.run_discovery_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("ilk kesif turu basarisiz, dongulerle devam ediliyor")
+        await asyncio.gather(
+            self._discovery_loop(),
+            self._flush_loop(),
+            self._sample_books_loop(),
+            self._clob_supervisor(),
+            rtds.stream(self.config, self.config.assets, self.handle_price),
+        )
+
+
+async def _stop(task) -> None:
+    """Bir gorevi iptal edip bitmesini bekler.
+
+    Iptal sessizce yutulur; gercek bir istisna yutulmaz, loglanir: sessizce
+    olen bir akis "surec calisiyor ama arsiv bos" arizasinin ta kendisidir.
+    """
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        log.exception("CLOB akisi hata ile sonlandi")
+
+
+# --- giris noktasi --------------------------------------------------------
+
+def _make_client(config: Config) -> httpx.AsyncClient:
+    """Kesif ve saglik yoklamasi icin ortak HTTP istemcisi.
+
+    Tarayici User-Agent'i zorunlu: aksi halde Cloudflare 403 doner.
+    """
+    return httpx.AsyncClient(
+        timeout=GAMMA_PROBE_TIMEOUT_S,
+        headers={"User-Agent": config.user_agent},
+    )
+
+
+def _make_probe(client, config: Config):
+    """Guard'in kullanacagi saglik yoklamasi: Gamma 200 donuyor mu."""
+
+    async def probe() -> bool:
+        resp = await client.get(
+            config.gamma_url,
+            headers={"User-Agent": config.user_agent},
+            params={"limit": 1},
+        )
+        return resp.status_code == 200
+
+    return probe
+
+
+async def _run_collector(config: Config, archive, client, dpi) -> None:
+    """Guard ve toplayiciyi birlikte calistirir."""
+    # C1: interval_s ACIKCA gecilir. Guard'in tazelik toleransi bu degerden
+    # turuyor (trading_allowed son basarili yoklamanin 2 * interval_s icinde
+    # olmasini sart kosuyor); varsayilana guvenmek bu iliskiyi cagri yerinde
+    # gorunmez kilardi.
+    guard = ConnectionGuard(dpi, _make_probe(client, config),
+                            interval_s=GUARD_INTERVAL_S)
+    collector = Collector(config, archive, guard, client=client)
+    await asyncio.gather(guard.run(), collector.run())
+
+
+def _log_shutdown_wait() -> None:
+    """C2: kapanisin neden asilabilecegini acikca soyler."""
+    log.info(
+        "kapanis: arsiv tamponu diske yaziliyor. Surec hemen sonlanmazsa "
+        "GoodbyeDPI kurtarma thread'i hala calisiyor olabilir "
+        "(asyncio.to_thread baslamis bir thread'i iptal edemez ve varsayilan "
+        "executor'un thread'leri yorumlayici cikisinda join edilir); ekranda "
+        "bir UAC promptu duruyor olabilir, cevaplayin."
+    )
+
+
+async def _amain() -> None:
+    config = load_config()
+    dpi = GoodbyeDPI(DPI_EXE, config.goodbyedpi_mode)
+    if not dpi.ensure_running():
+        log.error("GoodbyeDPI calistigi dogrulanamadi; erisim engelli olabilir")
+    archive = Archive(config.data_dir)
+    try:
+        async with _make_client(config) as client:
+            await _run_collector(config, archive, client, dpi)
+    except KeyboardInterrupt:
+        log.info("Ctrl+C alindi, kapaniliyor")
+    except asyncio.CancelledError:
+        log.info("kapanis istendi (iptal), kapaniliyor")
+    finally:
+        # Arsivin kapanmasi her yolda garanti: tamponda bekleyen kayitlar
+        # kaybolmamali.
+        _log_shutdown_wait()
+        archive.close()
+        log.info("arsiv kapatildi")
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        asyncio.run(_amain())
+    except KeyboardInterrupt:
+        # asyncio.run icindeki gorevler iptal edildikten sonra buraya duser.
+        log.info("kapanis tamamlandi")
+
+
+if __name__ == "__main__":
+    main()

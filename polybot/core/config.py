@@ -20,6 +20,9 @@ class Config:
     assets: list[str] = field(default_factory=lambda: ["btc", "eth", "sol", "xrp"])
     horizons: list[int] = field(default_factory=lambda: [900, 300])
     data_dir: Path = Path("data")
+    # Defter arsivleme kadansi. Sicak yolda her mesajda yazmak canli olcumde
+    # saniyede ~25.000 satir demekti; arsivleme bu sabit kadansta yapilir.
+    book_sample_hz: float = 1.0
     goodbyedpi_mode: str = "-2"   # mod -5 kullanilmaz
 
 

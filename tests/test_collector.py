@@ -1,0 +1,650 @@
+# tests/test_collector.py
+"""Toplayici orkestrator testleri.
+
+Ag kullanilmaz: kesif, CLOB ve RTDS akislari sahtelenir. Defter mesajlari
+canli yakalamadan (`tests/fixtures/clob_capture.json`) gelir.
+
+Dongu testlerinde sabit `sleep` ile senkronizasyon YAPILMAZ; acik
+`asyncio.Event` sinyalleri `wait_for` ile sinirlandirilarak beklenir.
+"""
+import asyncio
+import json
+import logging
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import polybot.collector as collector
+from polybot.collector import Collector
+from polybot.core.config import Config
+from polybot.core.types import Market, PriceTick
+from polybot.feed.clob_ws import OrderBook
+from polybot.store.writer import Archive
+
+FIX = Path(__file__).parent / "fixtures" / "clob_capture.json"
+_CAPTURE = json.loads(FIX.read_text(encoding="utf-8"))
+TOKEN_UP, TOKEN_DOWN = _CAPTURE["clobTokenIds"]
+MESSAGES = _CAPTURE["messages"]
+
+
+def _first(event_type: str, asset_id: str | None = None) -> dict:
+    for msg in MESSAGES:
+        if msg.get("event_type") != event_type:
+            continue
+        if asset_id is None or msg.get("asset_id") == asset_id:
+            return msg
+    raise AssertionError(f"fixture'da yok: {event_type}")
+
+
+BOOK_UP = _first("book", TOKEN_UP)
+PRICE_CHANGE = _first("price_change")
+LAST_TRADE = _first("last_trade_price")
+
+
+def _config(tmp_path, **kw) -> Config:
+    return replace(Config(), data_dir=Path(tmp_path), **kw)
+
+
+def _market(slug="btc-updown-5m-1789070700", up="tok_up", down="tok_down",
+            start=None) -> Market:
+    # Varsayilan olarak SU AN acik bir market: suresi dolmus marketler
+    # izlemeden dusuruluyor (bkz. test_expired_markets_stop_being_tracked).
+    start = start or collector.utc_now()
+    return Market("m1", slug, "btc", 300, start,
+                  start + timedelta(seconds=300), 30, up, down)
+
+
+class _StubDiscover:
+    """gamma.discover yerine gecen sahte; her cagrida siradaki sonucu verir."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = 0
+
+    async def __call__(self, client, config):
+        self.calls += 1
+        if not self.results:
+            return []
+        value = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(value, Exception):
+            raise value
+        return list(value)
+
+
+def _spy(obj, name: str, event: asyncio.Event):
+    """Bir metodu sararak cagrildiginda Event set eder (sabit sleep yerine)."""
+    original = getattr(obj, name)
+
+    def wrapper(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        finally:
+            event.set()
+
+    setattr(obj, name, wrapper)
+
+
+async def _cancel(task) -> None:
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+# --- kesif ---------------------------------------------------------------
+
+async def test_discovery_writes_markets_and_tracks_tokens(monkeypatch, tmp_path):
+    monkeypatch.setattr(collector.gamma, "discover",
+                        _StubDiscover([_market(up="up1", down="down1")]))
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    markets = await c.run_discovery_once()
+
+    assert [m.slug for m in markets] == ["btc-updown-5m-1789070700"]
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM markets")[0][0] == 1
+    assert c.tracked_tokens == {"up1", "down1"}
+    assert "btc-updown-5m-1789070700" in c.markets
+    archive.close()
+
+
+async def test_zero_market_discovery_is_an_error_with_a_running_count(
+        monkeypatch, tmp_path, caplog):
+    """Gorev 6 outcomes dogrulamasi beklenmedik etiketlerde her marketi sessizce
+    dusuruyor. Sifir market = "sistem hicbir market gormuyor"; tek sinyal budur.
+    """
+    monkeypatch.setattr(collector.gamma, "discover", _StubDiscover([]))
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    with caplog.at_level(logging.ERROR, logger="polybot.collector"):
+        await c.run_discovery_once()
+        await c.run_discovery_once()
+
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 2
+    assert c.empty_discovery_cycles == 2
+    # Ardisik sayac mesajda gorunmeli; operator kacinci turda oldugunu bilmeli.
+    assert "2" in errors[-1].getMessage()
+    archive.close()
+
+
+async def test_zero_market_counter_resets_after_a_good_cycle(monkeypatch, tmp_path):
+    stub = _StubDiscover([], [_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    await c.run_discovery_once()
+    assert c.empty_discovery_cycles == 1
+    await c.run_discovery_once()
+    assert c.empty_discovery_cycles == 0
+    archive.close()
+
+
+async def test_expired_markets_stop_being_tracked(monkeypatch, tmp_path):
+    """tracked_tokens surekli buyurse 5dk'lik marketler yuzunden token sayisi
+    saatler icinde yuzlere cikar ve her biri icin baglanti acilir."""
+    base = collector.utc_now()
+    old = _market(slug="btc-updown-5m-1", up="old_up", down="old_down", start=base)
+    later = base + timedelta(hours=1)
+    fresh = _market(slug="btc-updown-5m-2", up="new_up", down="new_down",
+                    start=later)
+    monkeypatch.setattr(collector.gamma, "discover", _StubDiscover([old], [fresh]))
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    await c.run_discovery_once()
+    assert c.tracked_tokens == {"old_up", "old_down"}
+    # Saat bir saat ilerledi: eski marketin penceresi coktan kapandi.
+    monkeypatch.setattr(collector, "utc_now", lambda: later)
+    await c.run_discovery_once()
+    assert c.tracked_tokens == {"new_up", "new_down"}
+    archive.close()
+
+
+async def test_discovery_loop_survives_a_failing_cycle(monkeypatch, tmp_path):
+    """Kesif hatasi toplayiciyi dusurmez."""
+    stub = _StubDiscover(RuntimeError("gamma patladi"), [_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    wrote = asyncio.Event()
+    _spy(archive, "write_market", wrote)
+
+    task = asyncio.create_task(c._discovery_loop())
+    await asyncio.wait_for(wrote.wait(), timeout=2)
+    await _cancel(task)
+
+    assert stub.calls >= 2
+    archive.close()
+
+
+# --- defter mesajlari: sicak yol arsive DOKUNMAZ -------------------------
+
+async def test_book_message_updates_memory_but_never_writes_to_archive(tmp_path):
+    """Canlida tek marketin iki token'i ~252 msg/sn uretiyor; her mesajda
+    defter yazmak saniyede ~25.000 satir demek ve bizi 1013 ile attiran davranis.
+
+    `flush()` cagrilmadan sorgu sormak bu testi degersiz kilardi: yazici
+    tamponluyor, yazsak da sayac sifir gorunurdu."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    c.handle_book_message(BOOK_UP)
+
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM books")[0][0] == 0
+    # Mesaj gercekten islendi (bos gecmedi) ve ayni defterin ornekleyici
+    # tarafindan yazildiginda satir uretecegi kanitlanir: yani yukaridaki
+    # sifir "hicbir sey olmadi"dan degil, "yazilmadi"dan geliyor.
+    assert c.book_store.book(TOKEN_UP) is not None
+    c.sample_books_once()
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM books")[0][0] > 0
+    archive.close()
+
+
+async def test_book_callback_never_raises(tmp_path):
+    """Callback'ten kacan istisna bir yeniden baglanmaya ve o parcadaki tum
+    mesajlarin kaybina mal olur."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    def boom(msg):
+        raise RuntimeError("bozuk mesaj")
+
+    c.book_store.handle = boom
+    c.handle_book_message(BOOK_UP)          # istisna disari cikmamali
+    c.handle_book_message("mesaj degil")
+    archive.close()
+
+
+async def test_price_change_without_snapshot_creates_no_book(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    c.handle_book_message(PRICE_CHANGE)
+
+    assert c.book_store.books == {}
+    c.sample_books_once()
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM books")[0][0] == 0
+    archive.close()
+
+
+# --- sabit kadansli ornekleme -------------------------------------------
+
+async def test_sample_books_loop_writes_rows(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path, book_sample_hz=200.0), archive)
+    c.handle_book_message(BOOK_UP)
+    sampled = asyncio.Event()
+    _spy(archive, "write_book", sampled)
+
+    task = asyncio.create_task(c._sample_books_loop())
+    await asyncio.wait_for(sampled.wait(), timeout=2)
+    await _cancel(task)
+
+    archive.flush()
+    rows = archive.query("SELECT DISTINCT token_id FROM books")
+    assert rows == [(TOKEN_UP,)]
+    archive.close()
+
+
+def test_empty_books_are_not_sampled(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c.book_store.books["bos_token"] = OrderBook("bos_token")
+
+    c.sample_books_once()
+
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM books")[0][0] == 0
+    archive.close()
+
+
+# --- trade'ler ------------------------------------------------------------
+
+def test_last_trade_price_is_archived(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    c.handle_book_message(LAST_TRADE)
+
+    archive.flush()
+    rows = archive.query(
+        "SELECT token_id, price, size, side, fee_rate_bps FROM trades")
+    assert rows == [(LAST_TRADE["asset_id"], 0.999, 10.0, "SELL", 0.0)]
+    ts = archive.query("SELECT ts FROM trades")[0][0]
+    assert ts.timestamp() == 1789070946.199
+    archive.close()
+
+
+def test_malformed_trade_is_skipped_not_archived(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    c.handle_book_message({"event_type": "last_trade_price", "asset_id": "t",
+                           "price": "abc", "size": "1", "timestamp": "1"})
+
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM trades")[0][0] == 0
+    archive.close()
+
+
+# --- fiyat tick'leri ------------------------------------------------------
+
+def test_handle_price_archives_tick(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    tick = PriceTick(datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc),
+                     "polymarket_rtds", "btcusdt", 77216.0)
+
+    c.handle_price(tick)
+
+    archive.flush()
+    assert archive.query("SELECT symbol, price FROM prices") == [("btcusdt", 77216.0)]
+    archive.close()
+
+
+# --- C4: sink arizasi sayilir ve yukseltilir ------------------------------
+
+def test_repeated_sink_failures_escalate_and_name_the_consequence(tmp_path, caplog):
+    """Kalici sink arizasi = gelen her kaydin sessizce kaybi. Tick basina
+    traceback basmak bunu siradan log gurultusu gibi gosterirdi."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    def boom(_tick):
+        raise OSError("disk dolu")
+
+    archive.write_price = boom
+    tick = PriceTick(datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc),
+                     "polymarket_rtds", "btcusdt", 1.0)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        for _ in range(collector.SINK_FAILURE_ALERT_EVERY):
+            c.handle_price(tick)
+
+    assert c.sink_failures == collector.SINK_FAILURE_ALERT_EVERY
+    # Her arizada log basilmaz; esikte yukseltilir.
+    assert len(caplog.records) < collector.SINK_FAILURE_ALERT_EVERY
+    escalated = [r for r in caplog.records
+                 if r.levelno >= logging.ERROR
+                 and str(collector.SINK_FAILURE_ALERT_EVERY) in r.getMessage()]
+    assert escalated, "esikte yukseltilmis bir ERROR bekleniyordu"
+    archive.close()
+
+
+def test_sink_recovery_resets_the_failure_count(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    real = archive.write_price
+
+    def boom(_tick):
+        raise OSError("disk dolu")
+
+    archive.write_price = boom
+    tick = PriceTick(datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc),
+                     "polymarket_rtds", "btcusdt", 1.0)
+    c.handle_price(tick)
+    assert c.sink_failures == 1
+
+    archive.write_price = real
+    c.handle_price(tick)
+    assert c.sink_failures == 0
+    archive.close()
+
+
+# --- C5: CLOB supervizoru -------------------------------------------------
+
+async def test_clob_supervisor_restarts_stream_when_tokens_change(
+        monkeypatch, tmp_path):
+    """5dk'lik marketler surekli yenileniyor. Supervizor olmadan collector
+    yalnizca acilistaki marketlere abone kalir ve arsiv bir sure sonra bosalir."""
+    calls: list[list[str]] = []
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        calls.append(list(token_ids))
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"a"})
+
+    task = asyncio.create_task(c._clob_supervisor())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    started.clear()
+
+    c._set_tracked_tokens({"a", "b"})
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(stopped.wait(), timeout=2)
+    await _cancel(task)
+
+    assert [sorted(call) for call in calls] == [["a"], ["a", "b"]]
+    # Canli kumenin kendisi gecilseydi ilk cagrinin icerigi sonradan degisirdi.
+    assert calls[0] == ["a"]
+    archive.close()
+
+
+async def test_clob_supervisor_does_not_restart_when_tokens_are_unchanged(
+        monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+    started = asyncio.Event()
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        calls.append(list(token_ids))
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"a"})
+
+    task = asyncio.create_task(c._clob_supervisor())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    # Ayni kume: yeniden baslatma olmamali (her yeniden baslatma bir abonelik
+    # kesintisi ve yeni baglanti demek).
+    c._set_tracked_tokens({"a"})
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    await _cancel(task)
+
+    assert len(calls) == 1
+    archive.close()
+
+
+async def test_clob_supervisor_cancels_stream_on_shutdown(monkeypatch, tmp_path):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"a"})
+
+    task = asyncio.create_task(c._clob_supervisor())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await _cancel(task)
+
+    await asyncio.wait_for(stopped.wait(), timeout=2)
+    archive.close()
+
+
+# --- flush dongusu --------------------------------------------------------
+
+async def test_flush_loop_flushes_periodically(monkeypatch, tmp_path):
+    monkeypatch.setattr(collector, "FLUSH_INTERVAL_S", 0.001)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    flushed = asyncio.Event()
+    c.handle_price(PriceTick(datetime(2026, 9, 10, tzinfo=timezone.utc),
+                             "polymarket_rtds", "btcusdt", 1.0))
+    _spy(archive, "flush", flushed)
+
+    task = asyncio.create_task(c._flush_loop())
+    await asyncio.wait_for(flushed.wait(), timeout=2)
+    await _cancel(task)
+
+    assert archive.query("SELECT count(*) FROM prices")[0][0] == 1
+    archive.close()
+
+
+# --- giris noktasi: C1 ve C2 ---------------------------------------------
+
+class _FakeArchive:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeDPI:
+    def __init__(self, *args, **kwargs):
+        self.ensured = False
+
+    def ensure_running(self):
+        self.ensured = True
+        return True
+
+
+async def test_run_collector_passes_guard_interval_explicitly(monkeypatch, tmp_path):
+    """C1: guard'in tazelik toleransi interval_s'ten turuyor (2 * interval_s).
+    Varsayilana guvenmek iliskiyi cagri yerinde gorunmez kilar."""
+    seen = {}
+
+    class _FakeGuard:
+        def __init__(self, dpi, probe, interval_s=None, **kwargs):
+            seen["interval_s"] = interval_s
+
+        async def run(self):
+            return None
+
+    class _FakeCollector:
+        def __init__(self, config, archive, guard=None, client=None):
+            seen["guard"] = guard
+
+        async def run(self):
+            return None
+
+    monkeypatch.setattr(collector, "ConnectionGuard", _FakeGuard)
+    monkeypatch.setattr(collector, "Collector", _FakeCollector)
+
+    await collector._run_collector(_config(tmp_path), _FakeArchive(),
+                                   client=object(), dpi=_FakeDPI())
+
+    assert seen["interval_s"] == collector.GUARD_INTERVAL_S
+    assert seen["interval_s"] is not None
+
+
+async def test_amain_closes_archive_and_explains_the_wait_on_ctrl_c(
+        monkeypatch, tmp_path, caplog):
+    """C2: guard kurtarmasi `asyncio.to_thread` ile calisir ve baslamis bir
+    thread iptal edilemez; ekranda UAC promptu varken Ctrl+C kapanisi asabilir."""
+    archives = []
+
+    def make_archive(*args, **kwargs):
+        archives.append(_FakeArchive())
+        return archives[-1]
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def boom(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(collector, "load_config", lambda: _config(tmp_path))
+    monkeypatch.setattr(collector, "GoodbyeDPI", _FakeDPI)
+    monkeypatch.setattr(collector, "Archive", make_archive)
+    monkeypatch.setattr(collector, "_make_client", lambda config: _FakeClient())
+    monkeypatch.setattr(collector, "_run_collector", boom)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        await collector._amain()
+
+    assert archives and archives[0].closed, "arsiv her halukarda kapatilmali"
+    text = " ".join(r.getMessage() for r in caplog.records).lower()
+    assert "uac" in text
+
+
+# --- run(): butun katmanlarin baglanmasi ---------------------------------
+
+async def test_run_starts_discovery_price_and_book_layers(monkeypatch, tmp_path):
+    """run() bir yazim hatasiyla bir katmani hic baslatmazsa surec saglikli
+    gorunur ve o katmanin verisi arsivde hic olusmaz."""
+    stub = _StubDiscover([_market(up="up1", down="down1")])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 3600)
+    monkeypatch.setattr(collector, "FLUSH_INTERVAL_S", 3600)
+    clob_started = asyncio.Event()
+    rtds_started = asyncio.Event()
+    seen = {}
+
+    async def fake_clob(config, token_ids, on_message, *args, **kwargs):
+        seen["clob_tokens"] = sorted(token_ids)
+        seen["on_message"] = on_message
+        clob_started.set()
+        await asyncio.Event().wait()
+
+    async def fake_rtds(config, symbols, on_tick, *args, **kwargs):
+        seen["symbols"] = list(symbols)
+        seen["on_tick"] = on_tick
+        rtds_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_clob)
+    monkeypatch.setattr(collector.rtds, "stream", fake_rtds)
+    archive = Archive(tmp_path)
+    config = _config(tmp_path, book_sample_hz=200.0)
+    c = Collector(config, archive)
+    sampled = asyncio.Event()
+    _spy(archive, "write_book", sampled)
+
+    task = asyncio.create_task(c.run())
+    await asyncio.wait_for(clob_started.wait(), timeout=2)
+    await asyncio.wait_for(rtds_started.wait(), timeout=2)
+    # Defter ornekleme dongusu de ayakta: sicak yol yazmadigina gore arsivde
+    # defter satiri ancak bu donguden gelebilir. Mesaj kesfin izledigi
+    # token'a ait olmali, aksi halde olu defter olarak dusurulur.
+    c.handle_book_message({**BOOK_UP, "asset_id": "up1"})
+    await asyncio.wait_for(sampled.wait(), timeout=2)
+    await _cancel(task)
+
+    assert stub.calls == 1                      # acilista bir kesif turu
+    assert seen["clob_tokens"] == ["down1", "up1"]
+    assert seen["on_message"] == c.handle_book_message
+    assert seen["symbols"] == config.assets
+    assert seen["on_tick"] == c.handle_price
+    archive.close()
+
+
+# --- self-review sonrasi eklenenler --------------------------------------
+
+def test_books_of_untracked_tokens_are_dropped_not_sampled_forever(tmp_path):
+    """Suresi dolmus marketin defteri bellekte kalirsa 1 Hz ile sonsuza kadar
+    arsivlenir: saatler sonra arsivin cogu donmus olu defter olur."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"baska_token"})
+
+    c.handle_book_message(BOOK_UP)          # TOKEN_UP artik izlenmiyor
+    c.sample_books_once()
+
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM books")[0][0] == 0
+    assert TOKEN_UP not in c.book_store.books
+
+
+async def test_clob_supervisor_restarts_a_stream_that_died_on_its_own(
+        monkeypatch, tmp_path):
+    """stream() beklenmedik bicimde donerse (butun parcalar hata ile bitti)
+    kimse fark etmezse CLOB verisi bir daha hic gelmez ve surec saglikli
+    gorunur."""
+    starts = []
+    restarted = asyncio.Event()
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        starts.append(list(token_ids))
+        if len(starts) == 1:
+            return                          # ilk deneme kendiliginden bitti
+        restarted.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    monkeypatch.setattr(collector, "SUPERVISOR_RECHECK_S", 0.01)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"a"})
+
+    task = asyncio.create_task(c._clob_supervisor())
+    await asyncio.wait_for(restarted.wait(), timeout=2)
+    await _cancel(task)
+
+    assert starts == [["a"], ["a"]]
+    archive.close()

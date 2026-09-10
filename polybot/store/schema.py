@@ -33,6 +33,16 @@ SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS trades (
+        ts           TIMESTAMPTZ,
+        token_id     VARCHAR,
+        price        DOUBLE,
+        size         DOUBLE,
+        side         VARCHAR,
+        fee_rate_bps DOUBLE
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS resolutions (
         market_id    VARCHAR PRIMARY KEY,
         outcome      VARCHAR,

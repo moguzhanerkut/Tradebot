@@ -83,3 +83,27 @@ def test_timestamps_read_back_as_utc_aware(tmp_path):
     assert start.utcoffset() == timedelta(0)
     assert start.strftime("%Y-%m-%dT%H:%M:%S%z") == "2026-09-10T12:00:00+0000"
     a.close()
+
+
+def test_trade_roundtrip(tmp_path):
+    """last_trade_price mesajlari gerceklesen islemleri veriyor; Faz 3
+    kalibrasyonu icin arsivlenir."""
+    a = Archive(tmp_path)
+    ts = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    a.write_trade(ts, "tok_up", 0.999, 10.0, "SELL", 0.0)
+    a.flush()
+    assert a.query("SELECT ts, token_id, price, size, side, fee_rate_bps FROM trades") == [
+        (ts, "tok_up", 0.999, 10.0, "SELL", 0.0)
+    ]
+    a.close()
+
+
+def test_trade_buffer_counts_toward_the_flush_threshold(tmp_path):
+    """Trade'ler tamponda birikip esige sayilmazsa kapanisa kadar diske inmez."""
+    a = Archive(tmp_path, flush_every=2)
+    ts = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    a.write_trade(ts, "tok_up", 0.5, 1.0, "BUY", 0.0)
+    assert a.query("SELECT count(*) FROM trades")[0][0] == 0
+    a.write_trade(ts, "tok_up", 0.6, 1.0, "BUY", 0.0)
+    assert a.query("SELECT count(*) FROM trades")[0][0] == 2
+    a.close()
