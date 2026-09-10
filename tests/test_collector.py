@@ -807,3 +807,92 @@ async def test_one_failing_sink_escalates_even_while_others_succeed(
                  and str(collector.SINK_FAILURE_ALERT_EVERY) in r.getMessage()]
     assert escalated, "basarisiz sink icin C4 ERROR'u atesleme"
     archive.close()
+
+
+# --- duzeltme turu 2: takili kalan saglik yoklamasi ----------------------
+
+async def test_a_stuck_unhealthy_guard_keeps_escalating(
+        monkeypatch, tmp_path, caplog):
+    """Guard'in yoklama gorevi olur ya da DPI ayaga kalkmazsa kesif suresiz
+    duraklar: canli marketler suresi dolup duser, tracked_tokens bosalir ve
+    (Bulgu 1 duzeltmesi geregi) arsive hicbir sey yazilmaz. Tek bir bayat
+    uyari satiri bunu gorunmez kilar; sayac periyodik olarak tekrar bagirmali."""
+    stub = _StubDiscover([_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+    monkeypatch.setattr(collector, "HEALTH_SKIP_ALERT_EVERY", 3)
+    archive = Archive(tmp_path)
+    guard = _FakeGuard(healthy=False, checks_needed=9)
+    c = Collector(_config(tmp_path), archive, guard)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        task = asyncio.create_task(c._discovery_loop())
+        await asyncio.wait_for(guard.checked.wait(), timeout=2)
+        await _cancel(task)
+
+    assert stub.calls == 0
+    assert c.skipped_discovery_cycles >= 6
+    # Sonuc adiyla anilmali: "baglanti blipledi" degil, "arsive yazilmiyor".
+    escalations = [r for r in caplog.records
+                   if r.levelno >= logging.ERROR
+                   and "ARSIVE HICBIR SEY YAZILMIYOR" in r.getMessage()]
+    assert len(escalations) >= 2, "esik asildikca yeniden bagirmali"
+    assert "3" in escalations[0].getMessage()     # kacinci tur oldugu yazili
+    archive.close()
+
+
+async def test_recovery_after_skipped_cycles_resets_and_reports(
+        monkeypatch, tmp_path, caplog):
+    stub = _StubDiscover([_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+    monkeypatch.setattr(collector, "HEALTH_SKIP_ALERT_EVERY", 3)
+    archive = Archive(tmp_path)
+    guard = _FakeGuard(healthy=False, checks_needed=4)
+    c = Collector(_config(tmp_path), archive, guard)
+    discovered = asyncio.Event()
+    _spy(archive, "write_market", discovered)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        task = asyncio.create_task(c._discovery_loop())
+        await asyncio.wait_for(guard.checked.wait(), timeout=2)
+        skipped = c.skipped_discovery_cycles
+        guard.healthy = True
+        await asyncio.wait_for(discovered.wait(), timeout=2)
+        await _cancel(task)
+
+    assert skipped >= 3
+    assert c.skipped_discovery_cycles == 0
+    recovery = [r for r in caplog.records if "kesif suruyor" in r.getMessage()]
+    assert len(recovery) == 1
+    assert str(skipped) in recovery[0].getMessage() or "atlanan" in recovery[0].getMessage()
+    archive.close()
+
+
+async def test_health_check_failure_does_not_kill_the_discovery_loop(
+        monkeypatch, tmp_path):
+    """Saglik yoklamasi dongunun `except` bloğunun disindaydi: bugun duz bir
+    alan okumasi oldugu icin zararsiz, ama patlarsa dongu tumden olurdu."""
+    stub = _StubDiscover([_market()])
+    monkeypatch.setattr(collector.gamma, "discover", stub)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+    archive = Archive(tmp_path)
+
+    class _BoomGuard:
+        def __init__(self):
+            self.calls = 0
+
+        def is_healthy(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("guard patladi")
+            return True
+
+    c = Collector(_config(tmp_path), archive, _BoomGuard())
+    discovered = asyncio.Event()
+    _spy(archive, "write_market", discovered)
+
+    task = asyncio.create_task(c._discovery_loop())
+    await asyncio.wait_for(discovered.wait(), timeout=2)
+    await _cancel(task)
+    archive.close()

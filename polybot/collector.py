@@ -46,6 +46,12 @@ SUPERVISOR_RECHECK_S = 30.0
 # defter degerli), sonra token'lar birakilir. Birakilmazsa token sayisi
 # saatler icinde yuzlere cikar ve her 8 token icin bir baglanti acilir.
 MARKET_RETENTION_S = 120.0
+# Baglanti bozuk oldugu icin atlanan kesif turu bu sayida birikince yeniden
+# ERROR basilir. Tek bir gecis satiri yetmez: guard'in yoklama gorevi olur ya
+# da DPI ayaga kalkmazsa kesif suresiz durur, marketler suresi dolup duser ve
+# arsiv tamamen susar - bu projenin en kotu sonucu, sessizce hicbir sey
+# toplamak.
+HEALTH_SKIP_ALERT_EVERY = 5
 # Ardisik sink arizasi bu sayida birikince ERROR ile yukseltilir. Her arizada
 # traceback basmak (canlida ~6 tick/sn) kalici veri kaybini siradan log
 # gurultusu gibi gosterirdi.
@@ -104,6 +110,8 @@ class Collector:
         self.clob_restarts = 0
         # None = guard'a hic bakilmadi; gecis loglari icin.
         self._connection_healthy: bool | None = None
+        # Baglanti bozuk diye arka arkaya atlanan kesif turu sayisi.
+        self.skipped_discovery_cycles = 0
         self._tokens_changed = asyncio.Event()
 
     # --- arsiv erisimi ---------------------------------------------------
@@ -214,12 +222,19 @@ class Collector:
         return markets
 
     def _connection_ok(self) -> bool:
-        """Guard baglantiyi bozuk BILIYORSA False; saglik gecislerini loglar.
+        """Kesif turu calistirilsin mi. Atlanan turlari sayar ve bagirir.
 
         Yalnizca `is_healthy()` okunur: `trading_allowed` bu fazda anlamsizdir
-        (islem yok) ve bayatlik olcutu guard dongusu olurse kesfi de sessizce
-        durdururdu. Kural "bilerek bozuksa deneme"dir; guard yoksa ya da bir
-        sey bilmiyorsa kesif calisir - arsivlemeyi durduran varsayilan olmaz.
+        (islem yok). Guard yoksa kesif her zaman calisir.
+
+        DIKKAT - burasi fail-open DEGIL: `ConnectionGuard.__init__`
+        `_healthy = False` ile basliyor, yani ilk basarili yoklamaya kadar ve
+        yoklama dongusu bozuk durumdayken olurse SONSUZA KADAR bu metot False
+        doner. Kesif durunca canli marketler suresi dolup duser, izlenen token
+        kalmaz ve arsive hicbir sey yazilmaz. Bu yuzden atlama gorunmez
+        olamaz: tek bir gecis satiri degil, C3'teki sifir-market sayaciyla
+        ayni desende, `HEALTH_SKIP_ALERT_EVERY` turda bir sonucu adiyla anan
+        bir ERROR basilir.
         """
         if self.guard is None:
             return True
@@ -227,21 +242,40 @@ class Collector:
         if healthy != self._connection_healthy:
             self._connection_healthy = healthy
             if healthy:
-                log.info("baglanti saglikli, kesif suruyor")
+                log.info(
+                    "baglanti saglikli, kesif suruyor (atlanan tur: %d)",
+                    self.skipped_discovery_cycles,
+                )
             else:
                 log.warning(
                     "baglanti bozuk (guard yoklamasi basarisiz): kesif "
                     "duraklatildi, olu link uzerinden Gamma dovulmeyecek"
                 )
-        return healthy
+        if healthy:
+            self.skipped_discovery_cycles = 0
+            return True
+        self.skipped_discovery_cycles += 1
+        count = self.skipped_discovery_cycles
+        if count % HEALTH_SKIP_ALERT_EVERY == 0:
+            log.error(
+                "baglanti %d turdur bozuk (~%.0f sn): hicbir market "
+                "kesfedilmiyor, suresi dolan marketler izlemeden dusuyor ve "
+                "ARSIVE HICBIR SEY YAZILMIYOR. Guard'in yoklama gorevi olmus "
+                "ya da GoodbyeDPI ayaga kalkmamis olabilir; elle bakilmali.",
+                count, count * DISCOVERY_INTERVAL_S,
+            )
+        return False
 
     async def _discovery_loop(self) -> None:
         """Periyodik kesif. Kesif hatasi toplayiciyi dusurmez."""
         while True:
             await asyncio.sleep(DISCOVERY_INTERVAL_S)
-            if not self._connection_ok():
-                continue
             try:
+                # Saglik kontrolu de `try` icinde: bugun duz bir alan okumasi
+                # ama disarida kalirsa ileride patlayan bir guard butun kesif
+                # dongusunu sessizce oldururdu.
+                if not self._connection_ok():
+                    continue
                 await self.run_discovery_once()
             except asyncio.CancelledError:
                 raise
