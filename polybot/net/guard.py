@@ -53,21 +53,32 @@ class ConnectionGuard:
         age_s = (utc_now() - self._last_ok_ts).total_seconds()
         return age_s < 2 * self._interval_s
 
-    def _attempt_recovery(self) -> None:
+    def _reset_backoff(self) -> None:
+        """Geri cekilme kotasini sifirlar.
+
+        Basarili bir yoklamadan sonra da cagrilir: DPI elle duzeltildiyse
+        bekleyen atlama kotasi bir sonraki ILGISIZ arizaya tasinmamalidir.
+        """
+        self._restart_failures = 0
+        self._restart_skips_left = 0
+
+    async def _attempt_recovery(self) -> None:
         """DPI'i geri getirmeyi dener. Saglik dongusune istisna sizdirmaz."""
         if self._restart_skips_left > 0:
             self._restart_skips_left -= 1
             return
         try:
-            recovered = bool(self._dpi.ensure_running())
+            # ensure_running() tasklist calistirir ve UAC istemi acar; istem
+            # ekranda durdugu surece bloke olur. Dogrudan cagrilirsa ayni olay
+            # dongusundeki WS okuyuculari da durur ve arsivde bosluk olusur.
+            recovered = bool(await asyncio.to_thread(self._dpi.ensure_running))
         except Exception:
             # DPI katmani (tasklist/PowerShell) patlarsa muhafiz olmemeli:
             # olen bir supervizor trading_allowed'i sessizce dondurur.
             log.exception("GoodbyeDPI kurtarma denemesi hata verdi")
             recovered = False
         if recovered:
-            self._restart_failures = 0
-            self._restart_skips_left = 0
+            self._reset_backoff()
             return
         self._restart_failures += 1
         self._restart_skips_left = min(2**self._restart_failures, _MAX_RESTART_BACKOFF)
@@ -91,6 +102,7 @@ class ConnectionGuard:
                 log.info("baglanti saglikli")
             self._healthy = True
             self._last_ok_ts = utc_now()
+            self._reset_backoff()
             self._healthy_event.set()
         else:
             if self._healthy:
@@ -101,12 +113,22 @@ class ConnectionGuard:
             self._healthy = False
             self._last_ok_ts = None
             self._healthy_event.clear()
-            self._attempt_recovery()
+            await self._attempt_recovery()
         return self._healthy
 
     async def wait_healthy(self) -> None:
-        """Baglanti saglikli olana kadar bekler."""
-        await self._healthy_event.wait()
+        """`trading_allowed` gercekten True olana kadar bekler.
+
+        Mandalin bir zamanlar set edilmis olmasi yetmez: supervizor olduyse
+        mandal bayat olarak set kalir ve bu metot hemen donerdi. Cagiran her
+        yerde `trading_allowed`'i yeniden kontrol etmek zorunda birakmamak
+        icin bayatlik burada da kapatilir.
+        """
+        while not self.trading_allowed:
+            # Bayat mandal artik uyandirmasin; yalnizca taze bir basarili
+            # yoklama yeniden set eder.
+            self._healthy_event.clear()
+            await self._healthy_event.wait()
 
     async def run(self) -> None:
         """Suresiz saglik denetim dongusu."""

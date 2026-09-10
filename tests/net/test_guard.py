@@ -1,4 +1,7 @@
 import asyncio
+import contextlib
+
+import pytest
 
 from polybot.net.guard import ConnectionGuard
 
@@ -73,13 +76,23 @@ async def test_wait_healthy_returns_once_healthy():
 
 
 class RaisingDPI:
-    """ensure_running() patlarsa saglik dongusu olmemeli."""
+    """ensure_running() patlarsa saglik dongusu olmemeli.
 
-    def __init__(self):
+    `reached` olayi N'inci cagrida set edilir; testler sabit bir sleep yerine
+    bu sinyali bekler. ensure_running() artik `asyncio.to_thread` uzerinden
+    calistigi icin olay dongusune `call_soon_threadsafe` ile dokunulur.
+    """
+
+    def __init__(self, signal_after: int = 2):
         self.ensure_calls = 0
+        self._signal_after = signal_after
+        self.reached = asyncio.Event()
+        self._loop = asyncio.get_running_loop()
 
     def ensure_running(self):
         self.ensure_calls += 1
+        if self.ensure_calls >= self._signal_after:
+            self._loop.call_soon_threadsafe(self.reached.set)
         raise OSError("tasklist cozulemedi")
 
 
@@ -111,13 +124,21 @@ async def test_dpi_exception_does_not_escape_check_once():
 
 
 async def test_run_loop_survives_dpi_exception():
-    dpi = RaisingDPI()
-    g = ConnectionGuard(dpi, probe=lambda: asyncio.sleep(0, False), interval_s=0.001)
+    dpi = RaisingDPI(signal_after=2)
+    g = ConnectionGuard(dpi, probe=lambda: asyncio.sleep(0, False), interval_s=0)
     task = asyncio.create_task(g.run())
-    await asyncio.sleep(0.05)
-    assert task.done() is False, "saglik dongusu DPI istisnasiyla olmemeli"
-    task.cancel()
-    assert dpi.ensure_calls > 1
+    try:
+        # Sabit bir sleep yerine acik sinyal: ikinci kurtarma denemesi
+        # gerceklestiyse dongu ilk istisnayi atlatmis demektir. (Eski hali
+        # 50ms'e 4 tur sigmasini umuyordu ve geri cekilme + traceback
+        # bicimlendirmesi yuzunden ara sira 1 denemede kaliyordu.)
+        await asyncio.wait_for(dpi.reached.wait(), timeout=5.0)
+        assert task.done() is False, "saglik dongusu DPI istisnasiyla olmemeli"
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert dpi.ensure_calls >= 2
 
 
 async def test_failed_restarts_back_off():
@@ -142,3 +163,88 @@ async def test_successful_restart_resets_backoff():
     before = dpi.ensure_calls
     await g.check_once()
     assert dpi.ensure_calls == before + 1, "basarili restart sonrasi geri cekilme sifirlanmali"
+
+
+async def test_successful_probe_clears_pending_backoff():
+    # DPI olur, UAC birkac kez reddedilir, sonra operator elle duzeltir.
+    # Bekleyen geri cekilme kotasi bir sonraki ILGISIZ arizaya tasinmamali.
+    dpi = FakeDPI(ok=False)
+    state = {"ok": False}
+
+    async def probe():
+        return state["ok"]
+
+    g = ConnectionGuard(dpi, probe=probe, interval_s=0.01)
+    for _ in range(4):
+        await g.check_once()
+    assert dpi.ensure_calls >= 1
+
+    state["ok"] = True
+    await g.check_once()
+    calls_before = dpi.ensure_calls
+
+    state["ok"] = False
+    await g.check_once()
+    assert dpi.ensure_calls == calls_before + 1, (
+        "basarili yoklama bekleyen geri cekilmeyi temizlemeli"
+    )
+
+
+async def test_wait_healthy_does_not_return_on_stale_latch():
+    state = {"ok": True}
+
+    async def probe():
+        return state["ok"]
+
+    g = ConnectionGuard(FakeDPI(), probe=probe, interval_s=0.01)
+    await g.check_once()
+    assert g.trading_allowed is True
+
+    # Supervizor durdu: mandal set kalir ama bilgi bayatlar.
+    await asyncio.sleep(0.05)
+    assert g.is_healthy() is True
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(g.wait_healthy(), timeout=0.1)
+
+    # Taze bir basarili yoklama geldiginde cozulur.
+    await g.check_once()
+    await asyncio.wait_for(g.wait_healthy(), timeout=1.0)
+    assert g.trading_allowed is True
+
+
+async def test_recovery_does_not_block_the_event_loop():
+    # ensure_running() UAC istemi ekranda durdugu surece bloke olur. Ayni
+    # dongudeki WS okuyuculari bu sure boyunca durmamali, yoksa arsivde
+    # bosluk olusur.
+    import threading
+    import time
+
+    release = threading.Event()
+
+    class BlockingDPI:
+        def __init__(self):
+            self.ensure_calls = 0
+
+        def ensure_running(self):
+            self.ensure_calls += 1
+            release.wait(timeout=10.0)
+            return False
+
+    # Serbest birakmayi olay dongusune bagli olmayan bir zamanlayici yapar:
+    # dongu bloke olsaydi testin kendisi de bunu yapamazdi.
+    timer = threading.Timer(1.0, release.set)
+    timer.start()
+    g = ConnectionGuard(BlockingDPI(), probe=lambda: asyncio.sleep(0, False), interval_s=0.01)
+    check = asyncio.create_task(g.check_once())
+    started = time.perf_counter()
+    # Dongu bloke olursa bu 50ms'lik uyku ancak ~1sn sonra donebilir.
+    await asyncio.sleep(0.05)
+    elapsed = time.perf_counter() - started
+    try:
+        assert elapsed < 0.5, (
+            f"olay dongusu engelleyici DPI cagrisi boyunca durdu ({elapsed:.2f}s)"
+        )
+    finally:
+        release.set()
+        timer.cancel()
+        await check

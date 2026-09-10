@@ -84,6 +84,12 @@ class GoodbyeDPI:
         return _parse_tasklist(proc.stdout)
 
     def is_running(self) -> bool:
+        """Calisan bir goodbyedpi.exe var mi.
+
+        `_pids()` gibi bu metot da tasklist calistirilamazsa RuntimeError
+        firlatir; "surec yok" ile "bakamadim" birbirine karistirilmaz.
+        Cagiran taraf bunu ele almalidir (bkz. ensure_running).
+        """
         return len(self._pids()) > 0
 
     def start(self) -> None:
