@@ -117,6 +117,31 @@ def test_real_fixture_all_parse():
         assert m.token_up and m.token_down
 
 
+# --- discover() ---------------------------------------------------------
+# Canli yakalama: /events?closed=false sayfalamasi yalnizca ~23.7 saat sonrasi
+# icin on-acilmis marketleri donduruyordu; su an islem goren pencereye hicbir
+# zaman ulasmiyordu. Bu yuzden discover slug'i hesaplar.
+
+NOW = 1789071663                 # pencere ortasi, kasten hizali degil
+ALIGNED_5M = 1789071600
+ALIGNED_15M = 1789071300
+
+
+def _freeze(monkeypatch, epoch: int) -> None:
+    from datetime import datetime, timezone
+    import polybot.feed.gamma as gamma
+    monkeypatch.setattr(
+        gamma, "utc_now", lambda: datetime.fromtimestamp(epoch, tz=timezone.utc)
+    )
+
+
+def _event(slug: str) -> dict:
+    return {"slug": slug, "markets": [{
+        "id": "id-" + slug, "clobTokenIds": ["up-" + slug, "down-" + slug],
+        "outcomes": ["Up", "Down"],
+    }]}
+
+
 class _FakeResponse:
     def __init__(self, events):
         self._events = events
@@ -128,51 +153,155 @@ class _FakeResponse:
         return self._events
 
 
-class _FakeClient:
-    """Sayfa sayfa event dondurur; istekleri kaydeder."""
+class _SlugClient:
+    """Istenen slug parametrelerine gore event dondurur; istekleri kaydeder.
 
-    def __init__(self, pages):
-        self._pages = list(pages)
+    known:     var olan slug'lar (digerleri bos doner, canli API'deki gibi)
+    fail_on:   bu slug bir istekte geciyorsa o istek hata atar
+    duplicate: her eslesen event iki kez dondurulur
+    extra:     her cevaba eklenen, istenmemis eventler
+    """
+
+    def __init__(self, known=(), fail_on=(), duplicate=False, extra=()):
+        self.known = set(known)
+        self.fail_on = set(fail_on)
+        self.duplicate = duplicate
+        self.extra = list(extra)
         self.calls = []
 
     async def get(self, url, headers=None, params=None):
         self.calls.append((url, headers, params))
-        return _FakeResponse(self._pages.pop(0) if self._pages else [])
+        slugs = [v for k, v in params if k == "slug"]
+        if self.fail_on & set(slugs):
+            raise RuntimeError("baglanti koptu")
+        events = [_event(s) for s in slugs if s in self.known]
+        if self.duplicate:
+            events = events * 2
+        return _FakeResponse(events + self.extra)
 
 
-async def test_discover_filters_by_config_assets_and_dedupes():
-    """parse_slug her varligi kabul eder; suzme config.assets ile burada yapilir."""
-    from polybot.core.config import load_config
+def _requested(client) -> list[str]:
+    return [v for _, _, params in client.calls for k, v in params if k == "slug"]
+
+
+def _config(**kw):
+    from polybot.core.config import Config
+    return Config(**kw)
+
+
+async def test_discover_asks_for_aligned_current_and_next_two_windows(monkeypatch):
+    """Slug epoch'u pencereye asagi yuvarlanir; simdiki + 2 sonraki istenir."""
     from polybot.feed.gamma import discover
 
-    events = json.loads(FIX.read_text(encoding="utf-8"))
-    # Ayni slug iki kez gelirse tek market olmali
-    page0 = events + [events[0], {"slug": "swe2-nkp-odd-2026-09-13", "markets": [{}]}]
-    client = _FakeClient([page0, []])
-    config = load_config()
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient()
 
-    markets = await discover(client, config)
+    await discover(client, _config(assets=["btc"], horizons=[900, 300]))
 
-    assets = [m.asset for m in markets]
-    assert assets == ["xrp", "sol", "eth"]      # zec ve bnb config disi
-    assert len(set(m.slug for m in markets)) == len(markets)
-    assert len(client.calls) == 2               # bos sayfada durur
-    assert client.calls[0][1]["User-Agent"] == config.user_agent
-
-
-async def test_discover_survives_one_malformed_event():
-    """Tek bozuk event tum kesif dongusunu oldurmemeli; Gorev 10 arsivi durur."""
-    from polybot.core.config import load_config
-    from polybot.feed.gamma import discover
-
-    events = json.loads(FIX.read_text(encoding="utf-8"))
-    bad = {
-        "slug": "btc-updown-5m-1789154700000",       # milisaniye epoch
-        "markets": [{"id": "bad", "clobTokenIds": '["a", "b"]',
-                     "outcomes": '["Up", "Down"]'}],
+    assert set(_requested(client)) == {
+        f"btc-updown-15m-{ALIGNED_15M}",
+        f"btc-updown-15m-{ALIGNED_15M + 900}",
+        f"btc-updown-15m-{ALIGNED_15M + 1800}",
+        f"btc-updown-5m-{ALIGNED_5M}",
+        f"btc-updown-5m-{ALIGNED_5M + 300}",
+        f"btc-updown-5m-{ALIGNED_5M + 600}",
     }
-    client = _FakeClient([[bad] + events, []])
 
-    markets = await discover(client, load_config())
 
-    assert [m.asset for m in markets] == ["xrp", "sol", "eth"]
+async def test_discover_covers_every_configured_asset(monkeypatch):
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient(known={
+        f"btc-updown-5m-{ALIGNED_5M}", f"eth-updown-5m-{ALIGNED_5M}",
+        f"sol-updown-5m-{ALIGNED_5M}", f"xrp-updown-5m-{ALIGNED_5M}",
+    })
+
+    markets = await discover(client, _config(horizons=[300]))
+
+    assert sorted(m.asset for m in markets) == ["btc", "eth", "sol", "xrp"]
+    assert all(m.horizon_s == 300 for m in markets)
+    assert markets[0].range_start.timestamp() == ALIGNED_5M
+
+
+async def test_discover_skips_slugs_that_do_not_exist(monkeypatch):
+    """Her varligin her ufku acilmiyor; bos cevap hata degil."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient(known={f"btc-updown-15m-{ALIGNED_15M}"})
+
+    markets = await discover(client, _config(assets=["btc"], horizons=[900, 300]))
+
+    assert [m.slug for m in markets] == [f"btc-updown-15m-{ALIGNED_15M}"]
+
+
+async def test_discover_survives_a_failing_request(monkeypatch):
+    """Bir istek patlarsa digerlerinin sonucu kaybolmamali."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    btc = f"btc-updown-5m-{ALIGNED_5M}"
+    eth = f"eth-updown-5m-{ALIGNED_5M}"
+    client = _SlugClient(known={btc, eth}, fail_on={btc})
+
+    markets = await discover(client, _config(assets=["btc", "eth"], horizons=[300]))
+
+    assert [m.slug for m in markets] == [eth]
+
+
+async def test_discover_dedupes_repeated_events(monkeypatch):
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient(known={f"btc-updown-5m-{ALIGNED_5M}"}, duplicate=True)
+
+    markets = await discover(client, _config(assets=["btc"], horizons=[300]))
+
+    assert len(markets) == 1
+
+
+async def test_discover_ignores_events_it_did_not_ask_for(monkeypatch):
+    """Istenmemis slug arsive girmemeli."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient(
+        known={f"btc-updown-5m-{ALIGNED_5M}"},
+        extra=[_event("doge-updown-5m-1789071600")],
+    )
+
+    markets = await discover(client, _config(assets=["btc"], horizons=[300]))
+
+    assert [m.asset for m in markets] == ["btc"]
+
+
+async def test_discover_ignores_unsupported_horizon(monkeypatch):
+    """Slug semasinda yalnizca 5m/15m var; baska ufuk istek uretmemeli."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient()
+
+    await discover(client, _config(assets=["btc"], horizons=[3600]))
+
+    assert client.calls == []
+
+
+async def test_discover_sends_browser_ua_and_explicit_limit(monkeypatch):
+    """Canli API limit varsayilani 20; slug sayisi kadar limit yollanmazsa
+    istenen slug'larin bir kismi sessizce dusuyor."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient()
+    config = _config(assets=["btc"], horizons=[900, 300])
+
+    await discover(client, config)
+
+    for url, headers, params in client.calls:
+        assert url == config.gamma_url
+        assert headers["User-Agent"] == config.user_agent
+        n_slugs = sum(1 for k, _ in params if k == "slug")
+        limits = [int(v) for k, v in params if k == "limit"]
+        assert limits and limits[0] >= n_slugs

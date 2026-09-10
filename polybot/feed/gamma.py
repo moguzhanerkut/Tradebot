@@ -9,7 +9,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
-from polybot.core.clock import twap_window_for
+from polybot.core.clock import twap_window_for, utc_now
 from polybot.core.types import Market
 
 log = logging.getLogger(__name__)
@@ -90,31 +90,71 @@ def market_from_event(event: dict) -> Market | None:
     )
 
 
-async def discover(client, config) -> list[Market]:
-    """Acik up/down marketleri kesfeder.
+_HORIZON_TAG = {v: k for k, v in _HORIZONS.items()}
 
-    limit 100'de tavanlanir, offset ile sayfalanir. ascending=false ile
-    en yeni baslayanlar once gelir.
+# Simdiki pencere + sonraki 2. Sonrakiler onceden abone olunabilsin diye alinir;
+# daha uzagi almanin anlami yok, marketler ~1 gun oncesinden aciliyor ama
+# yalnizca kendi penceresinde islem goruyor.
+_WINDOW_COUNT = 3
+
+
+def _window_slugs(asset: str, horizon_s: int, now_epoch: int) -> list[str]:
+    """Bir varlik/ufuk icin simdiki ve sonraki pencerelerin slug'lari."""
+    tag = _HORIZON_TAG.get(horizon_s)
+    if tag is None:
+        log.warning("slug semasinda karsiligi olmayan ufuk atlandi: %ss", horizon_s)
+        return []
+    start = (now_epoch // horizon_s) * horizon_s
+    return [
+        f"{asset}-updown-{tag}-{start + i * horizon_s}" for i in range(_WINDOW_COUNT)
+    ]
+
+
+async def discover(client, config) -> list[Market]:
+    """Acik up/down marketleri slug hesaplayarak kesfeder.
+
+    Sayfalama (closed=false + order=startDate) kullanilmaz: canli olcumde o
+    yol yalnizca ~24 saat sonrasi icin on-acilmis marketleri donduruyor, su an
+    islem goren pencereye hicbir zaman ulasmiyordu. Slug semasi
+    ({varlik}-updown-{5m|15m}-{pencere epoch'u}) tamamen deterministik oldugu
+    icin dogrudan hesaplanir.
+
+    Istekler varlik basina gruplanir: tek bir istegin patlamasi diger
+    varliklarin marketlerini goturmez.
     """
+    now_epoch = int(utc_now().timestamp())
     out: list[Market] = []
     seen: set[str] = set()
-    for offset in (0, 100, 200):
-        resp = await client.get(
-            config.gamma_url,
-            headers={"User-Agent": config.user_agent},
-            params={
-                "closed": "false", "limit": 100, "offset": offset,
-                "order": "startDate", "ascending": "false",
-            },
-        )
-        resp.raise_for_status()
-        events = resp.json()
-        if not events:
-            break
+    for asset in config.assets:
+        slugs = [
+            s
+            for horizon_s in config.horizons
+            for s in _window_slugs(asset, horizon_s, now_epoch)
+        ]
+        if not slugs:
+            continue
+        wanted = set(slugs)
+        # limit sart: canli API varsayilani 20 ve fazlasini sessizce kirpiyor.
+        params = [("slug", s) for s in slugs] + [("limit", str(len(slugs)))]
+        try:
+            resp = await client.get(
+                config.gamma_url,
+                headers={"User-Agent": config.user_agent},
+                params=params,
+            )
+            resp.raise_for_status()
+            events = resp.json()
+        except Exception:
+            # Tek varligin istegi patlarsa digerleri arsivlenmeye devam etsin.
+            log.warning("%s kesif istegi basarisiz", asset, exc_info=True)
+            continue
+        if not isinstance(events, list):
+            log.warning("%s icin beklenmeyen cevap tipi: %s", asset, type(events))
+            continue
         for ev in events:
-            m = market_from_event(ev)
-            if m and m.slug not in seen and m.asset in config.assets \
-                    and m.horizon_s in config.horizons:
-                seen.add(m.slug)
-                out.append(m)
+            m = market_from_event(ev) if isinstance(ev, dict) else None
+            if m is None or m.slug not in wanted or m.slug in seen:
+                continue
+            seen.add(m.slug)
+            out.append(m)
     return out
