@@ -6,6 +6,7 @@ dependencies = [
     "httpx>=0.28",
     "websockets>=17",
     "duckdb>=1.1",
+    "pytz",            # duckdb TIMESTAMPTZ degerlerini okurken zorunlu
     "pyarrow>=18",
     "numpy>=2.1",
     "fastapi>=0.115",
