@@ -39,3 +39,42 @@ def test_progress_one_at_and_after_end():
     end = datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone.utc)
     assert twap_progress(end, end, 60) == 1.0
     assert twap_progress(end + timedelta(seconds=5), end, 60) == 1.0
+
+
+def test_progress_zero_exactly_at_window_open():
+    """Pencerenin acildigi an tam sinir: ilerleme 0.0 olmali."""
+    end = datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone.utc)
+    now = end - timedelta(seconds=60)       # pencere tam bu an aciliyor
+    assert twap_progress(now, end, 60) == 0.0
+
+
+def test_progress_rejects_non_positive_window():
+    """Gecersiz pencere sessizce 0.0 donmemeli; fiyatlama motorunu yanlisliga surukler."""
+    end = datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone.utc)
+    with pytest.raises(ValueError):
+        twap_progress(end, end, 0)
+    with pytest.raises(ValueError):
+        twap_progress(end, end, -60)
+
+
+def test_progress_rejects_naive_now():
+    """Naive yerel saat sessizce hesaplanirsa TWAP UTC farki kadar kayar."""
+    end = datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="now"):
+        twap_progress(datetime(2026, 9, 10, 11, 59, 30), end, 60)
+
+
+def test_progress_rejects_naive_range_end():
+    now = datetime(2026, 9, 10, 11, 59, 30, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="range_end"):
+        twap_progress(now, datetime(2026, 9, 10, 12, 0, 0), 60)
+
+
+def test_progress_rejects_both_naive():
+    """Iki taraf da naive olunca sessizce hesaplaniyordu; artik hata."""
+    with pytest.raises(ValueError):
+        twap_progress(
+            datetime(2026, 9, 10, 11, 59, 30),
+            datetime(2026, 9, 10, 12, 0, 0),
+            60,
+        )
