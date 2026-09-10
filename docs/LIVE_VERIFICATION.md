@@ -407,3 +407,28 @@ yakalamalarda görüldüğü not edilmiş, ama **bu koşumda doğrulanamadı.**
 **1 ve 2 çözülmeden arşivlenen veri fiyatlama için kullanılamaz.** Şu anki
 haliyle `books` tablosu 15 saniyede bir örneklenmiş ve bir kısmı donmuş
 defter içeriyor; TWAP kalibrasyonu bu veriyle sessizce yanlış sonuç verir.
+
+
+---
+
+# Arşivi okuyacaklar için: `books` tablosunda boşluk ne demek
+
+> Bu not, Bulgu 1/2/3 düzeltildikten sonra (commit `3f36677`) eklendi.
+
+`books` tablosunda bir token için **ardışık iki örnekleme anında satır
+olmaması "toplanmadı" değil, "defter değişmedi" demektir.** Toplayıcı defteri
+yalnızca içeriği (fiyat/boyut seviyeleri) en son arşivlenen görüntüden
+farklıysa yazar; bir boşluk boyunca geçerli defter, boşluktan önceki son
+satırdır.
+
+Yani:
+
+- "her saniye her token için satır olmalı" varsayan bir kapsama kontrolü
+  **yanlış sonuç verir**; okurken forward-fill gerekir.
+- Ölçülen etki: 150 saniyelik canlı koşumda 7 056 olası örneğin 3 169'u
+  yazıldı, 3 887'si (%55) değişmediği için atlandı.
+
+Bu, Bulgu 3'ün (donmuş defterin taze `ts` ile tekrar tekrar yazılması)
+düzeltmesidir. Kural `polybot/collector.py::Collector.sample_books_once`
+içinde, aynı uyarı `polybot/store/schema.py` ve `Archive.write_book`
+docstring'inde de duruyor.

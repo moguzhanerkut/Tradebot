@@ -22,6 +22,19 @@ SCHEMA = [
         price  DOUBLE
     )
     """,
+    # BU TABLOYU SORGULAYACAKLAR ICIN - veri kumesinin en sasirtici ozelligi:
+    # bir token icin ARDISIK iki ornekleme aninda satir olmamasi "toplanmadi"
+    # DEGIL, "defter degismedi" demektir. Toplayici defteri yalnizca icerigi
+    # (fiyat/boyut seviyeleri) en son arsivlenen goruntuden farkliysa yazar;
+    # bir bosluk boyunca gecerli defter, bosluktan onceki son satirdir.
+    # Bu yuzden "her saniye satir olmali" varsayan bir sorgu (ornegin sayim
+    # tabanli bir kapsama kontrolu) yanlis sonuc verir; forward-fill gerekir.
+    # Gerekce: donmus bir defterin taze `ts` ile tekrar tekrar yazilmasi
+    # olculmus bir arizaydi (docs/LIVE_VERIFICATION.md Bulgu 3, ~24.000 bayat
+    # satir). Kural: polybot/collector.py::Collector.sample_books_once.
+    #
+    # `seq` kaynagin (CLOB) kendi ms zaman damgasidir, bizim sayacimiz degil;
+    # token basina monoton OLMAYABILIR (ayni ms'li guncellemeler geliyor).
     """
     CREATE TABLE IF NOT EXISTS books (
         ts       TIMESTAMPTZ,

@@ -304,3 +304,110 @@ def test_flush_every_zero_disables_automatic_flushing(tmp_path):
     a.flush()
     assert a.query("SELECT count(*) FROM prices")[0][0] == 2000
     a.close()
+
+
+class _FailsOneTable:
+    """Yalnizca belirtilen tablonun INSERT'ini reddeder; gerisi normal."""
+
+    def __init__(self, con, table):
+        self._con = con
+        self._table = table
+
+    def execute(self, *args, **kwargs):
+        if f"INSERT INTO {self._table}" in str(args[0]):
+            raise OSError("disk dolu")
+        return self._con.execute(*args, **kwargs)
+
+    def executemany(self, sql, rows):
+        if f"INSERT INTO {self._table}" in str(sql):
+            raise OSError("disk dolu")
+        return self._con.executemany(sql, rows)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _fill_all(a, t0):
+    a.write_price(PriceTick(t0, "polymarket_rtds", "btcusdt", 1.0))
+    a.write_book(BookSnapshot(t0, "tok", [BookLevel(0.5, 10.0)], [], seq=7))
+    a.write_trade(t0, "tok", 0.5, 1.0, "BUY", 0.0)
+
+
+def test_one_failing_table_does_not_discard_the_other_buffers(tmp_path):
+    """Uc tampon birden koparilip yalnizca patlayan tablo geri konursa,
+    digerlerinin satirlari sessizce yok olur - Collector._write istisnayi
+    yuttugu icin kimse fark etmez. Bu, yerine gectigi koddan daha kotudur."""
+    a = Archive(tmp_path, flush_every=0)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    _fill_all(a, t0)
+    good = a._con
+    a._con = _FailsOneTable(good, "prices")     # ILK tablo patliyor
+
+    try:
+        a.flush()
+    except OSError:
+        pass
+
+    a._con = good
+    # Patlayan tablonun disindaki satirlar kaybolmamis olmali.
+    assert a.query("SELECT count(*) FROM books")[0][0] == 1
+    assert a.query("SELECT count(*) FROM trades")[0][0] == 1
+    # Patlayan tablo yeniden denenmek uzere tamponda duruyor.
+    a.flush()
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 1
+
+
+def test_a_failing_table_is_reported_even_when_others_succeed(tmp_path):
+    a = Archive(tmp_path, flush_every=0)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    _fill_all(a, t0)
+    a._con = _FailsOneTable(a._con, "trades")   # SON tablo patliyor
+
+    try:
+        a.flush()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("ariza cagirana bildirilmeliydi")
+
+
+class _HalfWriter:
+    """executemany'nin ortasinda kopan sink: satirlarin bir kismini yazar."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def executemany(self, sql, rows):
+        self._con.executemany(sql, rows[:1])   # yarisi yazildi
+        raise OSError("yarida koptu")
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def test_slow_path_failure_is_all_or_nothing(tmp_path, monkeypatch):
+    """Yavas yol `INSERT..SELECT` gibi tek atomik ifade DEGIL: yarida
+    koparsa bir kismi yazilmis olur, _restore butun partiyi geri koyar ve
+    yeniden deneme o satirlari IKINCI kez yazardi."""
+    def boom(table, rows):
+        raise ValueError("arrow yok")
+
+    monkeypatch.setattr(writer, "_arrow_table", boom)
+    a = Archive(tmp_path, flush_every=0)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    for i in range(3):
+        a.write_price(PriceTick(t0 + timedelta(seconds=i), "polymarket_rtds",
+                                "btcusdt", float(i)))
+    good = a._con
+    a._con = _HalfWriter(good)
+
+    try:
+        a.flush()
+    except OSError:
+        pass
+
+    a._con = good
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 0, "yarim yazim geri alinmali"
+    a.flush()      # yeniden deneme
+    assert a.query("SELECT price FROM prices ORDER BY ts") == [(0.0,), (1.0,), (2.0,)]
+    a.close()

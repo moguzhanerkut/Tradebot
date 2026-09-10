@@ -113,9 +113,16 @@ class Archive:
         self._books: list[tuple] = []
         self._trades: list[tuple] = []
         self._dropped: dict[str, int] = {}
-        # Yazma yolu ile cursor dogurmayi ayni kilit korur: ikisi de
-        # `self._con` uzerinde is gorur. RLock cunku close() flush() cagirir.
+        # IKI AYRI KILIT, bilerek:
+        #   _lock        -> baglanti (INSERT, cursor dogurma). Bir flush bunu
+        #                   yazim boyunca tutar.
+        #   _buffer_lock -> tampon listeleri. Yalnizca mikrosaniyeler tutulur.
+        # Tek kilit olsaydi tamponlama (olay dongusu) yazimi (is parcacigi)
+        # beklerdi ve Bulgu 2'nin kucuk bir surumu geri gelirdi. Kilit sirasi
+        # HER ZAMAN _buffer_lock -> _lock; close() bu yuzden flush'i kilit
+        # DISINDA cagirir.
         self._lock = threading.RLock()
+        self._buffer_lock = threading.RLock()
         self._drop_events: dict[str, int] = {}
 
     def write_market(self, m: Market) -> None:
@@ -128,31 +135,45 @@ class Archive:
             )
 
     def write_price(self, t: PriceTick) -> None:
-        self._prices.append((t.ts, t.source, t.symbol, t.price))
-        self._maybe_flush()
+        # Kilit sart: flush tamponu kopardigi anla Arrow'a cevirdigi an
+        # arasinda eklenen bir satir kopan listeye dusup kaybolabilirdi.
+        # Pencere mikrosaniye ama kaybin turu tam da kopar-yaz-geri koy
+        # duzeninin ortadan kaldirmak icin var oldugu tur.
+        with self._buffer_lock:
+            self._prices.append((t.ts, t.source, t.symbol, t.price))
+            self._maybe_flush()
 
     def write_book(self, s: BookSnapshot) -> None:
         """Defter goruntusunu tamponlar.
 
         FAZ 2 OKUYUCUSU ICIN: `books` tablosunda bir token icin ARDISIK iki
-        ornekleme aninda satir gormemek "toplanmadi" demek DEGIL, "degismedi"
-        demektir. Toplayici defteri yalnizca kaynak zaman damgasi (`seq`)
-        ilerlediginde yazar; iki satir arasindaki bosluk boyunca gecerli
-        defter, o bosluktan onceki son satirdir. Bu, donmus defterin taze
-        zaman damgasiyla tekrar tekrar yazilmasini engellemek icin bilerek
-        boyledir (canlida 7 turda ~24.000 bayat satir olculdu).
+        ornekleme aninda satir gormemek "toplanmadi" demek DEGIL, "defter
+        degismedi" demektir; o bosluk boyunca gecerli defter, bosluktan
+        onceki son satirdir.
+
+        Toplayici defteri yalnizca ICERIGI (fiyat/boyut seviyeleri) en son
+        arsivlenen goruntuden farkliysa yazar - `seq` ilerledi diye degil.
+        `seq` tek basina iki yonde de yanlis olurdu: donmus defterde
+        ilerlemez (canlida 7 turda ~24.000 bayat satir olculdu), ayni
+        milisaniyeli guncellemelerde ise defter degistigi halde ilerlemez
+        (`OrderBook._accept_delta`), yani gercek bir degisiklik yazilmadan
+        gecerdi. Kural `collector.sample_books_once` icindedir.
         """
-        for lvl in s.bids:
-            self._books.append((s.ts, s.token_id, "bid", lvl.price, lvl.size, s.seq))
-        for lvl in s.asks:
-            self._books.append((s.ts, s.token_id, "ask", lvl.price, lvl.size, s.seq))
-        self._maybe_flush()
+        with self._buffer_lock:
+            for lvl in s.bids:
+                self._books.append(
+                    (s.ts, s.token_id, "bid", lvl.price, lvl.size, s.seq))
+            for lvl in s.asks:
+                self._books.append(
+                    (s.ts, s.token_id, "ask", lvl.price, lvl.size, s.seq))
+            self._maybe_flush()
 
     def write_trade(self, ts, token_id: str, price: float, size: float,
                     side: str, fee_rate_bps: float | None = None) -> None:
         """Gerceklesen islem (`last_trade_price`). Faz 3 kalibrasyonu icin."""
-        self._trades.append((ts, token_id, price, size, side, fee_rate_bps))
-        self._maybe_flush()
+        with self._buffer_lock:
+            self._trades.append((ts, token_id, price, size, side, fee_rate_bps))
+            self._maybe_flush()
 
     def _trim(self, name: str, rows: list) -> None:
         """Tamponu ust sinirda tutar; dusurulen satirlari loglar."""
@@ -208,8 +229,22 @@ class Archive:
                 "dusuluyor (%d satir)", table, len(rows), exc_info=True,
             )
             placeholders = ",".join("?" * len(_ARROW_SCHEMAS[table]))
-            self._con.executemany(
-                f"INSERT INTO {table} VALUES ({placeholders})", rows)
+            # ISLEM icinde: `INSERT..SELECT` tek ifade oldugu icin ya hep ya
+            # hic, ama `executemany` degil. Yarida koparsa satirlarin bir
+            # kismi yazilmis olur; _restore butun partiyi tampona geri
+            # koydugu icin yeniden deneme o satirlari IKINCI kez yazardi.
+            self._con.execute("BEGIN TRANSACTION")
+            try:
+                self._con.executemany(
+                    f"INSERT INTO {table} VALUES ({placeholders})", rows)
+                self._con.execute("COMMIT")
+            except Exception:
+                try:
+                    self._con.execute("ROLLBACK")
+                except Exception:
+                    # Geri alma da patlarsa asil arizayi maskeleme.
+                    log.exception("%s yavas yolunda ROLLBACK basarisiz", table)
+                raise
             return
         view = f"_arrow_{table}"
         self._con.register(view, arrow)
@@ -218,41 +253,59 @@ class Archive:
         finally:
             self._con.unregister(view)
 
+    def _detach(self, table: str) -> list[tuple]:
+        """Bir tablonun tamponunu koparip yerine bos liste baglar."""
+        with self._buffer_lock:
+            rows = self._buffers()[table]
+            setattr(self, f"_{table}", [])
+            return rows
+
+    def _restore(self, table: str, rows: list[tuple]) -> None:
+        """Yazilamamis satirlari tamponun BASINA geri koyar (sira korunur)."""
+        with self._buffer_lock:
+            self._buffers()[table][:0] = rows
+
+    def _buffers(self) -> dict[str, list]:
+        return {"prices": self._prices, "books": self._books,
+                "trades": self._trades}
+
     def flush(self) -> None:
         """Tamponu diske yazar. AYRI BIR IS PARCACIGINDAN cagrilabilir.
 
-        Tampon once kilit altinda KOPARILIR, yazim kilit disinda yapilir.
-        Yazim surerken olay dongusu tamponlamaya devam ettigi icin bu sart:
-        eski kod INSERT'ten sonra listeyi oldugu gibi temizliyordu, yani o
-        sirada eklenen her satir sessizce kaybolurdu.
+        Her tablo KENDI basina koparilir, yazilir ve gerekirse geri konur.
+        Ucu birden koparilip yalnizca patlayan tablo geri konsaydi, digerlerinin
+        satirlari sessizce yok olurdu: `Collector._write` istisnayi yuttugu
+        icin kimse fark etmezdi ve bu, yerine gectigi koddan (her tamponu
+        yalnizca kendi INSERT'i basarili olunca temizleyen kod) daha kotu
+        olurdu.
 
-        Yazim patlarsa satirlar (en eskisi basta olacak sekilde) tampona geri
-        konur ve istisna cagirana birakilir - kalici arizayi sayan ve
-        yukselten taraf odur.
+        Tampon kopariliyor cunku yazim surerken olay dongusu tamponlamaya
+        devam eder; INSERT sonrasi listeyi korkorune temizlemek o sirada
+        eklenen her satiri kaybettirirdi.
+
+        Bir tablonun arizasi digerlerini durdurmaz - biri bozukken oteki iki
+        akisi da kaybetmenin anlami yok. Arizalar toplanir, satirlari (en
+        eskisi basta olacak sekilde) tampona geri konur ve ILK istisna
+        cagirana birakilir: kalici arizayi sayan ve yukselten taraf odur.
         """
-        with self._lock:
-            batches = [
-                ("prices", self._prices),
-                ("books", self._books),
-                ("trades", self._trades),
-            ]
-            self._prices, self._books, self._trades = [], [], []
-        for table, rows in batches:
+        failures = []
+        for table in ("prices", "books", "trades"):
+            rows = self._detach(table)
             if not rows:
                 continue
             try:
                 with self._lock:
                     self._insert(table, rows)
-            except Exception:
+            except Exception as exc:
                 self._restore(table, rows)
-                raise
-
-    def _restore(self, table: str, rows: list[tuple]) -> None:
-        """Yazilamamis satirlari tamponun BASINA geri koyar (sira korunur)."""
-        with self._lock:
-            buffer = {"prices": self._prices, "books": self._books,
-                      "trades": self._trades}[table]
-            buffer[:0] = rows
+                failures.append((table, exc))
+        if failures:
+            if len(failures) > 1:
+                log.error(
+                    "%d tablonun yazimi basarisiz: %s",
+                    len(failures), ", ".join(t for t, _ in failures),
+                )
+            raise failures[0][1]
 
     # Bir DuckDB baglantisi TEK bir sonuc kumesi tutar: `execute` ile
     # `fetchall` arasina baska bir cagri girerse sonuclar KARISIR. Olculen
@@ -287,6 +340,9 @@ class Archive:
             return cur.execute(sql, params).fetchall()
 
     def close(self) -> None:
+        # flush KILIT DISINDA: kendi kilitlerini _buffer_lock -> _lock
+        # sirasiyla alir. Burada once _lock alinsaydi sira tersine doner ve
+        # tamponlayan bir is parcacigiyla kilitlenme riski dogardi.
+        self.flush()
         with self._lock:
-            self.flush()
             self._con.close()
