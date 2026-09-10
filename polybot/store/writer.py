@@ -5,11 +5,63 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
 
 from polybot.core.types import BookSnapshot, Market, PriceTick
 from polybot.store.schema import SCHEMA
 
 log = logging.getLogger(__name__)
+
+# Yazma yolu neden `executemany` DEGIL (2026-09-11 olcumu, ag yok, ayni dosya):
+#
+#     executemany            14.5074s        232 satir/s
+#     pyarrow INSERT..SELECT  0.0273s    122.951 satir/s     -> 531x
+#
+# Canli kosumda bir ornekleme turu 48 token x ~70 seviye = 3.360 satirdi ve
+# `executemany` ile 15,5 saniye suruyordu; 1 Hz olmasi gereken defter kadansi
+# canlida 0,069 Hz olculdu (15 kat yavas) ve donmus defterler taze zaman
+# damgasiyla arsive girdi. Yavaslik diskte, OneDrive'da ya da antiviruste
+# degil, DuckDB'nin parametre BAGLAMA yolunda: ayni dosyaya INSERT..SELECT
+# saniyede yuz binlerce satir yaziyor. pyarrow zaten proje bagimliligi.
+_ARROW_SCHEMAS = {
+    "prices": pa.schema([
+        ("ts", pa.timestamp("us", tz="UTC")),
+        ("source", pa.string()),
+        ("symbol", pa.string()),
+        ("price", pa.float64()),
+    ]),
+    "books": pa.schema([
+        ("ts", pa.timestamp("us", tz="UTC")),
+        ("token_id", pa.string()),
+        ("side", pa.string()),
+        ("price", pa.float64()),
+        ("size", pa.float64()),
+        ("seq", pa.int64()),
+    ]),
+    "trades": pa.schema([
+        ("ts", pa.timestamp("us", tz="UTC")),
+        ("token_id", pa.string()),
+        ("price", pa.float64()),
+        ("size", pa.float64()),
+        ("side", pa.string()),
+        ("fee_rate_bps", pa.float64()),
+    ]),
+}
+
+
+def _arrow_table(table: str, rows: list[tuple]) -> pa.Table:
+    """Satir listesini tablonun semasiyla Arrow tablosuna cevirir.
+
+    Sema ACIKCA verilir: cikarima birakilirsa bastan sona None olan bir sutun
+    (ornegin hic fee_rate_bps gelmemis bir parti) `null` tipine dusup INSERT'i
+    patlatirdi.
+    """
+    schema = _ARROW_SCHEMAS[table]
+    columns = list(zip(*rows))
+    return pa.Table.from_arrays(
+        [pa.array(col, type=field.type) for col, field in zip(columns, schema)],
+        schema=schema,
+    )
 
 # Sink coktugunde (dolu disk, kapali DB kolu) flush basarisiz olur ve tampon
 # BILEREK temizlenmez - yazilamamis satir sessizce kaybolmasin. Ama sinirsiz
@@ -18,8 +70,17 @@ log = logging.getLogger(__name__)
 # callback'i durur ve olculmus `1013 slow consumer` kopmasi da ustune gelir.
 # Yerel bir ariza boylece toplam arizaya donusur. Bu yuzden tampon sinirlidir:
 # en eskiyi kaybetmek, yeniyi toplayan donguyu durdurmaktan iyidir.
-# 1 Hz'de ~50 token x ~100 seviye = ~5.000 satir/sn, yani ~10 saniyelik defter.
-MAX_BUFFERED_ROWS = 50_000
+#
+# Sinir olculmus sayilara gore secildi (once 50.000'di, varsayimla):
+#   - Canli yuk: 48 token x ~70 seviye = ~3.360 satir/tur, 1 Hz. Tekrarlanan
+#     defterler artik yazilmadigi icin (bkz. collector.sample_books_once)
+#     gercek hiz bunun altinda.
+#   - Yeni yazma yolu ~123.000 satir/sn: 200.000 satirlik dolu bir tampon
+#     sink geri gelince ~1,6 saniyede bosalir.
+# Yani 200.000 satir ~60 saniyelik tam hizli defter demek: 30 saniyelik bir
+# DB kilidi ya da gecici disk arizasi artik TEK SATIR kaybettirmiyor, eski
+# 50.000'lik sinir ise ~15 saniyede dusurmeye baslardi.
+MAX_BUFFERED_ROWS = 200_000
 # Satir satir degil parca parca dusurulur: hem tekrar tekrar log basmaz hem de
 # her yazimda listenin basindan silme maliyeti olusmaz.
 _DROP_CHUNK_RATIO = 0.1
@@ -71,6 +132,16 @@ class Archive:
         self._maybe_flush()
 
     def write_book(self, s: BookSnapshot) -> None:
+        """Defter goruntusunu tamponlar.
+
+        FAZ 2 OKUYUCUSU ICIN: `books` tablosunda bir token icin ARDISIK iki
+        ornekleme aninda satir gormemek "toplanmadi" demek DEGIL, "degismedi"
+        demektir. Toplayici defteri yalnizca kaynak zaman damgasi (`seq`)
+        ilerlediginde yazar; iki satir arasindaki bosluk boyunca gecerli
+        defter, o bosluktan onceki son satirdir. Bu, donmus defterin taze
+        zaman damgasiyla tekrar tekrar yazilmasini engellemek icin bilerek
+        boyledir (canlida 7 turda ~24.000 bayat satir olculdu).
+        """
         for lvl in s.bids:
             self._books.append((s.ts, s.token_id, "bid", lvl.price, lvl.size, s.seq))
         for lvl in s.asks:
@@ -113,21 +184,75 @@ class Archive:
         self._trim("trades", self._trades)
         # Trade'ler de sayilir: sayilmasaydi yalnizca trade akan bir donemde
         # tampon esige hic ulasmaz ve kayitlar kapanisa kadar diske inmezdi.
+        # flush_every=0 -> otomatik flush YOK. Toplayici bunu kullanir: yazim
+        # ayri bir is parcaciginda, kendi zamanlayicisiyla yapilir. Sicak
+        # yolda flush tetiklemek butun olay dongusunu durduruyordu (canlida
+        # 127.0.0.1'e ConnectTimeout, sifir market donen kesif, kopan CLOB
+        # keepalive'i - hicbiri gercek ag arizasi degildi).
+        if not self._flush_every:
+            return
         if len(self._prices) + len(self._books) + len(self._trades) >= self._flush_every:
             self.flush()
 
+    def _insert(self, table: str, rows: list[tuple]) -> None:
+        """Satirlari Arrow uzerinden tek INSERT..SELECT ile yazar.
+
+        Donusum beklenmedik bir degerde patlarsa veri kaybedilmez: yavas
+        baglama yoluna dusulur ve bu gurultuyle loglanir.
+        """
+        try:
+            arrow = _arrow_table(table, rows)
+        except Exception:
+            log.warning(
+                "%s icin Arrow donusumu basarisiz, yavas baglama yoluna "
+                "dusuluyor (%d satir)", table, len(rows), exc_info=True,
+            )
+            placeholders = ",".join("?" * len(_ARROW_SCHEMAS[table]))
+            self._con.executemany(
+                f"INSERT INTO {table} VALUES ({placeholders})", rows)
+            return
+        view = f"_arrow_{table}"
+        self._con.register(view, arrow)
+        try:
+            self._con.execute(f"INSERT INTO {table} SELECT * FROM {view}")
+        finally:
+            self._con.unregister(view)
+
     def flush(self) -> None:
-        """Tamponu diske yazar."""
+        """Tamponu diske yazar. AYRI BIR IS PARCACIGINDAN cagrilabilir.
+
+        Tampon once kilit altinda KOPARILIR, yazim kilit disinda yapilir.
+        Yazim surerken olay dongusu tamponlamaya devam ettigi icin bu sart:
+        eski kod INSERT'ten sonra listeyi oldugu gibi temizliyordu, yani o
+        sirada eklenen her satir sessizce kaybolurdu.
+
+        Yazim patlarsa satirlar (en eskisi basta olacak sekilde) tampona geri
+        konur ve istisna cagirana birakilir - kalici arizayi sayan ve
+        yukselten taraf odur.
+        """
         with self._lock:
-            if self._prices:
-                self._con.executemany("INSERT INTO prices VALUES (?,?,?,?)", self._prices)
-                self._prices.clear()
-            if self._books:
-                self._con.executemany("INSERT INTO books VALUES (?,?,?,?,?,?)", self._books)
-                self._books.clear()
-            if self._trades:
-                self._con.executemany("INSERT INTO trades VALUES (?,?,?,?,?,?)", self._trades)
-                self._trades.clear()
+            batches = [
+                ("prices", self._prices),
+                ("books", self._books),
+                ("trades", self._trades),
+            ]
+            self._prices, self._books, self._trades = [], [], []
+        for table, rows in batches:
+            if not rows:
+                continue
+            try:
+                with self._lock:
+                    self._insert(table, rows)
+            except Exception:
+                self._restore(table, rows)
+                raise
+
+    def _restore(self, table: str, rows: list[tuple]) -> None:
+        """Yazilamamis satirlari tamponun BASINA geri koyar (sira korunur)."""
+        with self._lock:
+            buffer = {"prices": self._prices, "books": self._books,
+                      "trades": self._trades}[table]
+            buffer[:0] = rows
 
     # Bir DuckDB baglantisi TEK bir sonuc kumesi tutar: `execute` ile
     # `fetchall` arasina baska bir cagri girerse sonuclar KARISIR. Olculen

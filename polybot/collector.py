@@ -38,8 +38,13 @@ log = logging.getLogger(__name__)
 
 # Kesif turlari arasi bekleme. 5dk'lik marketler surekli yenileniyor.
 DISCOVERY_INTERVAL_S = 60.0
-# Tampon esige ulasmasa bile diske inmesi icin.
-FLUSH_INTERVAL_S = 10.0
+# Tamponun diske indigi aralik. Toplayici arsivi `flush_every=0` ile acar
+# (otomatik flush yok), yani diske yazma YALNIZCA burada ve ayri bir is
+# parcaciginda olur. 2 saniye: 1 Hz'de ~3.400 satir/tur uretiliyor, yani her
+# turda ~7.000 satirlik bir yazim - olculen ~123.000 satir/sn hizinda ~0,06
+# saniye. Daha seyrek yazmak tamponu buyutur, daha sik yazmak kazanc
+# saglamaz.
+FLUSH_INTERVAL_S = 2.0
 # Guard'in saglik denetim araligi. AÇIKÇA gecilir (bkz. _run_collector).
 GUARD_INTERVAL_S = 15.0
 # Token kumesi degismese bile supervizorun yeniden bakacagi ust sinir; olay
@@ -104,6 +109,9 @@ class Collector:
         self.guard = guard
         self.client = client
         self.book_store = BookStore()
+        # token -> en son ARSIVLENEN defter goruntusu (fiyat/boyut seviyeleri).
+        # Degismemis defteri yeniden yazmamak icin (bkz. sample_books_once).
+        self._sampled_state: dict[str, tuple] = {}
         self.tracked_tokens: set[str] = set()
         self.markets: dict[str, Market] = {}
         # Arka arkaya sifir market donen kesif turu sayisi (C3).
@@ -219,8 +227,10 @@ class Collector:
                     self.empty_discovery_cycles, len(markets),
                 )
             self.empty_discovery_cycles = 0
+            # write_market yazma kilidini alir; ayri is parcaciginda suren bir
+            # flush varken dongude cagrilsa dongu o sure boyunca beklerdi.
+            await asyncio.to_thread(self._write_markets, markets)
             for m in markets:
-                self._write("market", self.archive.write_market, m)
                 self.markets[m.slug] = m
         return markets
 
@@ -268,6 +278,11 @@ class Collector:
                 count, count * DISCOVERY_INTERVAL_S,
             )
         return False
+
+    def _write_markets(self, markets: list[Market]) -> None:
+        """Market kayitlarini yazar. Ayri is parcaciginda calisir."""
+        for m in markets:
+            self._write("market", self.archive.write_market, m)
 
     async def _discovery_loop(self) -> None:
         """Periyodik kesif. Kesif hatasi toplayiciyi dusurmez."""
@@ -323,6 +338,10 @@ class Collector:
         satir yazmak arsivde "defter bostu" ile "veri yoktu"yu birbirine
         karistirirdi.
 
+        FAZ 2 OKUYUCUSU ICIN: bir token icin ardisik ornekleme anlarinda satir
+        OLMAMASI "toplanmadi" degil "DEFTER DEGISMEDI" demektir; o araligin
+        gecerli defteri, bosluktan onceki son satirdir.
+
         Suresi dolmus marketlerin defterleri bellekten dusurulur; olcut
         defterin canli bir markete ait olmasidir. Dusurulmezse donmus defter
         her turda TAZE bir zaman damgasiyla yazilir, yani bayat veri arsive
@@ -339,10 +358,30 @@ class Collector:
         for token_id, book in list(self.book_store.books.items()):
             if token_id not in tracked:
                 self.book_store.books.pop(token_id, None)
+                self._sampled_state.pop(token_id, None)
                 continue
             if not book.bids and not book.asks:
                 continue
-            if self._write("book", self.archive.write_book, book.to_snapshot(ts)):
+            # Defter gercekten degisti mi? Olcut, en son ARSIVLENEN goruntuyle
+            # birebir ayni olup olmadigi.
+            #
+            # Neden `seq` (kaynagin zaman damgasi) tek basina yetmiyor: iki
+            # yonde de yaniltir. (1) Donmus defterde seq ilerlemez - canlida
+            # 7 ardisik tur ayni defteri TAZE ts ile yazdi, ~24.000 bayat
+            # satir; icerik karsilastirmasi bunu da yakalar. (2) Ayni
+            # milisaniyeli guncellemeler UYGULANIR ama seq'i ilerletmez
+            # (`OrderBook._accept_delta`), yani yalnizca seq'e bakan bir kural
+            # GERCEK bir degisikligi sessizce atlardi - bayat veri yazmanin
+            # oteki yonu, veri kaybi.
+            snapshot = book.to_snapshot(ts)
+            state = (
+                tuple((lvl.price, lvl.size) for lvl in snapshot.bids),
+                tuple((lvl.price, lvl.size) for lvl in snapshot.asks),
+            )
+            if self._sampled_state.get(token_id) == state:
+                continue
+            if self._write("book", self.archive.write_book, snapshot):
+                self._sampled_state[token_id] = state
                 written += 1
         return written
 
@@ -416,9 +455,20 @@ class Collector:
     # --- tampon ------------------------------------------------------------
 
     async def _flush_loop(self) -> None:
+        """Tamponu periyodik olarak diske indirir - AYRI BIR IS PARCACIGINDA.
+
+        Olay dongusunde yapilinca butun surec yazim boyunca duruyordu. Canli
+        kosumda gorulen belirtiler ag arizasi gibi gorunuyordu ama degildi:
+        127.0.0.1'e `ConnectTimeout`, sifir market donduren kesif, guard'in
+        "baglanti bozuldu" ERROR'u ve ~31 saniyede kopan CLOB keepalive'i.
+        Hepsinin tek sebebi bloke olan dongudur. Yazim yolu artik ~500 kat
+        hizli ama ucuz "bedava" demek degil: saniyede ~900 mesaj akarken
+        milisaniyelerce durmak bile tuketiciyi yavaslatir ve sunucu yavas
+        tuketiciyi `1013` ile atar.
+        """
         while True:
             await asyncio.sleep(FLUSH_INTERVAL_S)
-            self._write("flush", self.archive.flush)
+            await asyncio.to_thread(self._write, "flush", self.archive.flush)
 
     # --- calistir ----------------------------------------------------------
 
@@ -531,7 +581,10 @@ async def _amain(args: argparse.Namespace | None = None) -> None:
     dpi = GoodbyeDPI(DPI_EXE, config.goodbyedpi_mode)
     if not dpi.ensure_running():
         log.error("GoodbyeDPI calistigi dogrulanamadi; erisim engelli olabilir")
-    archive = Archive(config.data_dir)
+    # flush_every=0: sicak yolda otomatik flush YOK. Diske yazim yalnizca
+    # `_flush_loop` icinde ve ayri bir is parcaciginda yapilir; 500 satirlik
+    # esik, yazimi olay dongusunun ortasinda tetikliyordu.
+    archive = Archive(config.data_dir, flush_every=0)
     try:
         async with _make_client(config) as client:
             await _run_collector(config, archive, client, dpi)

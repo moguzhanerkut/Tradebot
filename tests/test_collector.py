@@ -10,6 +10,7 @@ Dongu testlerinde sabit `sleep` ile senkronizasyon YAPILMAZ; acik
 import asyncio
 import json
 import logging
+import threading
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -895,4 +896,157 @@ async def test_health_check_failure_does_not_kill_the_discovery_loop(
     task = asyncio.create_task(c._discovery_loop())
     await asyncio.wait_for(discovered.wait(), timeout=2)
     await _cancel(task)
+    archive.close()
+
+
+# --- duzeltme turu 3: canli dogrulamada bulunan uretim arizalari ---------
+
+def _book_msg(token: str, ts_ms: int, price: str = "0.76") -> dict:
+    """Canli bicimde tek seviyeli `book` snapshot'i."""
+    return {"event_type": "book", "asset_id": token, "timestamp": str(ts_ms),
+            "bids": [{"price": price, "size": "100"}], "asks": []}
+
+
+def test_unchanged_book_is_not_archived_again(tmp_path):
+    """Canlida 7 ardisik tur BIREBIR ayni defteri TAZE ts ile yazdi (~24.000
+    bayat satir); yalnizca `seq` gercegi soyluyordu. Defter degismediyse
+    yazilmaz."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+
+    assert c.sample_books_once() == 1
+    assert c.sample_books_once() == 0        # degismedi -> yazilmaz
+    assert c.sample_books_once() == 0
+
+    archive.flush()
+    assert archive.query("SELECT count(DISTINCT ts) FROM books")[0][0] == 1
+    archive.close()
+
+
+def test_book_is_archived_again_once_it_actually_changes(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+    assert c.sample_books_once() == 1
+    assert c.sample_books_once() == 0
+
+    c.handle_book_message(_book_msg("tok", 1789079402000, price="0.77"))
+    assert c.sample_books_once() == 1
+
+    archive.flush()
+    rows = archive.query("SELECT DISTINCT seq FROM books ORDER BY seq")
+    assert rows == [(1789079401066,), (1789079402000,)]
+    archive.close()
+
+
+def test_dedup_state_is_dropped_with_the_book(tmp_path):
+    """Token izlemeden cikip geri gelirse yeni defteri yazilabilmeli."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+    assert c.sample_books_once() == 1
+
+    c._set_tracked_tokens(set())
+    c.sample_books_once()                      # defter dusuruldu
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+
+    assert c.sample_books_once() == 1
+    assert "tok" in c._sampled_state
+    archive.close()
+
+
+async def test_flush_does_not_run_on_the_event_loop(monkeypatch, tmp_path):
+    """Canlida flush 15,5 saniye surdu ve olay dongusunde kostugu icin HER
+    SEYI durdurdu: 127.0.0.1'e ConnectTimeout, sifir market donen kesif,
+    "baglanti bozuldu" ve ~31 saniyede kopan CLOB keepalive'i. Hicbiri ag
+    arizasi degildi."""
+    monkeypatch.setattr(collector, "FLUSH_INTERVAL_S", 0.001)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    seen = {}
+    done = asyncio.Event()
+
+    def fake_flush():
+        seen["thread"] = threading.get_ident()
+        loop.call_soon_threadsafe(done.set)
+
+    archive.flush = fake_flush
+    task = asyncio.create_task(c._flush_loop())
+    await asyncio.wait_for(done.wait(), timeout=2)
+    await _cancel(task)
+
+    assert seen["thread"] != loop_thread, "yazim olay dongusunde kosmamali"
+    archive.close()
+
+
+async def test_market_writes_do_not_run_on_the_event_loop(monkeypatch, tmp_path):
+    """write_market yazma kilidini alir; flush ayri is parcaciginda surerken
+    dongude cagrilirsa dongu o sure boyunca durur."""
+    monkeypatch.setattr(collector.gamma, "discover", _StubDiscover([_market()]))
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    loop_thread = threading.get_ident()
+    seen = {}
+
+    real = archive.write_market
+
+    def spy(m):
+        seen["thread"] = threading.get_ident()
+        return real(m)
+
+    archive.write_market = spy
+    await c.run_discovery_once()
+
+    assert seen["thread"] != loop_thread
+    archive.close()
+
+
+def test_a_change_at_the_same_millisecond_is_still_archived(tmp_path):
+    """`OrderBook._accept_delta` ayni milisaniyeli guncellemeyi UYGULAR ama
+    `last_ts_ms`'i ilerletmez (canlida ~900 mesaj/sn akiyor, esitlikte atmak
+    gercek veri kaybettirirdi). Dedup yalnizca `seq`'e bakarsa bu gercek
+    degisiklik sessizce arsivlenmez - kaydi bozmanin oteki yonu."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066, price="0.76"))
+    assert c.sample_books_once() == 1
+
+    # Ayni ms, gercek bir seviye degisikligi.
+    c.handle_book_message({
+        "event_type": "price_change", "timestamp": "1789079401066",
+        "price_changes": [{"asset_id": "tok", "price": "0.80",
+                           "size": "500", "side": "BUY"}],
+    })
+    assert c.book_store.book("tok").bids[0.80] == 500.0     # gercekten uygulandi
+
+    assert c.sample_books_once() == 1, "degisen defter arsivlenmeli"
+    archive.flush()
+    assert archive.query("SELECT count(DISTINCT ts) FROM books")[0][0] == 2
+    archive.close()
+
+
+def test_identical_content_is_not_rewritten_even_if_seq_advanced(tmp_path):
+    """Kaynak yeni bir damgayla ayni defteri tekrar bildirebiliyor (canli
+    kosumda 3.271 ardisik ciftin 260'i birebir ayni icerikteydi). Arsivin isi
+    defterin DURUMUNU tutmak; degismeyen durumu yeniden yazmak satir sisirir."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066, price="0.76"))
+    assert c.sample_books_once() == 1
+
+    # Ayni icerik, ileri damga (snapshot yeniden gonderimi).
+    c.handle_book_message(_book_msg("tok", 1789079402000, price="0.76"))
+    assert c.sample_books_once() == 0
+
+    archive.flush()
+    assert archive.query("SELECT count(DISTINCT ts) FROM books")[0][0] == 1
     archive.close()

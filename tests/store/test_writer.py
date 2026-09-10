@@ -121,8 +121,17 @@ class _BrokenSink:
     def executemany(self, *args, **kwargs):
         raise OSError("disk dolu")
 
+    def register(self, *args, **kwargs):
+        # Arrow yolu da yazma yolunun parcasi: bozuk sink burada da patlar.
+        raise OSError("disk dolu")
+
     def execute(self, *args, **kwargs):
+        if "INSERT" in str(args[0]).upper():
+            raise OSError("disk dolu")
         return self._con.execute(*args, **kwargs)
+
+    def cursor(self):
+        return self._con.cursor()
 
     def close(self):
         self._con.close()
@@ -151,3 +160,147 @@ def test_buffer_is_capped_while_the_sink_is_down(tmp_path, caplog, monkeypatch):
     assert dropped, "dusurulen satirlar loglanmali"
     # En yeni veri korunur: kaybedilecekse en eskisi kaybedilmeli.
     assert a._prices[-1][3] == 199.0
+
+
+class _SpyCon:
+    """Gercek baglantiyi sarar, executemany cagrilarini sayar."""
+
+    def __init__(self, con):
+        self._con = con
+        self.executemany_calls = 0
+
+    def executemany(self, *args, **kwargs):
+        self.executemany_calls += 1
+        return self._con.executemany(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def test_flush_does_not_use_executemany(tmp_path):
+    """Olculdu: bu dosyada executemany ~232 satir/sn, pyarrow INSERT..SELECT
+    ~123.000 satir/sn. Bir ornekleme turu (48 token x ~70 seviye = 3.360
+    satir) executemany ile 14,5 saniye suruyordu; 1 Hz kadansi bu yuzden
+    0,069 Hz olarak olculdu."""
+    a = Archive(tmp_path)
+    spy = a._con = _SpyCon(a._con)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    for i in range(50):
+        a.write_price(PriceTick(t0 + timedelta(seconds=i), "polymarket_rtds",
+                                "btcusdt", float(i)))
+    a.flush()
+
+    assert spy.executemany_calls == 0, "yavas baglama yolu kullanilmamali"
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 50
+    assert a.query("SELECT price FROM prices ORDER BY ts")[0][0] == 0.0
+    a.close()
+
+
+def test_all_columns_survive_the_arrow_path(tmp_path):
+    """Tip donusumu sessizce bozulursa arsiv kullanilmaz hale gelir."""
+    a = Archive(tmp_path)
+    ts = datetime(2026, 9, 10, 12, 0, 30, 500000, tzinfo=timezone.utc)
+    a.write_book(BookSnapshot(ts, "tok_up", [BookLevel(0.48, 840.0)],
+                              [BookLevel(0.52, 100.0)], seq=1789079401066))
+    a.write_trade(ts, "tok_up", 0.999, 10.0, "SELL", 0.0)
+    a.write_trade(ts, "tok_dn", 0.001, 1.0, "BUY", None)   # fee bos gelebilir
+    a.flush()
+
+    assert a.query("SELECT ts, side, price, size, seq FROM books ORDER BY side") == [
+        (ts, "ask", 0.52, 100.0, 1789079401066),
+        (ts, "bid", 0.48, 840.0, 1789079401066),
+    ]
+    assert a.query(
+        "SELECT token_id, side, fee_rate_bps FROM trades ORDER BY token_id") == [
+        ("tok_dn", "BUY", None), ("tok_up", "SELL", 0.0)]
+    a.close()
+
+
+def test_flush_falls_back_to_the_slow_path_if_conversion_fails(
+        tmp_path, caplog, monkeypatch):
+    """Arrow donusumu beklenmedik bir degerde patlarsa veri kaybedilmez:
+    yavas yola dusulur ve bu gurultuyle loglanir."""
+    def boom(table, rows):
+        raise ValueError("donusturulemedi")
+
+    monkeypatch.setattr(writer, "_arrow_table", boom)
+    a = Archive(tmp_path)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    a.write_price(PriceTick(t0, "polymarket_rtds", "btcusdt", 1.0))
+
+    with caplog.at_level(logging.WARNING, logger="polybot.store.writer"):
+        a.flush()
+
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 1
+    assert any("yavas" in r.getMessage() for r in caplog.records)
+    a.close()
+
+
+def test_rows_written_during_a_flush_are_not_lost(tmp_path):
+    """Flush artik ayri bir is parcaciginda kosuyor: yazim surerken olay
+    dongusu tamponlamaya devam eder. Tampon INSERT sonrasi korkorune
+    temizlenirse o satirlar sessizce kaybolur."""
+    a = Archive(tmp_path)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    a.write_price(PriceTick(t0, "polymarket_rtds", "btcusdt", 1.0))
+    real_execute = a._con.execute
+    late = PriceTick(t0 + timedelta(seconds=1), "polymarket_rtds", "btcusdt", 2.0)
+
+    class _RacingCon:
+        def __init__(self, con):
+            self._con = con
+            self.raced = False
+
+        def execute(self, *args, **kwargs):
+            result = real_execute(*args, **kwargs)
+            if not self.raced and "INSERT" in str(args[0]).upper():
+                self.raced = True
+                a.write_price(late)      # "olay dongusu" araya girdi
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    a._con = _RacingCon(a._con)
+    a.flush()
+
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 1   # ilki yazildi
+    a.flush()
+    assert a.query("SELECT price FROM prices ORDER BY ts") == [(1.0,), (2.0,)]
+    a.close()
+
+
+def test_failed_flush_keeps_rows_oldest_first_for_retry(tmp_path):
+    a = Archive(tmp_path, flush_every=0)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    for i in range(3):
+        a.write_price(PriceTick(t0 + timedelta(seconds=i), "polymarket_rtds",
+                                "btcusdt", float(i)))
+    broken = a._con
+    a._con = _BrokenSink(broken)
+    try:
+        a.flush()
+    except OSError:
+        pass
+    a.write_price(PriceTick(t0 + timedelta(seconds=3), "polymarket_rtds",
+                            "btcusdt", 3.0))
+    a._con = broken
+
+    a.flush()
+    assert a.query("SELECT price FROM prices ORDER BY ts") == [
+        (0.0,), (1.0,), (2.0,), (3.0,)]
+    a.close()
+
+
+def test_flush_every_zero_disables_automatic_flushing(tmp_path):
+    """Toplayici kendi zamanlayicisiyla ve AYRI IS PARCACIGINDA flush eder;
+    yazimin olay dongusunde tetiklenmesi butun surecin durmasi demekti."""
+    a = Archive(tmp_path, flush_every=0)
+    t0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    for i in range(2000):
+        a.write_price(PriceTick(t0 + timedelta(seconds=i), "polymarket_rtds",
+                                "btcusdt", float(i)))
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 0
+    a.flush()
+    assert a.query("SELECT count(*) FROM prices")[0][0] == 2000
+    a.close()
