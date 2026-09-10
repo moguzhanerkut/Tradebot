@@ -1,14 +1,22 @@
 """Baglanti muhafizi.
 
 Prensip: belirsizlik = islem yok. Yoklama basarisiz oldugu anda
-trading_allowed duser ve GoodbyeDPI yeniden baslatilir.
+trading_allowed duser ve GoodbyeDPI yeniden baslatilir. Saglik bir mandal
+degil, taze bir olcumdur: yoklayan kimse kalmadiysa da islem yasaktir.
 """
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import Awaitable, Callable
 
+from polybot.core.clock import utc_now
+
 log = logging.getLogger(__name__)
+
+# Ardisik basarisiz restart'ta beklenecek en fazla denetim turu. UAC istemi
+# reddedildiginde her turda yeniden denemek sonsuz istem yagmuru olurdu.
+_MAX_RESTART_BACKOFF = 32
 
 
 class ConnectionGuard:
@@ -22,15 +30,54 @@ class ConnectionGuard:
         self._probe = probe
         self._interval_s = interval_s
         self._healthy = False
+        self._last_ok_ts: datetime | None = None
         self._healthy_event = asyncio.Event()
+        self._restart_failures = 0
+        self._restart_skips_left = 0
 
     def is_healthy(self) -> bool:
+        """Son yoklamanin ham sonucu. Tazelik kontrolu icermez."""
         return self._healthy
 
     @property
     def trading_allowed(self) -> bool:
-        """Islem yapmaya izin var mi. Saglik bozuksa asla True olmaz."""
-        return self._healthy
+        """Islem yapmaya izin var mi.
+
+        Saglik bozuksa asla True olmaz. Ayrica bayat olamaz: `run()` dongusu
+        iptal edilir ya da hic baslatilmazsa mandal True'da donar kalirdi;
+        bu yuzden son basarili yoklamanin uzerinden 2 denetim araligindan
+        fazla gectiyse izin geri cekilir.
+        """
+        if not self._healthy or self._last_ok_ts is None:
+            return False
+        age_s = (utc_now() - self._last_ok_ts).total_seconds()
+        return age_s < 2 * self._interval_s
+
+    def _attempt_recovery(self) -> None:
+        """DPI'i geri getirmeyi dener. Saglik dongusune istisna sizdirmaz."""
+        if self._restart_skips_left > 0:
+            self._restart_skips_left -= 1
+            return
+        try:
+            recovered = bool(self._dpi.ensure_running())
+        except Exception:
+            # DPI katmani (tasklist/PowerShell) patlarsa muhafiz olmemeli:
+            # olen bir supervizor trading_allowed'i sessizce dondurur.
+            log.exception("GoodbyeDPI kurtarma denemesi hata verdi")
+            recovered = False
+        if recovered:
+            self._restart_failures = 0
+            self._restart_skips_left = 0
+            return
+        self._restart_failures += 1
+        self._restart_skips_left = min(2**self._restart_failures, _MAX_RESTART_BACKOFF)
+        log.error(
+            "GoodbyeDPI kurtarilamadi (%d ardisik basarisiz deneme); "
+            "sonraki deneme %d tur sonra. Elle mudahale gerekebilir: "
+            "yonetici yetkisi reddedilmis olabilir.",
+            self._restart_failures,
+            self._restart_skips_left,
+        )
 
     async def check_once(self) -> bool:
         """Tek bir saglik yoklamasi yapar ve durumu gunceller."""
@@ -43,15 +90,18 @@ class ConnectionGuard:
             if not self._healthy:
                 log.info("baglanti saglikli")
             self._healthy = True
+            self._last_ok_ts = utc_now()
             self._healthy_event.set()
         else:
             if self._healthy:
                 log.error("baglanti bozuldu - islem yasak")
-            # Once saglik dusurulur, sonra kurtarma denenir: basarisiz bir
-            # yeniden baslatma saglik durumunu asla True'ya cevirmez.
+            # Once saglik dusurulur, sonra kurtarma denenir: basarili ya da
+            # basarisiz bir yeniden baslatma saglik durumunu asla True'ya
+            # cevirmez, saglik yalnizca basarili bir yoklamayla geri gelir.
             self._healthy = False
+            self._last_ok_ts = None
             self._healthy_event.clear()
-            self._dpi.ensure_running()
+            self._attempt_recovery()
         return self._healthy
 
     async def wait_healthy(self) -> None:

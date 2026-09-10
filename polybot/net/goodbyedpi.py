@@ -1,8 +1,9 @@
 """GoodbyeDPI surec supervizoru.
 
 Turkiye'den Polymarket'e erisim SNI tabanli DPI ile engelli. GoodbyeDPI
-mod -2 ampirik olarak %100 basarili olculdu; mod -5 %58'de kaldigi icin
-acikca reddedilir.
+mod -2 ampirik olarak %100 basarili olculdu; -1/-3/-6 da %100. Mod -5
+%58'de kaldigi (INVALID_SESSION_ID), -4 ve -9 tamamen basarisiz oldugu
+icin izin listesi disinda birakilir.
 """
 
 import logging
@@ -16,14 +17,42 @@ _DNS_ARGS = [
     "--dns-addr", "77.88.8.8", "--dns-port", "1253",
     "--dnsv6-addr", "2a02:6b8::feed:0ff", "--dnsv6-port", "1253",
 ]
-_BANNED_MODES = {"-5", "-4", "-9"}
+# Kara liste degil izin listesi: yalnizca olculup %100 basarili bulunan modlar.
+_ALLOWED_MODES = ("-1", "-2", "-3", "-6")
+_EXE_NAME = "goodbyedpi.exe"
+
+
+def _parse_tasklist(out: str) -> list[int]:
+    """tasklist CSV ciktisindan goodbyedpi.exe PID'lerini cikarir.
+
+    Eslesme yoksa tasklist CSV degil duz bir "INFO:" satiri yazar; bozuk
+    satirlar sessizce degil, uyari ile atlanir.
+    """
+    pids: list[int] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue  # "INFO: No tasks are running..." gibi CSV disi satirlar
+        parts = [p.strip('" ') for p in line.split('","')]
+        if len(parts) < 2 or parts[0].lower() != _EXE_NAME:
+            continue
+        try:
+            pids.append(int(parts[1]))
+        except ValueError:
+            log.warning("tasklist satiri ayristirilamadi: %r", line)
+    return pids
 
 
 class GoodbyeDPI:
     def __init__(self, exe_path: Path, mode: str = "-2") -> None:
-        if mode in _BANNED_MODES:
+        # .env/ortam degiskeni degerleri bosluk tasiyabilir; "-5 " PowerShell
+        # tarafinda "-5"e normalize olur, bu yuzden once kirpilir.
+        mode = mode.strip()
+        if mode not in _ALLOWED_MODES:
             raise ValueError(
-                f"mod {mode} guvenilmez olculdu, kullanilmaz. -1/-2/-3/-6 kullan."
+                f"mod {mode!r} kullanilmaz. Izin verilenler: "
+                f"{'/'.join(_ALLOWED_MODES)}. (-5 %58 basari + INVALID_SESSION_ID; "
+                "-4 ve -9 tamamen basarisiz olculdu.)"
             )
         self.exe_path = exe_path
         self.mode = mode
@@ -33,17 +62,26 @@ class GoodbyeDPI:
         return [self.mode, *_DNS_ARGS]
 
     def _pids(self) -> list[int]:
-        """Calisan goodbyedpi.exe PID'leri."""
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq goodbyedpi.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True,
-        ).stdout
-        pids = []
-        for line in out.splitlines():
-            parts = [p.strip('" ') for p in line.split('","')]
-            if len(parts) >= 2 and parts[0].lower() == "goodbyedpi.exe":
-                pids.append(int(parts[1]))
-        return pids
+        """Calisan goodbyedpi.exe PID'leri.
+
+        `/FI "IMAGENAME eq ..."` filtresi kullanilmaz: filtre anahtar
+        kelimeleri Ingilizce olmayan Windows'ta yerellesir, taninmazsa
+        tasklist bos stdout ile sifir disi kod doner ve surec hic yokmus
+        gibi gorunur. Eslesme burada, tam liste uzerinde yapilir.
+
+        Turkce Windows'ta tasklist cp857, Python ise cp1254 varsayar;
+        errors="replace" olmadan UnicodeDecodeError ile coker.
+        """
+        proc = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"tasklist basarisiz (cikis kodu {proc.returncode}): "
+                f"{proc.stderr.strip()!r}"
+            )
+        return _parse_tasklist(proc.stdout)
 
     def is_running(self) -> bool:
         return len(self._pids()) > 0
@@ -60,12 +98,16 @@ class GoodbyeDPI:
         log.info("GoodbyeDPI baslatildi (mod %s)", self.mode)
 
     def ensure_running(self) -> bool:
-        """Calismiyorsa baslatir. Calisir durumdaysa True doner."""
-        if self.is_running():
-            return True
+        """Calismiyorsa baslatir. Hicbir istisna sizdirmaz.
+
+        False donmesi "calistigi dogrulanamadi" demektir; cagiran taraf bunu
+        saglikli saymamalidir.
+        """
         try:
+            if self.is_running():
+                return True
             self.start()
+            return self.is_running()
         except Exception:
-            log.exception("GoodbyeDPI baslatilamadi")
+            log.exception("GoodbyeDPI calistigi dogrulanamadi")
             return False
-        return self.is_running()
