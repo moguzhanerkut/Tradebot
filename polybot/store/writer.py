@@ -1,5 +1,6 @@
 """Arsiv yazici. Sicak yolda tamponlar, periyodik olarak DuckDB'ye yazar."""
 import logging
+import threading
 from pathlib import Path
 
 import duckdb
@@ -50,6 +51,7 @@ class Archive:
         self._books: list[tuple] = []
         self._trades: list[tuple] = []
         self._dropped: dict[str, int] = {}
+        self._read_lock = threading.Lock()
         self._drop_events: dict[str, int] = {}
 
     def write_market(self, m: Market) -> None:
@@ -122,13 +124,22 @@ class Archive:
             self._con.executemany("INSERT INTO trades VALUES (?,?,?,?,?,?)", self._trades)
             self._trades.clear()
 
+    # Okumalar tek bir DuckDB baglantisini paylasir ve baglanti es zamanli
+    # kullanima uygun degildir: `execute` ile `fetchall` arasina baska bir is
+    # parcacigi girerse sonuc kumeleri KARISIR. Arayuz sunucusu senkron
+    # endpoint'leri is parcacigi havuzunda kosturuyor (defter 1 Hz, islemler
+    # 3 sn), yani istekler gercekten ust uste biniyor; olculen sonuc
+    # /api/trades'in defter satirlarini trade sutunlariyla dondurmesiydi.
+    # Yazma yolu (toplayici) tek is parcaciklidir, bu kilit onu baglamaz.
     def query(self, sql: str) -> list[tuple]:
-        return self._con.execute(sql).fetchall()
+        with self._read_lock:
+            return self._con.execute(sql).fetchall()
 
     def query_params(self, sql: str, params: list) -> list[tuple]:
         """Disaridan gelen deger iceren sorgular icin. `?` yer tutucu kullanin;
         deger SQL metnine hicbir zaman gomulmez."""
-        return self._con.execute(sql, params).fetchall()
+        with self._read_lock:
+            return self._con.execute(sql, params).fetchall()
 
     def close(self) -> None:
         self.flush()

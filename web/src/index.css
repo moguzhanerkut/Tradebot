@@ -1,0 +1,62 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    background: theme("colors.void");
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-void text-ink font-sans antialiased;
+    font-size: 13px;
+  }
+
+  /* Sayilar sutun halinde okunuyor; rakam genisligi sabit olmali yoksa
+     her guncellemede satirlar oynar. */
+  .tnum {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  :focus-visible {
+    outline: 2px solid theme("colors.pulse");
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: theme("colors.rule");
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@layer components {
+  /* Bolge basligi. Buyuk harf ya da harf araligi acilmis etiket yok:
+     baslik kucuk, sakin ve cumle duzeninde. */
+  .region-title {
+    @apply text-[0.8125rem] font-medium text-ink;
+  }
+
+  .label {
+    @apply text-micro text-dim;
+  }
+
+  .num {
+    @apply font-mono tnum;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}
