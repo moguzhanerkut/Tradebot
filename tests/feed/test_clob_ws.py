@@ -374,6 +374,23 @@ def _install(monkeypatch, connect) -> list[float]:
     return delays
 
 
+class _LogWatcher(logging.Handler):
+    """Beklenen log satiri yazilir yazilmaz bir olayi kurar.
+
+    Sabit `sleep` ile beklemek yerine kullanilir: log gercekten o anda mi
+    yaziliyor, yoksa vardiya sonunda mi, ancak boyle ayirt edilebilir.
+    """
+
+    def __init__(self, needle: str, event: asyncio.Event):
+        super().__init__()
+        self._needle = needle
+        self._event = event
+
+    def emit(self, record):
+        if self._needle in record.getMessage():
+            self._event.set()
+
+
 async def _cancel(task):
     task.cancel()
     try:
@@ -534,7 +551,7 @@ async def test_slow_consumer_close_backs_off_hard_and_names_the_cause(
     assert any("1013" in m and "max_per_conn" in m for m in messages)
 
 
-async def test_stream_logs_a_failed_shard_and_lets_siblings_finish(
+async def test_stream_isolates_a_failed_shard_from_its_siblings(
         monkeypatch, caplog):
     """Bir parca beklenmedik sekilde cikarsa gather firlayip kardesleri
     beklenmeyen gorevler olarak birakmamali: stream'i yeniden baslatan bir
@@ -551,13 +568,47 @@ async def test_stream_logs_a_failed_shard_and_lets_siblings_finish(
     connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
     _install(monkeypatch, connect)
 
-    with caplog.at_level(logging.ERROR, logger="polybot.feed.clob_ws"):
+    with caplog.at_level(logging.INFO, logger="polybot.feed.clob_ws"):
         await asyncio.wait_for(
             stream(load_config(), ["a", "b"], seen.append,
                    should_run=should_run, max_per_conn=1), timeout=2)
 
     assert len(seen) == 1                              # kardes parca calisti
-    assert any("parcasi hata" in r.getMessage() for r in caplog.records)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("parcasi oldu" in m for m in messages)          # olen parca
+    assert any("1 tanesi hata ile dustu" in m for m in messages)  # ozet
+
+
+async def test_a_dying_shard_is_logged_while_its_siblings_still_run(monkeypatch):
+    """Uretimde kardes parcalar sonsuza kadar calisir, yani `gather` hic
+    donmez. Hata yalnizca gather sonrasinda taransaydi olen parcanin 8
+    token'i surec boyunca hic akmadan, tek satir log bile cikmadan
+    kaybolurdu - degistirdigi hatadan daha sessiz bir ariza."""
+    died = asyncio.Event()
+    watcher = _LogWatcher("parcasi oldu", died)
+    clob_ws.log.addHandler(watcher)
+    calls = []
+
+    def should_run():
+        calls.append(1)
+        if len(calls) == 1:                            # ilk parcayi dusur
+            raise RuntimeError("yonetici bozuk")
+        return True                                    # kardes hic durmaz
+
+    connect = _FakeConnect(lambda n: _IdleWS([json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+    seen = []
+    task = asyncio.create_task(
+        stream(load_config(), ["a", "b"], seen.append,
+               should_run=should_run, max_per_conn=1))
+    try:
+        # Sinirli bekleme: log gecikirse test asar, takilmaz.
+        await asyncio.wait_for(died.wait(), timeout=2)
+        assert not task.done()             # kardes parca hala calisiyor
+        assert len(seen) == 1              # ve veri iletmeye devam etti
+    finally:
+        clob_ws.log.removeHandler(watcher)
+        await _cancel(task)
 
 
 async def test_stream_does_not_connect_without_tokens(monkeypatch):

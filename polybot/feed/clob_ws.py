@@ -274,6 +274,27 @@ def _close_code(exc: BaseException) -> int | None:
 
 
 async def _run_shard(config, token_ids, on_message, should_run) -> None:
+    """Parcayi calistirir; oldugu anda gorunur olmasini garanti eder.
+
+    Hata `gather` sonrasinda degil, tam oldugu yerde loglanir: uretimde
+    kardes parcalar sonsuza kadar calistigi icin `gather` hicbir zaman
+    donmez ve gather sonrasi bir tarama, olen parcanin token'lari surec
+    boyunca akmasa bile tek satir log uretmezdi. Istisna yine de yukari
+    verilir; `stream` onu `return_exceptions` ile yalitir.
+    """
+    try:
+        await _shard_loop(config, token_ids, on_message, should_run)
+    except asyncio.CancelledError:
+        raise
+    except BaseException:
+        log.exception(
+            "CLOB parcasi oldu, %d token artik akmiyor: %s",
+            len(token_ids), token_ids,
+        )
+        raise
+
+
+async def _shard_loop(config, token_ids, on_message, should_run) -> None:
     """Tek bir baglantiyi yonetir: abone ol, oku, kopunca geri cekilerek don."""
     subscription = json.dumps(build_subscription(token_ids))
     backoff = _MIN_BACKOFF_S
@@ -350,14 +371,14 @@ async def stream(config, token_ids, on_message, should_run=lambda: True,
     # return_exceptions=True: bir parca beklenmedik bicimde cikarsa gather
     # hemen firlar ve kardes parcalar beklenmeyen ama calisan gorevler olarak
     # kalirdi. stream'i yeniden baslatan bir yonetici o zaman ayni token'lar
-    # icin baglanti sayisini ikiye katlar - 1013'un ta kendisi.
+    # icin baglanti sayisini ikiye katlar - 1013'un ta kendisi. Tek tek
+    # hatalar burada degil, olduklari anda `_run_shard` icinde loglanir.
     results = await asyncio.gather(
         *(_run_shard(config, shard, on_message, should_run) for shard in shards),
         return_exceptions=True,
     )
-    for shard, result in zip(shards, results):
-        if isinstance(result, BaseException):
-            log.error(
-                "CLOB parcasi hata ile bitti (%d token): %r", len(shard), result,
-                exc_info=result,
-            )
+    failed = sum(1 for result in results if isinstance(result, BaseException))
+    # stream'in donmesi zaten Gorev 10'un supervizoru icin bir isarettir;
+    # nasil bittigini tek satirda soyle.
+    log.info("CLOB akisi bitti: %d parcanin %d tanesi hata ile dustu",
+             len(shards), failed)
