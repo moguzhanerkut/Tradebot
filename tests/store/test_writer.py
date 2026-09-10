@@ -411,3 +411,31 @@ def test_slow_path_failure_is_all_or_nothing(tmp_path, monkeypatch):
     a.flush()      # yeniden deneme
     assert a.query("SELECT price FROM prices ORDER BY ts") == [(0.0,), (1.0,), (2.0,)]
     a.close()
+
+
+def test_dropped_rows_bump_a_per_table_generation_counter(tmp_path, monkeypatch):
+    """Dusurulen satir KALICI kayiptir; tamponlayan taraf bunu ogrenebilmeli.
+
+    `_write` True donuyor olmasi "yazildi" degil "tamponlandi" demek. Tampon
+    sinirinda satir dusurulunce o tablonun ustune kurulmus her "degismedi"
+    varsayimi gecersizdir (bkz. Collector.sample_books_once): sayac artar,
+    tuketici durumunu sifirlar.
+    """
+    monkeypatch.setattr(writer, "MAX_BUFFERED_ROWS", 4)
+    a = Archive(tmp_path, flush_every=0)          # otomatik flush yok
+    ts = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+
+    assert a.drop_generation("books") == 0
+    assert a.dropped_rows() == {}
+
+    for i in range(4):
+        a.write_book(BookSnapshot(ts + timedelta(seconds=i), "tok",
+                                  [BookLevel(0.48, 840.0 + i)],
+                                  [BookLevel(0.52, 100.0)], 1_789_079_401_066))
+
+    assert a.drop_generation("books") >= 1, "dusurme gorunur olmali"
+    assert a.dropped_rows()["books"] > 0
+    # Baska tablolar etkilenmez: kayip tablo basina raporlanir.
+    assert a.drop_generation("prices") == 0
+    assert "prices" not in a.dropped_rows()
+    a.close()

@@ -18,6 +18,7 @@ Mimariyi belirleyen canli olcum (2026-09-10):
 import argparse
 import asyncio
 import logging
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -64,6 +65,32 @@ HEALTH_SKIP_ALERT_EVERY = 5
 # traceback basmak (canlida ~6 tick/sn) kalici veri kaybini siradan log
 # gurultusu gibi gosterirdi.
 SINK_FAILURE_ALERT_EVERY = 50
+# Bir token bu kadar suredir hic mesaj getirmediyse "sessiz" sayilir ve
+# /api/health ile panoda oyle gorunur. Olculen canli trafik 8 token'lik bir
+# parcada ~900 mesaj/sn, yani ISLEM GOREN token basina ~113 mesaj/sn.
+# Sessizlik tek basina ariza degildir - gelecek pencerelerin token'lari
+# abonelikte bir snapshot gonderip susar - ama kismi toplamayi tam toplamadan
+# ayirmanin tek yolu bu sayidir.
+TOKEN_SILENCE_S = 30.0
+# Bir PARCANIN butun token'lari bu kadar suredir sessizse abonelik yenilenir.
+# `stream()`in `gather`i ancak BUTUN parcalar donunce doner, yani alti
+# parcanin biri olmusken ya da 30 saniyelik `1013` geri cekilmesinde
+# parkedilmisken `task.done()` False kalir ve supervizor hicbir sey gormez;
+# o parcanin 8 token'i saatlerce susar ve forward-fill eden bir okuyucuya
+# "defter degismedi" gibi gorunur. Esik geri cekilmenin (30 sn) uc katidir:
+# normal bir yeniden baglanmayi kopartmadan olu parcayi yakalar.
+#
+# Olcut neden TOKEN degil PARCA (2026-09-11 canli kosumunda olculdu): 48
+# token'in 8'i 90 saniye boyunca tek mesaj uretmedi ama ayni parcadaki
+# kardesleri akiyordu. Sebep olu parca degil, HENUZ ISLEM GORMEYEN market:
+# gelecek pencerelerin token'lari abonelikte bir snapshot gonderip susuyor -
+# defterleri gercekten degismiyor, yani arsiv dogru. Token bazli bir kural
+# bu yuzden 90 saniyede bir, sonsuza kadar yeniden baglanma uretirdi ve her
+# yenileme ~10 saniyelik veriyi bosuna kopariyor. Bir parcanin TAMAMI
+# susuyorsa ise aciklama tek: o baglanti calismiyor.
+TOKEN_SILENCE_RESTART_S = 90.0
+# Sessiz token listesinin loga ve /api/health'e cikan azami uzunlugu.
+SILENT_TOKEN_SAMPLE = 8
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -112,6 +139,18 @@ class Collector:
         # token -> en son ARSIVLENEN defter goruntusu (fiyat/boyut seviyeleri).
         # Degismemis defteri yeniden yazmamak icin (bkz. sample_books_once).
         self._sampled_state: dict[str, tuple] = {}
+        # `books` tamponunda gorulen son dusurme olayi sayisi. Artmissa
+        # yukaridaki durum yalan soyluyor demektir (bkz. _forget_dropped_state).
+        self._books_drops = 0
+        # token -> o token'dan en son mesaj gelen an (monotonic). Parca basina
+        # canlilik: 48 token'in 8'i sussa bile `max(ts)` taze kalir.
+        self._token_seen: dict[str, float] = {}
+        # CLOB aboneliginin en son acildigi an; hic mesaj gelmemis bir token'in
+        # sessizligi buradan olculur (yeni abonelige zaman taninir).
+        self._clob_started_at: float | None = None
+        # O anda GERCEKTEN abone olunan token listesi (sirasiyla). Parca
+        # sinirlari bundan turer; `tracked_tokens` arada degismis olabilir.
+        self._clob_tokens: list[str] = []
         self.tracked_tokens: set[str] = set()
         self.markets: dict[str, Market] = {}
         # Arka arkaya sifir market donen kesif turu sayisi (C3).
@@ -318,16 +357,119 @@ class Collector:
         gelen butun mesajlar yeniden baglanma suresince kaybolur.
         """
         try:
-            self.book_store.handle(msg)
+            touched = self.book_store.handle(msg)
+            # Token BASINA canlilik. Tek isaret `max(ts)` olsaydi (arsivdeki
+            # son satir) 48 token'in 8'i tamamen sussa bile taze gorunurdu;
+            # olu bir parca boylece hem supervizore hem panoya gorunmez olur.
+            if touched:
+                now = time.monotonic()
+                for token_id in touched:
+                    self._token_seen[token_id] = now
             if isinstance(msg, dict) and msg.get("event_type") == "last_trade_price":
                 row = _trade_row(msg)
                 if row is None:
                     log.warning("bozuk last_trade_price atlandi: %s",
                                 msg.get("asset_id"))
                 else:
+                    # Trade defteri degistirmez, yani `handle` bu token'i
+                    # "touched" saymaz; ama mesaj o token'dan GELDI, canlilik
+                    # isaretidir.
+                    self._token_seen[row[1]] = time.monotonic()
                     self._write("trade", self.archive.write_trade, *row)
         except Exception:
             log.exception("defter mesaji islenemedi, mesaj atlandi")
+
+    # --- parca canliligi --------------------------------------------------
+
+    def _silent_tokens(self, threshold_s: float) -> list[str]:
+        """`threshold_s` saniyedir hic mesaj getirmemis izlenen token'lar.
+
+        Hic mesaj gelmemis bir token icin olcut aboneligin acildigi andir:
+        yeni acilmis bir abonelige ilk snapshot'lari gonderme suresi taninir.
+        Abonelik hic acilmadiysa sessizlik diye bir sey yoktur.
+
+        DIKKAT: tek bir token'in susmasi ariza DEGILDIR. Henuz islem gormeyen
+        bir market (gelecek pencere) abonelikte bir snapshot gonderip susar;
+        defteri gercekten degismiyordur, yani arsiv dogrudur. Ariza olcutu
+        icin `_silent_shards`e bakin.
+        """
+        base = self._clob_started_at
+        if base is None:
+            return []
+        now = time.monotonic()
+        silent = []
+        for token_id in sorted(self.tracked_tokens):
+            # max(...): kopustan onceki bir mesaj yeni aboneligi canli
+            # gostermemeli.
+            seen = max(self._token_seen.get(token_id, base), base)
+            if now - seen > threshold_s:
+                silent.append(token_id)
+        return silent
+
+    def _silent_shards(self, threshold_s: float) -> list[list[str]]:
+        """TAMAMI sessiz olan baglanti parcalari - yani olu baglantilar.
+
+        Parca sinirlari `clob_ws.shard_tokens` ile hesaplanir, yani abonelik
+        nasil bolunduyse oyle; olcut o an abone olunan liste, `tracked_tokens`
+        degil.
+        """
+        base = self._clob_started_at
+        if base is None or not self._clob_tokens:
+            return []
+        now = time.monotonic()
+        silent = []
+        for shard in clob_ws.shard_tokens(self._clob_tokens):
+            if all(now - max(self._token_seen.get(t, base), base) > threshold_s
+                   for t in shard):
+                silent.append(shard)
+        return silent
+
+    def feed_status(self) -> dict:
+        """Panonun ve `/api/health`in gordugu toplayici durumu.
+
+        Arsiv sayaclari tek basina yalan soyleyebiliyor: `last_book_ts`
+        butun token'larin MAX'i oldugu icin 48 token'in 8'i tamamen sussa
+        bile baslik yesil kalir. Kismi toplama tam toplamadan ayirt
+        edilebilmeli. `dropped_rows` da buradan gecer: KALICI kaybi raporlayan
+        tek yuzey oydu ve hicbir yerden okunmuyordu.
+        """
+        silent = self._silent_tokens(TOKEN_SILENCE_S)
+        silent_shards = self._silent_shards(TOKEN_SILENCE_S)
+        dropped = self.archive.dropped_rows() if hasattr(
+            self.archive, "dropped_rows") else {}
+        tracked = len(self.tracked_tokens)
+        return {
+            "tokens_tracked": tracked,
+            "tokens_live": tracked - len(silent),
+            # Sessiz token tek basina ariza degil (islem gormeyen market);
+            # sessiz PARCA arizadir: o baglanti calismiyor demektir.
+            "tokens_silent": len(silent),
+            "silent_tokens": silent[:SILENT_TOKEN_SAMPLE],
+            "shards_tracked": len(clob_ws.shard_tokens(self._clob_tokens)),
+            "shards_silent": len(silent_shards),
+            "silence_threshold_s": TOKEN_SILENCE_S,
+            "clob_streaming": self._clob_started_at is not None,
+            "clob_restarts": self.clob_restarts,
+            "dropped_rows": dict(dropped),
+            "dropped_total": sum(dropped.values()),
+            "sink_failures": dict(self.sink_failures),
+            "empty_discovery_cycles": self.empty_discovery_cycles,
+            "skipped_discovery_cycles": self.skipped_discovery_cycles,
+        }
+
+    def reset_books(self, token_ids) -> None:
+        """Verilen token'larin bellekteki defterlerini ve dedup durumunu atar.
+
+        Yeniden baglanmada cagrilir. Sifirlanmazsa yeni `book` snapshot'i
+        gelmeden once ulasan `price_change`ler KOPUS ONCESI defterin uzerine
+        uygulanir ve ortaya cikan melez defter TAZE bir degisiklik gibi
+        arsivlenir. Canlida ~1 snapshot/token/saniye geldigi icin bu kendini
+        duzeltir, ama snapshot'i kesilen bir token bozuk birlesimi suresiz
+        arsivler.
+        """
+        for token_id in list(token_ids or ()):
+            self.book_store.books.pop(token_id, None)
+            self._sampled_state.pop(token_id, None)
 
     # --- sabit kadansli defter ornekleme ---------------------------------
 
@@ -350,6 +492,7 @@ class Collector:
         senaryosunda - kesif kalici olarak sifir market donduren etiket
         degisikliginde - temizligi kapatirdi.
         """
+        self._forget_dropped_state()
         ts = utc_now()
         written = 0
         # Kumenin tek okumasi: kesif dongusu araya girip yeniden baglayabilir.
@@ -383,7 +526,46 @@ class Collector:
             if self._write("book", self.archive.write_book, snapshot):
                 self._sampled_state[token_id] = state
                 written += 1
+        # Bu turun KENDI yazimlari tamponu sinira dayayip satir dusurmus
+        # olabilir; o zaman yukarida kurulan durumun bir kismi da yalandir.
+        self._forget_dropped_state()
         return written
+
+    def _forget_dropped_state(self) -> bool:
+        """Tampondan satir dusurulduyse "defter degismedi" durumunu sifirlar.
+
+        `_write` True donmesi "arsivlendi" DEGIL "tamponlandi" demektir. Sink
+        coktugunde tampon `MAX_BUFFERED_ROWS`a dayanir ve `Archive._trim` en
+        eski satirlari KALICI olarak siler; `_sampled_state` ise hala o
+        satirlarin arsivlendigini soyler. Sonuc, bu dalin ortadan kaldirmak
+        icin var oldugu arizanin ta kendisi: defter A'dan B'ye gecer, B'nin
+        satirlari dusurulur, defter dakikalarca B'de kalir ve arsivdeki son
+        satir A olarak kalir - ustelik hicbir bosluk isareti olmadan, yani
+        `schema.py`nin Faz 2 okuyucusuna soyledigi forward-fill A'yi butun B
+        donemine yayar. Bayat veri, canli veri diye kaydedilir.
+
+        Bu yuzden kayipta durum tumden atilir: bir sonraki turda her defter
+        yeniden yazilir. Fazladan satir yazmak, olmayan satiri var saymaktan
+        her zaman iyidir.
+        """
+        # Sahte/limitli arsivlerde (araclar, testler) sayac olmayabilir; o
+        # zaman dusurme de olmuyordur.
+        generation = getattr(self.archive, "drop_generation", None)
+        if generation is None:
+            return False
+        current = generation("books")
+        if current == self._books_drops:
+            return False
+        self._books_drops = current
+        self._sampled_state.clear()
+        log.error(
+            "arsiv tamponundan defter satiri DUSURULDU (kalici kayip, %d. "
+            "olay): hangi satirin arsive girdigi artik bilinmiyor, bu yuzden "
+            "butun defterler bir sonraki turda yeniden yazilacak. Sink "
+            "yazmiyor - disk dolu ya da DB kolu kapali olabilir.",
+            current,
+        )
+        return True
 
     async def _sample_books_loop(self) -> None:
         """`config.book_sample_hz` kadansiyla defterleri arsivler."""
@@ -422,10 +604,29 @@ class Collector:
                 # sonlandi). Fark edilmezse CLOB verisi bir daha hic gelmez ve
                 # surec saglikli gorunmeye devam eder.
                 died = task is not None and task.done()
-                if wanted and (wanted != current or died):
+                # `stream()`in `gather`i ancak BUTUN parcalar donunce doner:
+                # alti parcanin biri olmusken ya da 30 saniyelik `1013` geri
+                # cekilmesinde parkedilmisken `task.done()` False kalir, yani
+                # olu parca buradan GORUNMEZ. Gorunen tek sey o parcanin 8
+                # token'inin susmasidir - ve arsivde bu, "defter degismedi"
+                # ile ayni sekle burunur.
+                silent = self._silent_shards(TOKEN_SILENCE_RESTART_S)
+                if wanted and (wanted != current or died or silent):
                     if died:
                         log.error("CLOB akisi kendiliginden sonlandi, "
                                   "yeniden baslatiliyor")
+                    elif silent:
+                        dead = [t for shard in silent for t in shard]
+                        log.error(
+                            "CLOB: %d parcanin TAMAMI %.0f saniyedir sessiz "
+                            "(%d token, ornek: %s). O baglanti(lar) olmus ya "
+                            "da `1013` geri cekilmesinde takilmis olmali; bu "
+                            "token'lar arsivde 'defter degismedi' gibi "
+                            "gorunuyor - yani sessiz veri kaybi. Abonelik "
+                            "yenileniyor.",
+                            len(silent), TOKEN_SILENCE_RESTART_S, len(dead),
+                            ", ".join(dead[:SILENT_TOKEN_SAMPLE]),
+                        )
                     task = await self._restart_clob(task, wanted)
                     current = wanted
                 elif not wanted and current:
@@ -448,8 +649,14 @@ class Collector:
         token_ids = sorted(tokens)
         log.info("CLOB aboneligi yenileniyor: %d token (%d. kez)",
                  len(token_ids), self.clob_restarts)
+        # Sessizlik saati bu andan isler: yeni acilan bir abonelige ilk
+        # snapshot'lari gonderme suresi taninir, yoksa supervizor kendi
+        # baslattigi akisi hemen yeniden baslatirdi.
+        self._clob_started_at = time.monotonic()
+        self._clob_tokens = token_ids
         return asyncio.create_task(
-            clob_ws.stream(self.config, token_ids, self.handle_book_message)
+            clob_ws.stream(self.config, token_ids, self.handle_book_message,
+                           on_reset=self.reset_books)
         )
 
     # --- tampon ------------------------------------------------------------
@@ -480,13 +687,39 @@ class Collector:
             raise
         except Exception:
             log.exception("ilk kesif turu basarisiz, dongulerle devam ediliyor")
-        await asyncio.gather(
-            self._discovery_loop(),
-            self._flush_loop(),
-            self._sample_books_loop(),
-            self._clob_supervisor(),
-            rtds.stream(self.config, self.config.assets, self.handle_price),
+        await _run_together(
+            ("kesif dongusu", self._discovery_loop()),
+            ("tampon yazimi", self._flush_loop()),
+            ("defter ornekleme", self._sample_books_loop()),
+            ("CLOB supervizoru", self._clob_supervisor()),
+            ("RTDS akisi",
+             rtds.stream(self.config, self.config.assets, self.handle_price)),
         )
+
+
+async def _run_together(*named_coros) -> None:
+    """Verilen dongulerin hepsini kosturur; BIRI biterse otekileri KAPATIR.
+
+    Duz `asyncio.gather` bunu yapmaz: ilk istisnada firlar ama kardes gorevler
+    bekleyen degil KOSAN gorevler olarak kalir. Bu, kapanisi kendi kendine
+    yalan soyleyen bir sekle sokuyordu: `rtds.stream` patlayinca `_amain`in
+    `finally`si arsivi kapatir, hayatta kalan `_flush_loop` ve
+    `_sample_books_loop` kapali baglantiya yazmayi dener ve ekrana "arsive
+    yazilamadi" traceback'leri duser - yani duzenli bir kapanis, tam da bu
+    dalin iki turdur ayirt etmeye calistigi sink arizasi gibi gorunur.
+
+    Ilk istisna cagirana verilir; iptaller yutulur, gercek hatalar loglanir.
+    """
+    tasks = [asyncio.create_task(coro, name=label) for label, coro in named_coros]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        # Iptalin GERCEKTEN bittigini beklemek sart: beklenmezse gorevler
+        # arsiv kapandiktan sonra bir tur daha kosabilir.
+        for task, (label, _) in zip(tasks, named_coros):
+            await _stop(task, label)
 
 
 async def _stop(task, label: str = "CLOB akisi") -> None:
@@ -552,11 +785,14 @@ async def _run_collector(config: Config, archive, client, dpi) -> None:
     api_task = None
     if config.api_enabled:
         api_task = asyncio.create_task(
-            embed.serve_guarded(archive, config.api_host, config.api_port),
+            embed.serve_guarded(archive, config.api_host, config.api_port,
+                                status=collector.feed_status),
             name="api",
         )
     try:
-        await asyncio.gather(guard.run(), collector.run())
+        # Guard ile toplayici birlikte yasar birlikte oler: biri patlayinca
+        # oteki oksuz kalmamali (bkz. _run_together).
+        await _run_together(("guard", guard.run()), ("toplayici", collector.run()))
     finally:
         # Once sunucu durur, sonra (cagiran tarafta) arsiv kapanir; ters sirada
         # kapali bir baglantiya sorgu giderdi.

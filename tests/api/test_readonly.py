@@ -67,3 +67,12 @@ def test_read_only_archive_reports_a_locked_archive(tmp_path):
 
     # Kilit kalkinca kendiliginden calisir; kalici bir hata durumu tutmaz.
     assert ro.query("SELECT count(*) FROM markets") == [(0,)]
+
+
+def test_a_missing_archive_is_reported_not_created(tmp_path):
+    """Pano yanlis dizinden baslatilirsa bos bir arsiv uydurup "her sey yolunda"
+    dememeli: okunamayan arsiv, bos arsivden farkli bir durumdur."""
+    ro = ReadOnlyArchive(tmp_path / "yok")
+    with pytest.raises(ArchiveUnavailable):
+        ro.query("SELECT count(*) FROM markets")
+    assert not (tmp_path / "yok").exists()

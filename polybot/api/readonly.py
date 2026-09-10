@@ -40,6 +40,19 @@ class ReadOnlyArchive:
     def _open(self):
         try:
             archive = Archive(self._data_dir, read_only=True)
+        except FileNotFoundError as exc:
+            # Dosya YARATILMAZ. Onceden bos ama semali bir arsiv uydurulurdu ve
+            # baska bir calisma dizininden baslatilan bir API kendine IKINCI
+            # bir arsiv acip `ok: true` ile sifir sayac dondururdu: "toplayici
+            # hicbir sey toplamiyor" ile "yanlis dosyaya bakiyorum" ayni
+            # ekrana cikardi. Yuksek sesle durmak dogrusu.
+            log.error(
+                "Arsiv dosyasi bulunamadi (%s): %s. Toplayici hic calismadiysa "
+                "once onu baslatin; calistiysa bu surec YANLIS dizinden "
+                "baslatilmis olabilir (POLYBOT_DATA_DIR).",
+                Path(self._data_dir).resolve(), exc,
+            )
+            raise ArchiveUnavailable(str(exc)) from exc
         except Exception as exc:  # duckdb IOException, izin hatasi, ...
             log.warning("Arsiv salt-okunur acilamadi (%s): %s",
                         self._data_dir, exc)

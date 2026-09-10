@@ -11,14 +11,18 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 import polybot.collector as collector
+import polybot.store.writer as writer
 from polybot.collector import Collector
 from polybot.core.config import Config
-from polybot.core.types import Market, PriceTick
+from polybot.core.types import BookLevel, BookSnapshot, Market, PriceTick
 from polybot.feed.clob_ws import OrderBook
 from polybot.store.writer import Archive
 
@@ -1049,4 +1053,303 @@ def test_identical_content_is_not_rewritten_even_if_seq_advanced(tmp_path):
 
     archive.flush()
     assert archive.query("SELECT count(DISTINCT ts) FROM books")[0][0] == 1
+    archive.close()
+
+
+# --- son tur inceleme: tampon sinirinda dusen satirlar --------------------
+
+def test_dropped_rows_invalidate_the_book_dedup_state(tmp_path, monkeypatch):
+    """KRITIK: `_write` True donmesi "arsivlendi" DEGIL "tamponlandi" demek.
+
+    Sink coktugunde tampon MAX_BUFFERED_ROWS'a dayanir ve `_trim` en eski
+    satirlari KALICI olarak siler. `_sampled_state` hala o satirlarin
+    arsivlendigini soyledigi icin bir sonraki ornekleme "defter degismedi"
+    diye atlanir: defter A'dan B'ye gecer, B'nin satirlari dusurulur, defter
+    on dakika B'de kalir ve arsivdeki son satir A olur - ustelik `schema.py`
+    Faz 2 okuyucusuna o bosluk boyunca A'yi forward-fill etmesini soyler.
+    Bayat veri, tam da bayat veriyi onlemek icin var olan mekanizma
+    tarafindan canli veri diye kaydedilir.
+    """
+    # Tek seviyeli defter = tur basina 1 satir; sinir 1 olunca ikinci tur
+    # birinciyi dusurur.
+    monkeypatch.setattr(writer, "MAX_BUFFERED_ROWS", 1)
+    archive = Archive(tmp_path, flush_every=0)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+
+    c.handle_book_message(_book_msg("tok", 1789079401066, price="0.76"))   # A
+    assert c.sample_books_once() == 1
+
+    c.handle_book_message(_book_msg("tok", 1789079402000, price="0.77"))   # B
+    assert c.sample_books_once() == 1
+    assert archive.dropped_rows(), "test kurulumu: satir gercekten dusmeli"
+
+    # Defter B'de duruyor ve degismiyor. Dusen satirlardan sonra "degismedi"
+    # denemez: arsivde B'nin bir satiri olana kadar yeniden yazilmali.
+    assert c.sample_books_once() == 1, \
+        "dusurulen satir 'defter degismedi' diye okunamaz"
+
+    archive.flush()
+    assert archive.query(
+        "SELECT count(*) FROM books WHERE price = 0.77")[0][0] > 0, \
+        "defterin son hali arsive hic girmedi"
+    archive.close()
+
+
+def test_dedup_state_survives_when_nothing_is_dropped(tmp_path):
+    """Sifirlama yalnizca gercek kayipta olmali; her turda sifirlamak
+    degismeyen defteri yeniden yazan eski arizanin ta kendisi olurdu."""
+    archive = Archive(tmp_path, flush_every=0)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+
+    assert c.sample_books_once() == 1
+    assert c.sample_books_once() == 0
+    assert c.sample_books_once() == 0
+    assert not archive.dropped_rows()
+    archive.close()
+
+
+def test_any_book_drop_invalidates_the_dedup_state(
+        tmp_path, monkeypatch, caplog):
+    """Kayip loglanmakla kalmaz; sonucunu ustlenen taraf da bagirir."""
+    monkeypatch.setattr(writer, "MAX_BUFFERED_ROWS", 2)
+    archive = Archive(tmp_path, flush_every=0)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+    assert c.sample_books_once() == 1
+
+    with caplog.at_level(logging.ERROR, logger="polybot.collector"):
+        # Defter degismedi ama tampon baska satirlar yuzunden dusurdu.
+        for i in range(4):
+            archive.write_book(BookSnapshot(
+                collector.utc_now(), "baska", [BookLevel(0.1, 1.0 + i)], [], 1))
+        assert c.sample_books_once() == 1
+
+    assert any("dusur" in r.getMessage() for r in caplog.records), \
+        "kayip sonucu adiyla loglanmali"
+    archive.close()
+
+
+# --- son tur inceleme: olu parca gorunur olmali ---------------------------
+
+def test_feed_status_separates_live_tokens_from_silent_ones(tmp_path):
+    """`last_book_ts` butun token'larin MAX'i: 48 token'in 8'i sussa bile
+    baslik yesil kalir ve Pulse sifirdan buyuk durur. Sessiz token'lar ayrica
+    sayilmali, yoksa kismi toplama tam toplamadan ayirt edilemez."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok", "sessiz"})
+    # Abonelik esik suresinden once acildi: sessizlik artik anlamli.
+    c._clob_started_at = time.monotonic() - 10 * collector.TOKEN_SILENCE_S
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+
+    st = c.feed_status()
+    assert st["tokens_tracked"] == 2
+    assert st["tokens_live"] == 1
+    assert st["tokens_silent"] == 1
+    assert st["silent_tokens"] == ["sessiz"]
+    archive.close()
+
+
+def test_feed_status_is_quiet_before_the_subscription_opens(tmp_path):
+    """CLOB akisi henuz baslamadiysa hicbir token olmus sayilmaz."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    assert c.feed_status()["tokens_silent"] == 0
+    archive.close()
+
+
+def test_feed_status_reports_permanently_dropped_rows(tmp_path, monkeypatch):
+    """`Archive.dropped_rows()` KALICI kaybi raporlayan tek yuzey ve insanin
+    baktigi tek yer /api/health. Toplayici durumu oraya tasimali."""
+    monkeypatch.setattr(writer, "MAX_BUFFERED_ROWS", 2)
+    archive = Archive(tmp_path, flush_every=0)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    for i in range(4):
+        c.handle_book_message(_book_msg("tok", 1789079401066 + i,
+                                        price=f"0.{70 + i}"))
+        c.sample_books_once()
+
+    st = c.feed_status()
+    assert st["dropped_total"] > 0
+    assert st["dropped_rows"]["books"] == st["dropped_total"]
+    archive.close()
+
+
+async def test_supervisor_restarts_a_stream_whose_tokens_went_silent(
+        monkeypatch, tmp_path, caplog):
+    """`gather` yalnizca BUTUN parcalar donunce doner, yani alti parcanin
+    biri olmusken ya da 30 saniyelik 1013 geri cekilmesinde parkedilmisken
+    `task.done()` False kalir. Sessizlik supervizorun tek isareti."""
+    starts = []
+    restarted = asyncio.Event()
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        starts.append(list(token_ids))
+        if len(starts) > 1:
+            restarted.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    monkeypatch.setattr(collector, "SUPERVISOR_RECHECK_S", 0.01)
+    monkeypatch.setattr(collector, "TOKEN_SILENCE_RESTART_S", 0.0)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"a"})
+
+    with caplog.at_level(logging.ERROR, logger="polybot.collector"):
+        task = asyncio.create_task(c._clob_supervisor())
+        await asyncio.wait_for(restarted.wait(), timeout=2)
+        await _cancel(task)
+
+    assert starts == [["a"], ["a"]]
+    assert any("sessiz" in r.getMessage() for r in caplog.records), \
+        "sessiz token'lar loglanmali"
+    archive.close()
+
+
+async def test_supervisor_leaves_a_flowing_stream_alone(monkeypatch, tmp_path):
+    """Akan bir akisi yeniden baslatmak 48 token'i bosuna kopartir."""
+    starts = []
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        starts.append(list(token_ids))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    monkeypatch.setattr(collector, "SUPERVISOR_RECHECK_S", 0.01)
+    monkeypatch.setattr(collector, "TOKEN_SILENCE_RESTART_S", 0.05)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+
+    task = asyncio.create_task(c._clob_supervisor())
+    for _ in range(10):
+        c.handle_book_message(_book_msg("tok", 1789079401066))
+        await asyncio.sleep(0.01)
+    await _cancel(task)
+
+    assert starts == [["tok"]], "akan akis yeniden baslatilmamali"
+    archive.close()
+
+
+# --- son tur inceleme: yeniden baglanmada defter sifirlama ---------------
+
+async def test_clob_stream_gets_a_reset_hook(monkeypatch, tmp_path):
+    """Yeniden baglanmada defterler sifirlanmazsa, yeni snapshot'tan ONCE
+    gelen delta'lar KOPUS ONCESI defterin uzerine uygulanir ve taze bir
+    degisiklik gibi arsivlenir."""
+    seen = {}
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        seen["on_reset"] = kwargs.get("on_reset")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+    assert c.sample_books_once() == 1
+
+    task = await c._restart_clob(None, frozenset({"tok"}))
+    await asyncio.sleep(0)
+    assert callable(seen.get("on_reset")), "stream'e sifirlama kancasi verilmeli"
+
+    seen["on_reset"](["tok"])
+    assert "tok" not in c.book_store.books, "kopus sonrasi defter sifirlanmali"
+    assert "tok" not in c._sampled_state
+    await _cancel(task)
+    archive.close()
+
+
+# --- son tur inceleme: kapanista oksuz gorevler --------------------------
+
+async def test_run_stops_sibling_loops_when_one_layer_raises(
+        monkeypatch, tmp_path):
+    """`gather`in `return_exceptions`i yok: rtds.stream patlarsa dort kardes
+    dongu kosmaya devam eder, `_amain`in `finally`si arsivi kapatir ve
+    `_flush_loop` kapali baglantiya yazmaya calisip "arsive yazilamadi"
+    traceback'i basar - kapanis kendini sink arizasi gibi loglar."""
+    monkeypatch.setattr(collector.gamma, "discover", _StubDiscover([_market()]))
+    monkeypatch.setattr(collector, "FLUSH_INTERVAL_S", 0.001)
+    monkeypatch.setattr(collector, "DISCOVERY_INTERVAL_S", 0.001)
+
+    async def hanging_clob(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def dying_rtds(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        raise RuntimeError("rtds oldu")
+
+    monkeypatch.setattr(collector.clob_ws, "stream", hanging_clob)
+    monkeypatch.setattr(collector.rtds, "stream", dying_rtds)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path, book_sample_hz=500.0), archive)
+    flushes = []
+    archive.flush = lambda: flushes.append(1)
+
+    with pytest.raises(RuntimeError):
+        await c.run()
+
+    after = len(flushes)
+    await asyncio.sleep(0.05)      # kardesler yasiyorsa onlarca tur atardi
+    assert len(flushes) == after, "run() bittikten sonra kardes dongu kosuyor"
+    archive.close()
+
+
+def test_feed_status_counts_dead_shards_not_just_quiet_tokens(tmp_path):
+    """Tek bir token'in susmasi ariza DEGIL: henuz islem gormeyen bir market
+    (gelecek pencere) abonelikte bir snapshot gonderip susar, defteri
+    gercekten degismez. Ariza olcutu, bir baglanti parcasinin TAMAMEN
+    susmasidir."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"a", "b"})
+    c._clob_tokens = ["a", "b"]                   # tek parca
+    c._clob_started_at = time.monotonic() - 10 * collector.TOKEN_SILENCE_S
+    c.handle_book_message(_book_msg("a", 1789079401066))
+
+    st = c.feed_status()
+    assert st["tokens_silent"] == 1               # b susuyor
+    assert st["shards_tracked"] == 1
+    assert st["shards_silent"] == 0, "kardesi akan parca olu degildir"
+
+    # Parcanin tamami sussun.
+    c._token_seen.clear()
+    assert c.feed_status()["shards_silent"] == 1
+    archive.close()
+
+
+async def test_supervisor_does_not_restart_a_shard_with_one_quiet_token(
+        monkeypatch, tmp_path):
+    """2026-09-11 canli kosumunda olculdu: 48 token'in 8'i 90 saniye boyunca
+    tek mesaj uretmedi ama ayni parcadaki kardesleri akiyordu (islem gormeyen
+    marketler). Token bazli bir kural 90 saniyede bir, sonsuza kadar yeniden
+    baglanma uretirdi - her yenileme ~10 saniyelik veriyi bosuna kopariyor."""
+    starts = []
+
+    async def fake_stream(config, token_ids, on_message, *args, **kwargs):
+        starts.append(list(token_ids))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    monkeypatch.setattr(collector, "SUPERVISOR_RECHECK_S", 0.01)
+    monkeypatch.setattr(collector, "TOKEN_SILENCE_RESTART_S", 0.02)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"akan", "sessiz"})     # ikisi de ayni parcada
+
+    task = asyncio.create_task(c._clob_supervisor())
+    for _ in range(10):
+        c.handle_book_message(_book_msg("akan", 1789079401066))
+        await asyncio.sleep(0.01)
+    await _cancel(task)
+
+    assert starts == [["akan", "sessiz"]], "parca yasiyorken yenilenmemeli"
     archive.close()

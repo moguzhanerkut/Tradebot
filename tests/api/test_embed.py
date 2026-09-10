@@ -176,8 +176,8 @@ async def test_collector_runs_the_api_only_when_enabled(tmp_path, monkeypatch,
 
     started: list[tuple] = []
 
-    async def fake_serve(archive, host, port):
-        started.append((host, port))
+    async def fake_serve(archive, host, port, status=None):
+        started.append((host, port, status))
         await asyncio.Event().wait()          # iptal edilene kadar surer
 
     monkeypatch.setattr(embed, "serve_guarded", fake_serve)
@@ -194,6 +194,9 @@ async def test_collector_runs_the_api_only_when_enabled(tmp_path, monkeypatch,
             await asyncio.Event().wait()
 
     class _FakeCollector:
+        def feed_status(self):
+            return {"tokens_tracked": 0}
+
         async def run(self):
             await asyncio.sleep(0.05)
             raise _Ran
@@ -207,4 +210,8 @@ async def test_collector_runs_the_api_only_when_enabled(tmp_path, monkeypatch,
         await _run_collector(config, archive, client=None, dpi=None)
 
     assert bool(started) is enabled
+    # Pano toplayici durumunu da gormeli: sessiz token'lar ve KALICI satir
+    # kaybi arsivden okunamaz, yalnizca bu surecte bilinir.
+    if enabled:
+        assert callable(started[0][2]), "sunucuya toplayici durumu verilmeli"
     archive.close()

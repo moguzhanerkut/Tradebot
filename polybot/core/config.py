@@ -1,7 +1,10 @@
 """Sistem ayarlari. Ortam degiskeniyle ezilebilir."""
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 # Cloudflare 403 donmesin diye her HTTP isteginde bu UA gonderilir.
 BROWSER_UA = (
@@ -39,6 +42,31 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on", "evet"}
 
 
+def _env_port(name: str, default: int) -> int:
+    """Port ortam degiskenini okur; bozuksa varsayilana DUSER, sessizce degil.
+
+    Onceden duz `int(...)` idi: `POLYBOT_API_PORT=808O` gibi bir yazim hatasi
+    `load_config()` icinde yakalanmamis bir `ValueError` atiyordu - ustelik
+    logging kurulmadan once, yani ekranda yalnizca bir traceback ile. Sonuc,
+    7/24 kosmasi gereken ARSIVCININ istege bagli ve varsayilan olarak KAPALI
+    bir pano yuzunden hic baslamamasiydi. Arsivleme panoya feda edilmez.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        port = int(raw.strip())
+    except ValueError:
+        log.warning("%s gecersiz (%r): sayi degil, %d kullaniliyor",
+                    name, raw, default)
+        return default
+    if not 1 <= port <= 65535:
+        log.warning("%s araligin disinda (%d): 1-65535 olmali, %d kullaniliyor",
+                    name, port, default)
+        return default
+    return port
+
+
 def load_config() -> Config:
     """Ayarlari ortam degiskenlerini dikkate alarak yukler."""
     data_dir = Path(os.environ.get("POLYBOT_DATA_DIR", "data"))
@@ -46,5 +74,5 @@ def load_config() -> Config:
         data_dir=data_dir,
         api_enabled=_env_flag("POLYBOT_API"),
         api_host=os.environ.get("POLYBOT_API_HOST", "127.0.0.1"),
-        api_port=int(os.environ.get("POLYBOT_API_PORT", "8000")),
+        api_port=_env_port("POLYBOT_API_PORT", 8000),
     )

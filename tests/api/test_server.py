@@ -271,6 +271,7 @@ def test_app_factory_is_callable_with_no_arguments(tmp_path, monkeypatch):
     """`uvicorn --factory` fabrikayi argumansiz cagirir; create_app(archive)
     orada dogrudan kullanilamaz."""
     monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path))
+    Archive(tmp_path).close()                 # toplayici bir kez kosmus
     app = app_factory()
     with TestClient(app) as c:
         body = c.get("/api/health").json()
@@ -281,6 +282,7 @@ def test_app_factory_is_callable_with_no_arguments(tmp_path, monkeypatch):
 def test_app_factory_opens_the_archive_read_only(tmp_path, monkeypatch):
     """Toplayici ayni dosyayi yazarak tutuyor; API asla yazma koluna girmemeli."""
     monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path))
+    Archive(tmp_path).close()
     app = app_factory()
     with TestClient(app) as c:
         c.get("/api/health")
@@ -288,3 +290,49 @@ def test_app_factory_opens_the_archive_read_only(tmp_path, monkeypatch):
     # acilamamasi (ArchiveUnavailable) durumunu da gecmis sayardi.
     with pytest.raises(duckdb.InvalidInputException):
         app.state.archive.query("CREATE TABLE deneme (a INTEGER)")
+
+
+def test_app_factory_does_not_invent_an_archive_that_is_not_there(
+        tmp_path, monkeypatch):
+    """Baska bir calisma dizininden baslatilan bir API kendine IKINCI bir bos
+    arsiv yaratip `ok: true` ile sifir sayaclar donduruyordu: "toplayici
+    hicbir sey toplamiyor" ile "yanlis dosyaya bakiyorum" ayni ekrana
+    dusuyordu. Yuksek sesle durmali."""
+    monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path / "yok"))
+    app = app_factory()
+    with TestClient(app) as c:
+        body = c.get("/api/health").json()
+
+    assert body["ok"] is False
+    assert "yok" in body["detail"]
+    assert not list((tmp_path / "yok").glob("*.duckdb")), "dosya YARATILMAMALI"
+
+
+def test_health_carries_the_collector_status(archive):
+    """Arsiv sayaclari yaniltici: `last_book_ts` butun token'larin MAX'i,
+    yani 48 token'in 8'i tamamen sussa bile taze kalir. Kalici satir kaybi da
+    arsivde hicbir iz birakmaz. Ikisi de saglik yanitinda gorunmeli."""
+    status = {"tokens_tracked": 48, "tokens_live": 40, "tokens_silent": 8,
+              "silent_tokens": ["a", "b"], "dropped_total": 12,
+              "dropped_rows": {"books": 12}}
+    with TestClient(create_app(archive, status=lambda: status)) as c:
+        body = c.get("/api/health").json()
+
+    assert body["collector"]["tokens_silent"] == 8
+    assert body["collector"]["dropped_total"] == 12
+
+
+def test_health_without_a_collector_reports_null_not_zero(client):
+    """Ayri surecte kosan API toplayici durumunu BILEMEZ; sifir gostermek
+    "her sey yolunda" diye okunurdu."""
+    assert client.get("/api/health").json()["collector"] is None
+
+
+def test_a_failing_collector_status_does_not_break_health(archive):
+    def boom():
+        raise RuntimeError("durum okunamadi")
+
+    with TestClient(create_app(archive, status=boom)) as c:
+        body = c.get("/api/health").json()
+    assert body["ok"] is True
+    assert body["collector"] is None

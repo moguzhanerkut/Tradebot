@@ -90,18 +90,26 @@ class Archive:
     def __init__(self, data_dir: Path, flush_every: int = 500,
                  read_only: bool = False) -> None:
         data_dir = Path(data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
         path = data_dir / "polybot.duckdb"
         # Arayuz sunucusu arsivi salt-okunur acar: yazma kolu toplayicinindir,
-        # okuyan surec yanlislikla bile semayi ya da satirlari degistirmemeli.
+        # okuyan surec yanlislikla bile semayi ya da satirlari degistirmemeli -
+        # dizini bile yaratmaz.
+        if not read_only:
+            data_dir.mkdir(parents=True, exist_ok=True)
         if read_only and not path.exists():
-            # Salt-okunur baglanti dosyayi yoktan var edemez; toplayici henuz
-            # hic calismadiysa bos ama semali bir dosya birakilir, yoksa her
-            # sorgu "table does not exist" ile patlar.
-            boot = duckdb.connect(str(path))
-            for stmt in SCHEMA:
-                boot.execute(stmt)
-            boot.close()
+            # ONCEDEN: burada bos ama semali bir dosya yaratiliyordu, "arayuz
+            # toplayicidan once acilirsa sorgular patlamasin" diye. Sonucu
+            # sessiz ve kotuydu: baska bir CALISMA DIZININDEN baslatilan bir
+            # API kendine IKINCI bir bos arsiv uydurur, `ok: true` ve her
+            # sayacta sifir dondurur - yani "toplayici hicbir sey toplamiyor"
+            # ile "yanlis dosyaya bakiyorum" ayirt edilemez hale gelirdi.
+            # Arayuzun tek isi arsivi dogru gostermek; yanlis dosyayi dogru
+            # gostermektense hicbir sey gostermemeli.
+            raise FileNotFoundError(
+                f"arsiv dosyasi yok: {path.resolve()} "
+                "(toplayici hic calismadi ya da calisma dizini/POLYBOT_DATA_DIR "
+                "yanlis). Salt-okunur kol dosya YARATMAZ."
+            )
         self._con = duckdb.connect(str(path), read_only=read_only)
         # TIMESTAMPTZ okumalari makinenin yerel saatine cevrilmesin; hep UTC donsun.
         self._con.execute("SET TimeZone='UTC'")
@@ -198,6 +206,19 @@ class Archive:
     def dropped_rows(self) -> dict[str, int]:
         """Tampon sinirina takilip kalici olarak kaybedilen satir sayilari."""
         return dict(self._dropped)
+
+    def drop_generation(self, name: str) -> int:
+        """`name` tamponunda kac kez satir DUSURULDUGU (kumulatif olay sayisi).
+
+        Tamponlayan taraf icin: `write_*` cagrisinin sessizce donmesi
+        "arsivlendi" DEGIL "tamponlandi" demektir. Bu sayac artmissa o
+        tablonun "su satirlar arsivde" varsayimlarinin tamami gecersizdir;
+        satirlar kalici olarak silinmistir. `Collector.sample_books_once`
+        defterin degismedigini soyleyen dedup durumunu bu sayacla sifirlar -
+        yoksa dusurulen bir degisiklik "defter degismedi" diye okunur ve
+        arsivde bir daha hic gorunmez.
+        """
+        return self._drop_events.get(name, 0)
 
     def _maybe_flush(self) -> None:
         self._trim("prices", self._prices)

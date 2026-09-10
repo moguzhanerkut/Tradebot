@@ -43,10 +43,15 @@ class _EmbeddedServer(uvicorn.Server):
         yield
 
 
-async def serve(archive, host: str, port: int) -> None:
-    """API'yi cagiranin olay dongusunde calistirir; iptal edilene kadar surer."""
+async def serve(archive, host: str, port: int, status=None) -> None:
+    """API'yi cagiranin olay dongusunde calistirir; iptal edilene kadar surer.
+
+    `status`: toplayicinin canli durumu (bkz. `Collector.feed_status`).
+    Sessiz token'lar ve kalici satir kaybi arsivden okunamaz; yalnizca bu
+    surecte bilinir ve panoya ancak buradan gecer.
+    """
     server = _EmbeddedServer(uvicorn.Config(
-        create_app(archive),
+        create_app(archive, status),
         host=host, port=port,
         log_level="warning", access_log=False, lifespan="off",
     ))
@@ -58,14 +63,14 @@ async def serve(archive, host: str, port: int) -> None:
         raise
 
 
-async def serve_guarded(archive, host: str, port: int) -> None:
+async def serve_guarded(archive, host: str, port: int, status=None) -> None:
     """`serve` ama arizasi toplayiciyi ASLA dusurmez.
 
     Pano bir kolayliktir, arsiv ise isin kendisi. Port doluysa ya da sunucu
     coktuyse toplama devam etmeli; sessizce degil, yuksek sesle.
     """
     try:
-        await serve(archive, host, port)
+        await serve(archive, host, port, status)
     except asyncio.CancelledError:
         raise
     # SystemExit ozellikle yakalanir: uvicorn baglanamayinca `sys.exit` cagirir

@@ -639,3 +639,46 @@ async def test_stream_propagates_cancellation(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert task.cancelled()
+
+
+# --- son tur inceleme: yeniden baglanmada defter sifirlama ---------------
+
+async def test_reconnect_resets_the_books_before_subscribing(monkeypatch):
+    """Kopus sonrasi defterler sifirlanmazsa, yeni `book` snapshot'indan ONCE
+    ulasan `price_change`ler KOPUS ONCESI defterin uzerine uygulanir ve ortaya
+    cikan melez defter arsive taze bir degisiklik diye girer. Sifirlama
+    abonelikten ONCE olmali: sonra olsaydi arada gelen ilk snapshot silinirdi.
+    """
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+    sent_at_reset = []
+
+    def on_reset(token_ids):
+        assert token_ids == [TOKEN_UP]
+        sent_at_reset.append(list(connect.sockets[-1].sent))
+
+    await stream(load_config(), [TOKEN_UP], lambda m: None,
+                 should_run=lambda: len(connect.sockets) < 2,
+                 on_reset=on_reset)
+
+    assert len(connect.sockets) == 2, "test kurulumu: yeniden baglanilmali"
+    assert sent_at_reset == [[], []], "sifirlama abonelik gonderilmeden once"
+
+
+async def test_a_failing_reset_hook_does_not_drop_the_connection(
+        monkeypatch, caplog):
+    """Tuketici arizasi soket arizasi degil: kanca patlarsa saglam baglantiyi
+    kapatmak o parcanin butun mesajlarini kaybettirirdi."""
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+    seen = []
+
+    def boom(_token_ids):
+        raise RuntimeError("kanca patladi")
+
+    with caplog.at_level(logging.ERROR, logger="polybot.feed.clob_ws"):
+        await stream(load_config(), [TOKEN_UP], seen.append,
+                     should_run=lambda: not seen, on_reset=boom)
+
+    assert [m["event_type"] for m in seen] == ["book"], "mesaj yine islenmeli"
+    assert len(connect.sockets) == 1

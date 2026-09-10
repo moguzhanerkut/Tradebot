@@ -56,11 +56,19 @@ def test_read_only_archive_refuses_writes(tmp_path):
     ro.close()
 
 
-def test_read_only_archive_opens_a_data_dir_that_does_not_exist_yet(tmp_path):
-    """Arayuz toplayicidan once acilabilir; sema yoksa sorgular patlamamali."""
-    ro = Archive(tmp_path / "hic-yok", read_only=True)
-    assert ro.query("SELECT count(*) FROM markets") == [(0,)]
-    ro.close()
+def test_read_only_archive_refuses_to_invent_a_missing_file(tmp_path):
+    """ONCEDEN: olmayan arsiv icin bos ama semali bir dosya YARATILIYORDU.
+
+    Sonucu sessiz ve kotuydu: baska bir calisma dizininden baslatilan bir API
+    kendine ikinci bir bos arsiv acar, `ok: true` ve her sayacta sifir
+    dondururdu - "toplayici hicbir sey toplamiyor" ile "yanlis dosyaya
+    bakiyorum" ayirt edilemez hale gelirdi. Salt-okunur kol dosya yaratmaz."""
+    missing = tmp_path / "hic-yok"
+    with pytest.raises(FileNotFoundError) as err:
+        Archive(missing, read_only=True)
+
+    assert str(missing.resolve()) in str(err.value), "hangi dosya oldugu yazmali"
+    assert not missing.exists(), "dizin bile yaratilmamali"
 
 
 def test_reads_are_isolated_from_a_writer_on_another_thread(tmp_path):

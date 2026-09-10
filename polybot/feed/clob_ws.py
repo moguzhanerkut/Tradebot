@@ -44,6 +44,20 @@ _STABLE_CONN_S = 30.0
 _SLOW_CONSUMER_CODE = 1013
 
 
+def shard_tokens(token_ids, max_per_conn: int = 8) -> list[list[str]]:
+    """Token'lari baglanti basina parcalara boler.
+
+    `stream` ile AYNI kural: tekrarlar ve bos degerler atilir, sira korunur.
+    Disari acik cunku parca sinirini bilmek `stream` disinda da gerekiyor -
+    toplayici "bir PARCA olmus mu" sorusunu ancak parcalari bilerek sorabilir
+    (tek bir token'in susmasi olagan: islem gormeyen bir market hicbir
+    guncelleme uretmez, defteri gercekten degismiyordur).
+    """
+    tokens = [t for t in dict.fromkeys(token_ids or []) if t]
+    per_conn = max(1, int(max_per_conn))
+    return [tokens[i:i + per_conn] for i in range(0, len(tokens), per_conn)]
+
+
 def build_subscription(token_ids: list[str]) -> dict:
     """market kanalina abonelik mesaji. Bicim canli olarak dogrulandi."""
     return {"assets_ids": list(token_ids), "type": "market"}
@@ -273,7 +287,8 @@ def _close_code(exc: BaseException) -> int | None:
     return getattr(getattr(exc, "rcvd", None), "code", None)
 
 
-async def _run_shard(config, token_ids, on_message, should_run) -> None:
+async def _run_shard(config, token_ids, on_message, should_run,
+                     on_reset=None) -> None:
     """Parcayi calistirir; oldugu anda gorunur olmasini garanti eder.
 
     Hata `gather` sonrasinda degil, tam oldugu yerde loglanir: uretimde
@@ -283,7 +298,7 @@ async def _run_shard(config, token_ids, on_message, should_run) -> None:
     verilir; `stream` onu `return_exceptions` ile yalitir.
     """
     try:
-        await _shard_loop(config, token_ids, on_message, should_run)
+        await _shard_loop(config, token_ids, on_message, should_run, on_reset)
     except asyncio.CancelledError:
         raise
     except BaseException:
@@ -294,7 +309,8 @@ async def _run_shard(config, token_ids, on_message, should_run) -> None:
         raise
 
 
-async def _shard_loop(config, token_ids, on_message, should_run) -> None:
+async def _shard_loop(config, token_ids, on_message, should_run,
+                      on_reset=None) -> None:
     """Tek bir baglantiyi yonetir: abone ol, oku, kopunca geri cekilerek don."""
     subscription = json.dumps(build_subscription(token_ids))
     backoff = _MIN_BACKOFF_S
@@ -304,6 +320,14 @@ async def _shard_loop(config, token_ids, on_message, should_run) -> None:
             async with websockets.connect(
                 config.clob_ws_url, open_timeout=20, ping_interval=20
             ) as ws:
+                # Defterler YENI baglantinin ilk snapshot'ina birakilir.
+                # Sifirlanmazsa, snapshot'tan once ulasan `price_change`ler
+                # KOPUS ONCESI deftere uygulanir; ortaya cikan melez defter
+                # arsive taze bir degisiklik diye girer. Canlida ~1
+                # snapshot/token/saniye geldigi icin kendini duzeltir, ama
+                # snapshot'i kesilen bir token bozuk birlesimi suresiz
+                # arsivlerdi.
+                _notify_reset(on_reset, token_ids)
                 await ws.send(subscription)
                 opened_at = time.monotonic()
                 log.info("CLOB baglandi: %d token", len(token_ids))
@@ -353,28 +377,42 @@ async def _shard_loop(config, token_ids, on_message, should_run) -> None:
             backoff = min(backoff * 2, _MAX_BACKOFF_S)
 
 
+def _notify_reset(on_reset, token_ids) -> None:
+    """Sifirlama kancasini cagirir; kanca patlarsa baglanti kurban edilmez."""
+    if on_reset is None:
+        return
+    try:
+        on_reset(list(token_ids))
+    except Exception:
+        log.exception("defter sifirlama kancasi hata verdi, baglanti suruyor")
+
+
 async def stream(config, token_ids, on_message, should_run=lambda: True,
-                 max_per_conn: int = 8) -> None:
+                 max_per_conn: int = 8, on_reset=None) -> None:
     """Token'lari parcalara bolup her parca icin ayri baglanti calistirir.
 
     Parcalar eszamanli calisir; tek baglantiya cok token yuklemek sunucunun
     `1013 slow consumer` ile baglantiyi kapatmasina yol aciyor (modul
     docstring'i).
+
+    `on_reset(token_ids)`: bir baglanti (yeniden) kuruldugunda, abonelik
+    gonderilmeden ONCE cagrilir. Tuketici o token'larin bellekteki defterini
+    atmali; sebebi asagida, `_shard_loop` icinde.
     """
-    tokens = [t for t in dict.fromkeys(token_ids or []) if t]
-    if not tokens:
+    shards = shard_tokens(token_ids, max_per_conn)
+    if not shards:
         log.error("CLOB akisi icin token yok, baslatilmadi")
         return
-    per_conn = max(1, int(max_per_conn))
-    shards = [tokens[i:i + per_conn] for i in range(0, len(tokens), per_conn)]
-    log.info("CLOB akisi: %d token, %d baglanti", len(tokens), len(shards))
+    log.info("CLOB akisi: %d token, %d baglanti",
+             sum(len(shard) for shard in shards), len(shards))
     # return_exceptions=True: bir parca beklenmedik bicimde cikarsa gather
     # hemen firlar ve kardes parcalar beklenmeyen ama calisan gorevler olarak
     # kalirdi. stream'i yeniden baslatan bir yonetici o zaman ayni token'lar
     # icin baglanti sayisini ikiye katlar - 1013'un ta kendisi. Tek tek
     # hatalar burada degil, olduklari anda `_run_shard` icinde loglanir.
     results = await asyncio.gather(
-        *(_run_shard(config, shard, on_message, should_run) for shard in shards),
+        *(_run_shard(config, shard, on_message, should_run, on_reset)
+          for shard in shards),
         return_exceptions=True,
     )
     failed = sum(1 for result in results if isinstance(result, BaseException))

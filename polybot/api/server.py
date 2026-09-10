@@ -43,8 +43,16 @@ def _iso(value):
     return value.isoformat().replace("+00:00", "Z")
 
 
-def create_app(archive) -> FastAPI:
-    """`archive`: `query` ve `query_params` sunan salt-okunur bir arsiv."""
+def create_app(archive, status=None) -> FastAPI:
+    """`archive`: `query` ve `query_params` sunan salt-okunur bir arsiv.
+
+    `status`: toplayicinin canli durumunu donduren cagrilabilir (bkz.
+    `Collector.feed_status`). Arsiv sayaclari tek basina yaniltici: bir token
+    tamamen sussa bile `last_book_ts` butun token'larin MAX'i oldugu icin taze
+    kalir, ve tampon sinirinda KALICI olarak dusurulen satirlar arsivde hicbir
+    iz birakmaz. Ikisi de yalnizca toplayici surecinde bilinir; API ayri bir
+    surecte kosuyorsa (`app_factory`) bu alan `null` doner.
+    """
     app = FastAPI(title="Polybot", description="Arsiv gorunumu (salt okunur)")
     app.state.archive = archive
     app.add_middleware(
@@ -60,6 +68,16 @@ def create_app(archive) -> FastAPI:
             return archive.query_params(sql, params)
         except ArchiveUnavailable:
             return []
+
+    def _collector_status():
+        """Toplayici durumu; yoksa ya da patlarsa None - saglik yaniti hep doner."""
+        if status is None:
+            return None
+        try:
+            return status()
+        except Exception:
+            log.exception("toplayici durumu okunamadi")
+            return None
 
     def _health() -> dict:
         try:
@@ -78,7 +96,10 @@ def create_app(archive) -> FastAPI:
             return {"ok": False, "detail": str(exc), "markets": None,
                     "prices": None, "books": None, "trades": None,
                     "last_price_ts": None, "last_book_ts": None,
-                    "last_trade_ts": None}
+                    "last_trade_ts": None,
+                    # Arsiv okunamiyorken bile toplayici durumu bilinir - ve
+                    # dusen satirlarin tam da o sirada onemi vardir.
+                    "collector": _collector_status()}
         return {
             "ok": True,
             "markets": counts[0], "prices": counts[1],
@@ -86,6 +107,7 @@ def create_app(archive) -> FastAPI:
             "last_price_ts": _iso(counts[4]),
             "last_book_ts": _iso(counts[5]),
             "last_trade_ts": _iso(counts[6]),
+            "collector": _collector_status(),
         }
 
     @app.get("/api/health")
