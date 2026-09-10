@@ -151,10 +151,28 @@ async def discover(client, config) -> list[Market]:
         if not isinstance(events, list):
             log.warning("%s icin beklenmeyen cevap tipi: %s", asset, type(events))
             continue
+        before = len(out)
         for ev in events:
             m = market_from_event(ev) if isinstance(ev, dict) else None
             if m is None or m.slug not in wanted or m.slug in seen:
                 continue
             seen.add(m.slug)
             out.append(m)
+        if len(out) == before:
+            log.warning(
+                "%s icin hicbir market bulunamadi (%d slug soruldu, hepsi bos "
+                "dondu); varlik listeden kaldirilmis ya da bu varligin slug "
+                "bicimi degismis olabilir",
+                asset, len(slugs),
+            )
+    if not out:
+        # Slug semasi degisirse (ornegin -5m- yerine -5min-) her istek 200 +
+        # [] doner, hicbir hata olusmaz ve toplayici calisiyor gorunurken
+        # arsive hicbir sey yazilmaz. Bu rewrite'in ortadan kaldirmak icin
+        # var oldugu ariza tam olarak budur; sessiz kalmamali.
+        log.warning(
+            "kesif dongusu hicbir market dondurmedi: slug semasi degismis "
+            "(ornegin -5m- yerine -5min-) ya da Gamma erisilemiyor olabilir. "
+            "Bu haliyle arsive hicbir market yazilmaz."
+        )
     return out

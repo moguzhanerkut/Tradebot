@@ -64,13 +64,14 @@ def symbols_for(assets) -> list[str]:
     return out
 
 
-def build_subscription(symbols: list[str]) -> dict:
-    """crypto_prices topic'ine abonelik mesaji.
+def build_subscription() -> dict:
+    """crypto_prices topic'ine (filtresiz) abonelik mesaji.
 
-    `symbols` kasten mesaja girmez: sunucu tarafi `filters` akisi
-    susturuyor (modul docstring'i). Sembol suzmesi `stream()` icinde
-    istemci tarafinda yapilir. Parametre cagiran taraftaki sozlesmeyi
-    (Gorev 10) korumak icin duruyor.
+    Sembol parametresi almaz. Sunucu tarafi `filters` akisi susturdugu icin
+    (modul docstring'i) suzme yalnizca `stream()` icinde, istemci tarafinda
+    yapilabiliyor. Hicbir sey yapmayan bir `symbols` parametresi birakmak,
+    sonraki bir yazarin `build_subscription(["btcusdt"])` yazip suzuldugunu
+    sanmasina ve alti sembolun tamamini arsivlemesine davetiye olurdu.
     """
     return {
         "action": "subscribe",
@@ -112,7 +113,12 @@ def parse_price_message(raw: str) -> list[PriceTick]:
     items = message if isinstance(message, list) else [message]
     ticks: list[PriceTick] = []
     for item in items:
-        if not isinstance(item, dict) or item.get("topic") != "crypto_prices":
+        if not isinstance(item, dict):
+            continue
+        # type de kontrol edilir: abonelik yalnizca `update` istiyor, ama
+        # sunucu ayni topic'te snapshot/replay yollarsa bayat fiyatlar
+        # canlilardan ayirt edilemez sekilde arsive girerdi.
+        if item.get("topic") != "crypto_prices" or item.get("type") != "update":
             continue
         payload = item.get("payload")
         if not isinstance(payload, dict):
@@ -134,7 +140,7 @@ async def stream(config, symbols, on_tick, should_run=lambda: True) -> None:
     if not wanted:
         log.error("RTDS icin taninan sembol yok, akis baslatilmadi: %s", symbols)
         return
-    subscription = json.dumps(build_subscription(sorted(wanted)))
+    subscription = json.dumps(build_subscription())
     backoff = _MIN_BACKOFF_S
     while should_run():
         try:
@@ -146,9 +152,24 @@ async def stream(config, symbols, on_tick, should_run=lambda: True) -> None:
                 while should_run():
                     raw = await ws.recv()
                     for tick in parse_price_message(raw):
-                        if tick.symbol in wanted:
+                        if tick.symbol not in wanted:
+                            continue
+                        # Tick geldiyse baglanti canli; sink patlasa da bu
+                        # bilgi degismez.
+                        backoff = _MIN_BACKOFF_S
+                        try:
                             on_tick(tick)
-                            backoff = _MIN_BACKOFF_S
+                        except Exception:
+                            # Sink arizasi (dolu disk, kapali DB kolu, bozuk
+                            # satir) soket arizasi DEGIL. Disaridaki except'e
+                            # birakilsaydi "RTDS koptu" diye loglanip yeniden
+                            # baglanilir, geri cekilme 30sn'ye tirmanir ve bu
+                            # arada her tick kaybolurdu; log da agi suclardi.
+                            # Tek bozuk satir akisi durdurmamali.
+                            log.exception(
+                                "tick tuketici hata verdi, tick atlandi: %s",
+                                tick.symbol,
+                            )
         except asyncio.CancelledError:
             raise
         except Exception:

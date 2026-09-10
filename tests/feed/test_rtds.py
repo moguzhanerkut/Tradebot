@@ -36,8 +36,11 @@ DOGE_MSG = (
 
 def test_build_subscription_is_unfiltered():
     """filters alani ile akis pratikte susuyor (16sn'de 1 bozuk mesaj);
-    filtresiz 91sn'de 535 mesaj geldi. Suzme istemci tarafinda yapilir."""
-    sub = build_subscription(["btcusdt", "ethusdt"])
+    filtresiz 91sn'de 535 mesaj geldi. Suzme istemci tarafinda yapilir.
+
+    Sembol parametresi almaz: alan bir sembol listesi verip suzuldugunu
+    saniyor olmak, alti sembolun tamamini arsivlemekle sonuclanirdi."""
+    sub = build_subscription()
     assert sub == {
         "action": "subscribe",
         "subscriptions": [{"topic": "crypto_prices", "type": "update"}],
@@ -95,6 +98,15 @@ def test_parse_accepts_top_level_list():
     assert [t.symbol for t in parse_price_message(raw)] == ["btcusdt", "xrpusdt"]
 
 
+def test_parse_ignores_non_update_type():
+    """Abonelik yalnizca `update` istiyor; olasi snapshot/replay frame'leri
+    bayat fiyatlari canliymis gibi arsive sokardi."""
+    raw = json.dumps({"topic": "crypto_prices", "type": "snapshot",
+                      "payload": {"symbol": "btcusdt", "timestamp": 1789068358000,
+                                  "full_accuracy_value": "77216.00000000"}})
+    assert parse_price_message(raw) == []
+
+
 def test_parse_ignores_unrelated_topic():
     raw = json.dumps({"topic": "comments", "payload": {"body": "selam"}})
     assert parse_price_message(raw) == []
@@ -106,17 +118,17 @@ def test_parse_ignores_empty_first_frame():
 
 
 def test_parse_never_raises_on_malformed():
+    up = {"topic": "crypto_prices", "type": "update"}
     cases = [
         "bu json degil",
-        json.dumps({"topic": "crypto_prices"}),
-        json.dumps({"topic": "crypto_prices", "payload": {"symbol": "btcusdt"}}),
-        json.dumps({"topic": "crypto_prices",
-                    "payload": {"symbol": "btcusdt", "timestamp": 1789068358000,
-                                "full_accuracy_value": "yok"}}),
-        json.dumps({"topic": "crypto_prices", "payload": ["liste"]}),
-        json.dumps({"topic": "crypto_prices",
-                    "payload": {"symbol": "btcusdt", "timestamp": "cok gec",
-                                "value": 1}}),
+        json.dumps(up),
+        json.dumps(up | {"payload": {"symbol": "btcusdt"}}),
+        json.dumps(up | {"payload": {"symbol": "btcusdt",
+                                     "timestamp": 1789068358000,
+                                     "full_accuracy_value": "yok"}}),
+        json.dumps(up | {"payload": ["liste"]}),
+        json.dumps(up | {"payload": {"symbol": "btcusdt", "timestamp": "cok gec",
+                                     "value": 1}}),
     ]
     for raw in cases:
         assert parse_price_message(raw) == [], raw
@@ -172,6 +184,17 @@ def _config():
     return load_config()
 
 
+def _bounded(predicate, limit=20):
+    """should_run'a ust sinir koyar: sonsuz donguye giren kod testi asmasin."""
+    calls = []
+
+    def should_run():
+        calls.append(None)
+        return len(calls) <= limit and predicate()
+
+    return should_run
+
+
 async def test_stream_sends_subscription_and_dispatches_wanted_symbols(monkeypatch):
     ws = _FakeWS([BTC_MSG, DOGE_MSG, XRP_MSG])
     _install(monkeypatch, _FakeConnect(ws))
@@ -180,7 +203,7 @@ async def test_stream_sends_subscription_and_dispatches_wanted_symbols(monkeypat
     await stream(_config(), ["btc", "xrp"], ticks.append,
                  should_run=lambda: bool(ws.messages))
 
-    assert json.loads(ws.sent[0]) == build_subscription(["btcusdt", "xrpusdt"])
+    assert json.loads(ws.sent[0]) == build_subscription()
     # dogeusdt config disinda: arsive girmemeli
     assert [t.symbol for t in ticks] == ["btcusdt", "xrpusdt"]
 
@@ -248,3 +271,30 @@ async def test_stream_propagates_cancellation(monkeypatch):
     except asyncio.CancelledError:
         pass
     assert task.cancelled()
+
+
+async def test_stream_survives_a_failing_sink_without_reconnecting(monkeypatch):
+    """on_tick patlamasi (dolu disk, kapali DB) soket arizasi DEGIL.
+
+    Yeniden baglanmak veriyi kurtarmaz; yalnizca "RTDS koptu" diye yaniltir
+    ve geri cekilme 30sn'ye tirmanirken her tick kaybolur.
+    """
+    delays = []
+    ws = _FakeWS([BTC_MSG, XRP_MSG])
+    connect = _FakeConnect(ws)
+    _install(monkeypatch, connect, delays)
+    seen = []
+
+    def sink(tick):
+        seen.append(tick.symbol)
+        if len(seen) == 1:
+            raise RuntimeError("disk dolu")
+
+    # Sinirli: hatali kod sonsuz yeniden baglanma dongusune giriyor, test
+    # asilmak yerine duserek bunu gostermeli.
+    await stream(_config(), ["btc", "xrp"], sink,
+                 should_run=_bounded(lambda: bool(ws.messages)))
+
+    assert seen == ["btcusdt", "xrpusdt"]   # ilki patladi, akis devam etti
+    assert len(connect.urls) == 1           # yeniden baglanma yok
+    assert delays == []                     # geri cekilme yok

@@ -1,5 +1,6 @@
 # tests/feed/test_gamma.py
 import json
+import logging
 from pathlib import Path
 from polybot.feed.gamma import parse_slug, market_from_event
 
@@ -305,3 +306,37 @@ async def test_discover_sends_browser_ua_and_explicit_limit(monkeypatch):
         n_slugs = sum(1 for k, _ in params if k == "slug")
         limits = [int(v) for k, v in params if k == "limit"]
         assert limits and limits[0] >= n_slugs
+
+
+async def test_discover_warns_when_an_asset_yields_nothing(monkeypatch, caplog):
+    """Tek varlik listeden kaldirilirsa sessizce kaybolmamali."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient(known={f"btc-updown-5m-{ALIGNED_5M}"})
+
+    with caplog.at_level(logging.WARNING, logger="polybot.feed.gamma"):
+        markets = await discover(client, _config(assets=["btc", "eth"], horizons=[300]))
+
+    assert [m.asset for m in markets] == ["btc"]
+    said = [r.getMessage() for r in caplog.records]
+    assert any(w.startswith("eth") and "hicbir market bulunamadi" in w for w in said)
+    assert not any(w.startswith("btc") for w in said)
+    assert not any("kesif dongusu hicbir market dondurmedi" in w for w in said)
+
+
+async def test_discover_warns_when_the_whole_cycle_is_empty(monkeypatch, caplog):
+    """Slug semasi degisirse her istek 200 + [] doner; toplayici calisiyor
+    gorunurken hicbir sey arsivlemez. Bu sessiz kalmamali."""
+    from polybot.feed.gamma import discover
+
+    _freeze(monkeypatch, NOW)
+    client = _SlugClient()
+
+    with caplog.at_level(logging.WARNING, logger="polybot.feed.gamma"):
+        markets = await discover(client, _config(assets=["btc"], horizons=[300]))
+
+    assert markets == []
+    said = " | ".join(r.getMessage() for r in caplog.records)
+    assert "kesif dongusu hicbir market dondurmedi" in said
+    assert "slug semasi" in said        # nedenini soylemeli
