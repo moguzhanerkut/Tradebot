@@ -6,10 +6,13 @@ Butun mesajlar canli yakalamadan (2026-09-10) gelen
 """
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 import polybot.feed.clob_ws as clob_ws
 from polybot.core.config import load_config
@@ -194,17 +197,46 @@ def test_same_millisecond_update_is_applied():
     assert book.stale_drops == 0
 
 
-def test_stale_snapshot_does_not_overwrite_newer_book():
+def test_snapshot_recovers_a_book_frozen_by_a_skewed_timestamp():
+    """Ileri kaymis tek bir zaman damgasi esigi gercek zamanin onune atar
+    ve o andan sonra her gercek guncelleme reddedilir. Snapshot delta degil
+    tam durum oldugu icin esige takilmaz: donmus defterin tek cikis yolu."""
     store = BookStore()
-    store.handle(_first("book", TOKEN_UP))          # ts 1789070944306
-    fresh = dict(BOOK_UP, timestamp=str(BOOK_TS_MS + 1000),
-                 bids=[{"price": "0.42", "size": "7.0"}], asks=[])
-    store.handle(fresh)
+    store.handle(BOOK_UP)
+    skewed = str(BOOK_TS_MS + 3_600_000)                  # bir saat ileri
+    store.handle({"event_type": "price_change", "timestamp": skewed,
+                  "price_changes": [_entry(TOKEN_UP, "0.421", "1.0", "BUY")]})
 
-    store.handle(BOOK_UP)                            # geri giden snapshot
-
-    assert store.book(TOKEN_UP).bids == {0.42: 7.0}
+    # Kaymadan sonra gercek guncellemeler reddediliyor: defter donmus.
+    store.handle({"event_type": "price_change", "timestamp": str(BOOK_TS_MS + 10),
+                  "price_changes": [_entry(TOKEN_UP, "0.431", "2.0", "BUY")]})
+    assert 0.431 not in store.book(TOKEN_UP).bids
     assert store.book(TOKEN_UP).stale_drops == 1
+
+    # Yeni snapshot defteri de esigi de geri aliyor.
+    store.handle(dict(BOOK_UP, timestamp=str(BOOK_TS_MS + 20),
+                      bids=[{"price": "0.441", "size": "3.0"}], asks=[]))
+    assert store.book(TOKEN_UP).bids == {0.441: 3.0}
+    assert store.book(TOKEN_UP).last_ts_ms == BOOK_TS_MS + 20
+
+    # ve normal guncellemeler yeniden uygulaniyor.
+    store.handle({"event_type": "price_change", "timestamp": str(BOOK_TS_MS + 30),
+                  "price_changes": [_entry(TOKEN_UP, "0.451", "4.0", "BUY")]})
+    assert store.book(TOKEN_UP).bids[0.451] == 4.0
+
+
+def test_stale_drop_is_logged(caplog):
+    """Sessizce guncelleme dusuren bir defter fark edilmez; en az bir uyari
+    cikmali."""
+    book = OrderBook(TOKEN_UP)
+    book.apply_snapshot(BOOK_UP)
+
+    with caplog.at_level(logging.WARNING, logger="polybot.feed.clob_ws"):
+        book.apply_price_change_entry(
+            _entry(TOKEN_UP, "0.555", "1000", "BUY"), BOOK_TS_MS - 1)
+
+    assert book.stale_drops == 1
+    assert any(TOKEN_UP in r.getMessage() for r in caplog.records)
 
 
 # --- defteri degistirmeyen mesajlar -------------------------------------
@@ -309,14 +341,37 @@ class _FakeConnect:
         return [json.loads(ws.sent[0]) for ws in self.sockets if ws.sent]
 
 
-def _install(monkeypatch, connect):
+class _RaisingWS(_FakeWS):
+    """Mesajlarini verdikten sonra verilen istisnayla kopar."""
+
+    def __init__(self, messages, exc):
+        super().__init__(messages)
+        self._exc = exc
+
+    async def recv(self):
+        if self.messages:
+            return self.messages.pop(0)
+        raise self._exc
+
+
+def _slow_consumer_close() -> ConnectionClosedError:
+    """Canlida 24 token abone olununca gelen kapanis."""
+    return ConnectionClosedError(
+        Close(1013, "try again later - slow consumer: send buffer full"), None)
+
+
+def _install(monkeypatch, connect) -> list[float]:
+    """Sahte baglantiyi kurar; beklenen geri cekilme surelerini toplar."""
     monkeypatch.setattr(clob_ws.websockets, "connect", connect)
     real_sleep = asyncio.sleep        # yama global asyncio.sleep'i degistiriyor
+    delays: list[float] = []
 
-    async def no_wait(seconds):       # geri cekilme beklemesi testte anlamsiz
+    async def no_wait(seconds):       # gercekten beklemek testte anlamsiz
+        delays.append(seconds)
         await real_sleep(0)
 
     monkeypatch.setattr(clob_ws.asyncio, "sleep", no_wait)
+    return delays
 
 
 async def _cancel(task):
@@ -404,6 +459,105 @@ async def test_stream_reconnects_after_drop(monkeypatch):
                  should_run=lambda: len(seen) < 2)
 
     assert len(connect.sockets) == 2
+
+
+async def test_stream_survives_a_raising_consumer(monkeypatch):
+    """Tuketici hatasi soket hatasi degil. Disaridaki yeniden baglanma
+    try'ina birakilsaydi saglam bir soket kapatilir, gidis-donuste bu
+    baglantinin butun mesajlari kaybolurdu."""
+    seen = []
+
+    def sink(msg):
+        seen.append(msg)
+        if len(seen) == 1:
+            raise RuntimeError("arsivci patladi")
+
+    connect = _FakeConnect(
+        lambda n: _FakeWS([json.dumps(BOOK_UP), json.dumps(LAST_TRADE)]))
+    delays = _install(monkeypatch, connect)
+
+    # Sinirli: hatanin sonsuz yeniden baglanma dongusune donmesi testi
+    # asmakla kalmali, takmakla degil.
+    await asyncio.wait_for(
+        stream(load_config(), [TOKEN_UP], sink, should_run=lambda: len(seen) < 2),
+        timeout=2)
+
+    assert len(connect.sockets) == 1                  # yeniden baglanmadi
+    assert delays == []                               # geri cekilme yok
+    assert [m["event_type"] for m in seen] == ["book", "last_trade_price"]
+
+
+async def test_backoff_does_not_reset_just_because_data_arrived(monkeypatch):
+    """1013'te sunucu once bir yigin mesaj basip sonra kapatiyor. "Veri
+    geldi" olcutu ile geri cekilme her seferinde 1sn'ye donerdi: saniyede
+    bir yeniden baglanip ayni duvara toslamak."""
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    delays = _install(monkeypatch, connect)
+    seen = []
+
+    await stream(load_config(), [TOKEN_UP], seen.append,
+                 should_run=lambda: len(delays) < 2)
+
+    assert delays == [1.0, 2.0]                       # buyuyor
+    assert len(seen) == 2                             # her kosuda veri geldi
+
+
+async def test_backoff_resets_after_a_connection_that_stayed_up(monkeypatch):
+    """Bir sure ayakta kalabilen baglanti saglikliydi; sonraki kopusta
+    bastan baslanmali."""
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    delays = _install(monkeypatch, connect)
+    monkeypatch.setattr(clob_ws, "_STABLE_CONN_S", 0.0)
+    seen = []
+
+    await stream(load_config(), [TOKEN_UP], seen.append,
+                 should_run=lambda: len(delays) < 2)
+
+    assert delays == [1.0, 1.0]
+
+
+async def test_slow_consumer_close_backs_off_hard_and_names_the_cause(
+        monkeypatch, caplog):
+    """1013 siradan bir kopus degil: sunucu "try again later" diyor ve
+    muhtemel neden tek baglantidaki token sayisi."""
+    connect = _FakeConnect(
+        lambda n: _RaisingWS([json.dumps(BOOK_UP)], _slow_consumer_close()))
+    delays = _install(monkeypatch, connect)
+    seen = []
+
+    with caplog.at_level(logging.ERROR, logger="polybot.feed.clob_ws"):
+        await stream(load_config(), [TOKEN_UP], seen.append,
+                     should_run=lambda: not delays)
+
+    assert delays == [30.0]                           # tavana ciktik
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("1013" in m and "max_per_conn" in m for m in messages)
+
+
+async def test_stream_logs_a_failed_shard_and_lets_siblings_finish(
+        monkeypatch, caplog):
+    """Bir parca beklenmedik sekilde cikarsa gather firlayip kardesleri
+    beklenmeyen gorevler olarak birakmamali: stream'i yeniden baslatan bir
+    yonetici ayni token'lar icin baglantiyi ikiye katlardi."""
+    seen = []
+    calls = []
+
+    def should_run():
+        calls.append(1)
+        if len(calls) == 1:                            # ilk parcayi dusur
+            raise RuntimeError("yonetici bozuk")
+        return len(seen) < 1
+
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+
+    with caplog.at_level(logging.ERROR, logger="polybot.feed.clob_ws"):
+        await asyncio.wait_for(
+            stream(load_config(), ["a", "b"], seen.append,
+                   should_run=should_run, max_per_conn=1), timeout=2)
+
+    assert len(seen) == 1                              # kardes parca calisti
+    assert any("parcasi hata" in r.getMessage() for r in caplog.records)
 
 
 async def test_stream_does_not_connect_without_tokens(monkeypatch):

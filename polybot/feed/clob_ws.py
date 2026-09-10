@@ -25,6 +25,7 @@ Canli yakalamadan (2026-09-10) cikan ve mimariyi belirleyen olculer:
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 
 import websockets
@@ -35,6 +36,12 @@ log = logging.getLogger(__name__)
 
 _MIN_BACKOFF_S = 1.0
 _MAX_BACKOFF_S = 30.0
+# Geri cekilme yalnizca bu kadar sure ayakta kalmis bir baglantinin kopusunda
+# sifirlanir. "Veri geldi" olcut olarak yetmiyor: sunucu once bir yigin mesaj
+# basip ardindan 1013 ile kapatiyor, yani veri gelmis oluyor.
+_STABLE_CONN_S = 30.0
+# 1013 = try again later. Canlida 24 token tek baglantida bu kodla kapandi.
+_SLOW_CONSUMER_CODE = 1013
 
 
 def build_subscription(token_ids: list[str]) -> dict:
@@ -85,30 +92,56 @@ class OrderBook:
         self.last_ts_ms: int = 0
         self.stale_drops: int = 0
 
-    def _accept(self, ts_ms: int | None) -> bool:
-        """Zaman damgasi geri gidiyorsa guncellemeyi reddeder.
+    def _accept_delta(self, ts_ms: int | None) -> bool:
+        """Zaman damgasi geri giden bir *guncellemeyi* reddeder.
 
         `seq` alani gelmedigi icin sira kontrolu ancak boyle yapilabilir.
-        Ayni milisaniyeli guncellemeler kabul edilir: saniyede ~252 mesaj
-        geliyor, esitlikte atmak gercek veriyi kaybettirirdi. Zaman damgasi
-        hic yoksa guncelleme uygulanir ama sayac ilerletilmez.
+        Yalnizca delta'lara uygulanir; `book` snapshot'i esige takilmaz
+        (bkz. `apply_snapshot`). Ayni milisaniyeli guncellemeler kabul
+        edilir: saniyede ~252 mesaj geliyor, esitlikte atmak gercek veriyi
+        kaybettirirdi. Zaman damgasi hic yoksa guncelleme uygulanir ama
+        esik ilerletilmez.
         """
         if ts_ms is None:
             return True
         if ts_ms < self.last_ts_ms:
             self.stale_drops += 1
+            # Sessizce veri dusuren bir defter bu projenin en kotu sonucu.
+            # Saniyede ~252 mesaj geldigi icin her dususte log basilmaz:
+            # ilki ve sonra her 100'de biri yazilir.
+            if self.stale_drops == 1 or self.stale_drops % 100 == 0:
+                log.warning(
+                    "bayat guncelleme atildi: token=%s ts=%d < esik %d "
+                    "(toplam %d)",
+                    self.token_id, ts_ms, self.last_ts_ms, self.stale_drops,
+                )
             return False
         self.last_ts_ms = ts_ms
         return True
 
     def apply_snapshot(self, msg: dict) -> None:
-        """`book` mesajindan tam defteri kurar."""
+        """`book` mesajindan tam defteri kurar. Snapshot her zaman kazanir.
+
+        Eskilik esigi bilerek uygulanmaz: snapshot delta degil tam
+        durumdur, yani esigin kendisinden kurtulmanin tek yolu. Ileri
+        kaymis tek bir `price_change` zaman damgasi (saat kaymasi, baska
+        bir servis) esigi gercek zamanin onune atarsa butun guncellemeler
+        reddedilir ve defter o ana donar; snapshot da esige takilsaydi
+        defter bir daha duzelmez, Gorev 10 donmus defteri canli veri diye
+        arsivlemeye devam ederdi. Esik snapshot'in damgasina cekilir.
+        """
         if not isinstance(msg, dict):
-            return
-        if not self._accept(_to_ms(msg.get("timestamp"))):
             return
         self.bids = _levels(msg.get("bids"))
         self.asks = _levels(msg.get("asks"))
+        ts_ms = _to_ms(msg.get("timestamp"))
+        if ts_ms is not None:
+            if ts_ms < self.last_ts_ms:
+                log.info(
+                    "snapshot esigi geri cekti: token=%s %d -> %d",
+                    self.token_id, self.last_ts_ms, ts_ms,
+                )
+            self.last_ts_ms = ts_ms
 
     def apply_price_change_entry(self, entry: dict, ts_ms: int) -> None:
         """`price_changes` dizisinin tek bir girdisini uygular.
@@ -122,7 +155,7 @@ class OrderBook:
         size = _to_float(entry.get("size"))
         if price is None or size is None:
             return
-        if not self._accept(_to_ms(ts_ms)):
+        if not self._accept_delta(_to_ms(ts_ms)):
             return
         levels = self.bids if entry.get("side") == "BUY" else self.asks
         if size == 0:
@@ -235,30 +268,66 @@ def _decode(raw) -> list[dict]:
     return [item for item in items if isinstance(item, dict)]
 
 
+def _close_code(exc: BaseException) -> int | None:
+    """Kapanis kodu. `exc.code` 13.1'de deprecate edildi, `rcvd` okunur."""
+    return getattr(getattr(exc, "rcvd", None), "code", None)
+
+
 async def _run_shard(config, token_ids, on_message, should_run) -> None:
     """Tek bir baglantiyi yonetir: abone ol, oku, kopunca geri cekilerek don."""
     subscription = json.dumps(build_subscription(token_ids))
     backoff = _MIN_BACKOFF_S
     while should_run():
+        opened_at = time.monotonic()
         try:
             async with websockets.connect(
                 config.clob_ws_url, open_timeout=20, ping_interval=20
             ) as ws:
                 await ws.send(subscription)
+                opened_at = time.monotonic()
                 log.info("CLOB baglandi: %d token", len(token_ids))
                 while should_run():
                     raw = await ws.recv()
                     # Bu dongu agir is yapmaz; callback ucuz olmali.
                     for message in _decode(raw):
-                        on_message(message)
-                        # Geri cekilme yalnizca gercek veri gelince sifirlanir.
-                        backoff = _MIN_BACKOFF_S
+                        try:
+                            on_message(message)
+                        except Exception:
+                            # Tuketici arizasi (dolu disk, kapali DB kolu,
+                            # bozuk satir) soket arizasi DEGIL. Disaridaki
+                            # except'e birakilsaydi saglam bir soket kapatilip
+                            # yeniden baglanilir, bu gidis-donuste bu 8
+                            # token'in butun mesajlari kaybolurdu; ustelik
+                            # deterministik bir callback hatasi sonsuz
+                            # yeniden baglanma dongusune donerdi.
+                            log.exception(
+                                "mesaj tuketici hata verdi, mesaj atlandi: %s",
+                                message.get("event_type"),
+                            )
         except asyncio.CancelledError:
             raise
-        except Exception:
-            log.warning(
-                "CLOB koptu, %.1fs sonra yeniden denenecek", backoff, exc_info=True
-            )
+        except Exception as exc:
+            alive_s = time.monotonic() - opened_at
+            if alive_s >= _STABLE_CONN_S:
+                # "Veri geldi" olcut degil: 1013'te de once veri geliyor,
+                # sunucu bir yigin mesaj basip sonra kapatiyor. Yalnizca bir
+                # sure ayakta kalabilmis baglanti saglikli sayilir.
+                backoff = _MIN_BACKOFF_S
+            if _close_code(exc) == _SLOW_CONSUMER_CODE:
+                # Sunucu "try again later" dedi; saniyede bir donmek ayni
+                # duvara toslamak olurdu. Muhtemel neden: tek baglantida
+                # cok token.
+                backoff = max(backoff, _MAX_BACKOFF_S)
+                log.error(
+                    "CLOB 1013 slow consumer: bu baglantidaki %d token cok "
+                    "olabilir (max_per_conn dusurulmeli), %.1fs sonra yeniden "
+                    "denenecek", len(token_ids), backoff,
+                )
+            else:
+                log.warning(
+                    "CLOB koptu (%.1fs ayakta), %.1fs sonra yeniden denenecek",
+                    alive_s, backoff, exc_info=True,
+                )
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, _MAX_BACKOFF_S)
 
@@ -278,6 +347,17 @@ async def stream(config, token_ids, on_message, should_run=lambda: True,
     per_conn = max(1, int(max_per_conn))
     shards = [tokens[i:i + per_conn] for i in range(0, len(tokens), per_conn)]
     log.info("CLOB akisi: %d token, %d baglanti", len(tokens), len(shards))
-    await asyncio.gather(
-        *(_run_shard(config, shard, on_message, should_run) for shard in shards)
+    # return_exceptions=True: bir parca beklenmedik bicimde cikarsa gather
+    # hemen firlar ve kardes parcalar beklenmeyen ama calisan gorevler olarak
+    # kalirdi. stream'i yeniden baslatan bir yonetici o zaman ayni token'lar
+    # icin baglanti sayisini ikiye katlar - 1013'un ta kendisi.
+    results = await asyncio.gather(
+        *(_run_shard(config, shard, on_message, should_run) for shard in shards),
+        return_exceptions=True,
     )
+    for shard, result in zip(shards, results):
+        if isinstance(result, BaseException):
+            log.error(
+                "CLOB parcasi hata ile bitti (%d token): %r", len(shard), result,
+                exc_info=result,
+            )
