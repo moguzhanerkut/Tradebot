@@ -19,8 +19,8 @@ class Market:
 @dataclass(frozen=True)
 class PriceTick:
     ts: datetime
-    source: str           # "chainlink"
-    symbol: str           # "BTC/USD"
+    source: str           # "polymarket_rtds" (Binance turevi, Chainlink degil)
+    symbol: str           # "btcusdt" (RTDS sembol bicimi)
     price: float
 
 

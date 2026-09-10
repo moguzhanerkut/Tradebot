@@ -1,0 +1,436 @@
+# tests/feed/test_clob_ws.py
+"""CLOB emir defteri akisi testleri.
+
+Butun mesajlar canli yakalamadan (2026-09-10) gelen
+`tests/fixtures/clob_capture.json` icindedir. Ag kullanilmaz.
+"""
+import asyncio
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+import polybot.feed.clob_ws as clob_ws
+from polybot.core.config import load_config
+from polybot.core.types import BookLevel
+from polybot.feed.clob_ws import BookStore, OrderBook, build_subscription, stream
+
+FIX = Path(__file__).parent.parent / "fixtures" / "clob_capture.json"
+_CAPTURE = json.loads(FIX.read_text(encoding="utf-8"))
+
+# Yakalamadaki tek marketin iki token'i: Up ve Down.
+TOKEN_UP, TOKEN_DOWN = _CAPTURE["clobTokenIds"]
+MESSAGES = _CAPTURE["messages"]
+
+
+def _first(event_type: str, asset_id: str | None = None) -> dict:
+    for msg in MESSAGES:
+        if msg.get("event_type") != event_type:
+            continue
+        if asset_id is None or msg.get("asset_id") == asset_id:
+            return msg
+    raise AssertionError(f"fixture'da yok: {event_type} {asset_id}")
+
+
+BOOK_UP = _first("book", TOKEN_UP)        # 99 bid, 0 ask (tek tarafli)
+BOOK_DOWN = _first("book", TOKEN_DOWN)    # 0 bid, 99 ask
+PRICE_CHANGE = _first("price_change")     # tek mesaj, iki token
+LAST_TRADE = _first("last_trade_price")
+TICK_SIZE = _first("tick_size_change")
+
+BOOK_TS_MS = int(BOOK_UP["timestamp"])
+
+
+def _ts() -> datetime:
+    return datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+
+
+def _entry(asset_id: str, price: str, size: str, side: str) -> dict:
+    """price_changes dizisindeki bir girdinin canli bicimi."""
+    return {"asset_id": asset_id, "price": price, "size": size, "side": side,
+            "hash": "0" * 40, "best_bid": "0.99", "best_ask": "1"}
+
+
+# --- abonelik -----------------------------------------------------------
+
+def test_build_subscription_exact_format():
+    assert build_subscription([TOKEN_UP, TOKEN_DOWN]) == {
+        "assets_ids": [TOKEN_UP, TOKEN_DOWN],
+        "type": "market",
+    }
+
+
+# --- OrderBook: snapshot ------------------------------------------------
+
+def test_snapshot_gives_highest_bid_and_no_ask_on_one_sided_book():
+    """Canli yakalamada defter tek tarafliydi: 99 bid, 0 ask."""
+    book = OrderBook(TOKEN_UP)
+    book.apply_snapshot(BOOK_UP)
+
+    best = book.best_bid()
+    assert best is not None
+    assert best.price == 0.99          # en yuksek alis
+    assert best.size == 17280.43
+    assert book.best_ask() is None     # tek tarafli defter gecerli
+    assert book.last_ts_ms == BOOK_TS_MS
+
+
+def test_snapshot_gives_lowest_ask_on_ask_only_book():
+    book = OrderBook(TOKEN_DOWN)
+    book.apply_snapshot(BOOK_DOWN)
+
+    best = book.best_ask()
+    assert best is not None
+    assert best.price == 0.01          # en dusuk satis
+    assert book.best_bid() is None
+
+
+def test_to_snapshot_orders_both_sides_ascending_and_uses_timestamp_as_seq():
+    """`seq` diye bir alan gelmiyor; son gorulen timestamp (ms) kullanilir.
+    Ask seviyeleri telde azalan sirada geliyor, artan siraya cevrilmeli."""
+    store = BookStore()
+    store.handle(BOOK_UP)
+    store.handle(BOOK_DOWN)
+
+    up = store.book(TOKEN_UP).to_snapshot(_ts())
+    down = store.book(TOKEN_DOWN).to_snapshot(_ts())
+
+    assert [lv.price for lv in up.bids] == sorted(lv.price for lv in up.bids)
+    assert len(up.bids) == 99 and up.asks == []
+    assert [lv.price for lv in down.asks] == sorted(lv.price for lv in down.asks)
+    # Telde ilk gelen ask 0.99'du; artan sirada sonuncu olmali.
+    assert down.asks[0].price == 0.01 and down.asks[-1].price == 0.99
+    assert up.seq == BOOK_TS_MS
+    assert up.ts == _ts() and up.token_id == TOKEN_UP
+
+
+# --- BookStore: price_change yonlendirmesi ------------------------------
+
+def test_price_change_updates_both_tokens_of_the_market():
+    """Tek price_change mesaji hem Up hem Down token'ini gunceller;
+    ust seviyedeki `market` ikisinin ortak condition id'sidir."""
+    store = BookStore()
+    store.handle(BOOK_UP)
+    store.handle(BOOK_DOWN)
+
+    touched = store.handle(PRICE_CHANGE)
+
+    assert sorted(touched) == sorted([TOKEN_UP, TOKEN_DOWN])
+    # Yakalamadaki girdiler: Up 0.01 BUY 4435.21, Down 0.99 SELL 4435.21
+    assert store.book(TOKEN_UP).bids[0.01] == 4435.21
+    assert store.book(TOKEN_DOWN).asks[0.99] == 4435.21
+
+
+def test_zero_size_removes_the_level():
+    store = BookStore()
+    store.handle(BOOK_UP)
+    assert 0.01 in store.book(TOKEN_UP).bids
+
+    store.handle({"event_type": "price_change", "timestamp": str(BOOK_TS_MS + 10),
+                  "price_changes": [_entry(TOKEN_UP, "0.01", "0", "BUY")]})
+
+    assert 0.01 not in store.book(TOKEN_UP).bids
+    assert store.book(TOKEN_UP).best_bid().price == 0.99
+
+
+def test_zero_size_level_in_a_snapshot_is_not_kept():
+    """Sifir boyutlu seviye "kaldirildi" demek; defterin tepesine hayalet
+    seviye yazmak arsivi yanlislastirirdi."""
+    book = OrderBook(TOKEN_UP)
+    book.apply_snapshot(dict(BOOK_UP, bids=[{"price": "0.99", "size": "0"},
+                                            {"price": "0.98", "size": "12.5"}]))
+
+    assert book.best_bid() == BookLevel(0.98, 12.5)
+
+
+def test_price_change_for_token_without_snapshot_is_ignored():
+    """Snapshot'i gelmemis token icin yanlis defter yazmaktansa yazma."""
+    store = BookStore()
+
+    touched = store.handle(PRICE_CHANGE)
+
+    assert touched == []
+    assert store.books == {}
+    assert store.book(TOKEN_UP) is None
+
+
+def test_price_change_routes_only_known_tokens_of_a_mixed_message():
+    store = BookStore()
+    store.handle(BOOK_UP)
+
+    touched = store.handle(PRICE_CHANGE)
+
+    assert touched == [TOKEN_UP]
+    assert store.book(TOKEN_DOWN) is None
+
+
+# --- eskilik korumasi ---------------------------------------------------
+
+def test_backwards_timestamp_is_dropped_and_counted():
+    """`seq` olmadigi icin tek tutarlilik korumasi timestamp'in geri
+    gitmemesi."""
+    book = OrderBook(TOKEN_UP)
+    book.apply_snapshot(BOOK_UP)
+
+    book.apply_price_change_entry(
+        _entry(TOKEN_UP, "0.555", "1000", "BUY"), BOOK_TS_MS - 1)
+
+    assert 0.555 not in book.bids          # yeni seviye acilmadi
+    assert book.stale_drops == 1
+    assert book.last_ts_ms == BOOK_TS_MS
+
+
+def test_same_millisecond_update_is_applied():
+    """Saniyede ~252 mesaj geliyor; ayni milisaniyedeki guncellemeler
+    gercek veridir, eskilik sayilip atilmamali."""
+    book = OrderBook(TOKEN_UP)
+    book.apply_snapshot(BOOK_UP)
+
+    book.apply_price_change_entry(
+        _entry(TOKEN_UP, "0.555", "1000", "BUY"), BOOK_TS_MS)
+
+    assert book.bids[0.555] == 1000.0
+    assert book.stale_drops == 0
+
+
+def test_stale_snapshot_does_not_overwrite_newer_book():
+    store = BookStore()
+    store.handle(_first("book", TOKEN_UP))          # ts 1789070944306
+    fresh = dict(BOOK_UP, timestamp=str(BOOK_TS_MS + 1000),
+                 bids=[{"price": "0.42", "size": "7.0"}], asks=[])
+    store.handle(fresh)
+
+    store.handle(BOOK_UP)                            # geri giden snapshot
+
+    assert store.book(TOKEN_UP).bids == {0.42: 7.0}
+    assert store.book(TOKEN_UP).stale_drops == 1
+
+
+# --- defteri degistirmeyen mesajlar -------------------------------------
+
+def test_last_trade_price_leaves_book_untouched():
+    store = BookStore()
+    store.handle(BOOK_UP)
+    before = dict(store.book(TOKEN_UP).bids)
+
+    assert store.handle(LAST_TRADE) == []
+    assert store.book(TOKEN_UP).bids == before
+
+
+def test_tick_size_change_is_logged_and_harmless():
+    """Canli yakalamada 0.01 -> 0.001 degisimi gercekten gorunuyor."""
+    store = BookStore()
+    store.handle(BOOK_UP)
+
+    assert store.handle(TICK_SIZE) == []
+    assert store.book(TOKEN_UP).best_bid().price == 0.99
+
+
+def test_unknown_event_type_is_ignored():
+    assert BookStore().handle({"event_type": "yeni_bir_sey", "asset_id": TOKEN_UP}) == []
+
+
+@pytest.mark.parametrize("msg", [
+    None,
+    "duz metin",
+    {},
+    {"event_type": "book"},                                   # asset_id yok
+    {"event_type": "book", "asset_id": TOKEN_UP, "bids": "liste degil"},
+    {"event_type": "book", "asset_id": TOKEN_UP,
+     "bids": [{"price": "abc", "size": "1"}], "asks": None, "timestamp": "yok"},
+    {"event_type": "price_change"},                           # price_changes yok
+    {"event_type": "price_change", "price_changes": {}},
+    {"event_type": "price_change", "timestamp": "1789070944329",
+     "price_changes": ["girdi degil", {"asset_id": TOKEN_UP}]},
+])
+def test_handle_never_raises_on_malformed(msg):
+    store = BookStore()
+    store.handle(BOOK_UP)
+    assert isinstance(store.handle(msg), list)
+
+
+def test_empty_book_has_no_best_levels_and_snapshots_cleanly():
+    book = OrderBook(TOKEN_UP)
+    assert book.best_bid() is None and book.best_ask() is None
+    snap = book.to_snapshot(_ts())
+    assert snap.bids == [] and snap.asks == [] and snap.seq == 0
+
+
+# --- stream -------------------------------------------------------------
+
+class _FakeWS:
+    """Verilen mesajlari sirayla dondurur, bitince kopar."""
+
+    def __init__(self, messages):
+        self.messages = list(messages)
+        self.sent = []
+
+    async def send(self, raw):
+        self.sent.append(raw)
+
+    async def recv(self):
+        if not self.messages:
+            raise OSError("baglanti dustu")
+        return self.messages.pop(0)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _IdleWS(_FakeWS):
+    """Mesajlari bitince kopmaz, gercek soket gibi bekler."""
+
+    async def recv(self):
+        if self.messages:
+            return self.messages.pop(0)
+        await asyncio.Event().wait()
+
+
+class _FakeConnect:
+    """Her cagrida yeni bir sahte baglanti verir ve cagrilari kaydeder."""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self.sockets = []
+        self.urls = []
+
+    def __call__(self, url, **kwargs):
+        self.urls.append(url)
+        ws = self._factory(len(self.sockets))
+        self.sockets.append(ws)
+        return ws
+
+    @property
+    def subscriptions(self) -> list[dict]:
+        return [json.loads(ws.sent[0]) for ws in self.sockets if ws.sent]
+
+
+def _install(monkeypatch, connect):
+    monkeypatch.setattr(clob_ws.websockets, "connect", connect)
+    real_sleep = asyncio.sleep        # yama global asyncio.sleep'i degistiriyor
+
+    async def no_wait(seconds):       # geri cekilme beklemesi testte anlamsiz
+        await real_sleep(0)
+
+    monkeypatch.setattr(clob_ws.asyncio, "sleep", no_wait)
+
+
+async def _cancel(task):
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+async def test_stream_sends_subscription_and_dispatches_messages(monkeypatch):
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+    seen = []
+
+    await stream(load_config(), [TOKEN_UP], seen.append,
+                 should_run=lambda: not seen)
+
+    assert connect.urls == [load_config().clob_ws_url]
+    assert connect.subscriptions == [build_subscription([TOKEN_UP])]
+    assert [m["event_type"] for m in seen] == ["book"]
+
+
+async def test_stream_shards_tokens_across_concurrent_connections(monkeypatch):
+    """24 token'a tek baglantidan abone olununca sunucu 1013 slow consumer
+    ile kapatiyor; abonelik parcalanmali.
+
+    Sahte soketler mesajlari bitince kopmadan bekler: parcalar sirayla
+    calissaydi ikinci ve ucuncu baglanti hic acilmaz, test asardi.
+    """
+    tokens = [f"tok{i}" for i in range(17)]
+    all_connected = asyncio.Event()
+
+    def factory(index):
+        if index == 2:                      # ucuncu ve son parca
+            all_connected.set()
+        return _IdleWS([json.dumps(BOOK_UP)])
+
+    connect = _FakeConnect(factory)
+    _install(monkeypatch, connect)
+    seen = []
+
+    task = asyncio.create_task(
+        stream(load_config(), tokens, seen.append, max_per_conn=8))
+    await asyncio.wait_for(all_connected.wait(), timeout=2)
+    await _cancel(task)
+
+    subs = connect.subscriptions
+    assert len(subs) == 3                                   # 8 + 8 + 1
+    assert [len(s["assets_ids"]) for s in subs] == [8, 8, 1]
+    assert sorted(t for s in subs for t in s["assets_ids"]) == sorted(tokens)
+    assert len(seen) == 3            # her parca kendi mesajini iletti
+
+
+async def test_stream_accepts_a_list_of_messages_in_one_frame(monkeypatch):
+    frame = json.dumps([BOOK_UP, PRICE_CHANGE])
+    connect = _FakeConnect(lambda n: _FakeWS([frame]))
+    _install(monkeypatch, connect)
+    seen = []
+
+    await stream(load_config(), [TOKEN_UP], seen.append,
+                 should_run=lambda: len(seen) < 2)
+
+    assert [m["event_type"] for m in seen] == ["book", "price_change"]
+
+
+async def test_stream_survives_malformed_frame_without_dropping_connection(monkeypatch):
+    connect = _FakeConnect(lambda n: _FakeWS(["", "json degil", json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+    seen = []
+
+    await stream(load_config(), [TOKEN_UP], seen.append,
+                 should_run=lambda: not seen)
+
+    assert len(connect.sockets) == 1        # yeniden baglanmadi
+    assert len(seen) == 1
+
+
+async def test_stream_reconnects_after_drop(monkeypatch):
+    connect = _FakeConnect(lambda n: _FakeWS([json.dumps(BOOK_UP)]))
+    _install(monkeypatch, connect)
+    seen = []
+
+    await stream(load_config(), [TOKEN_UP], seen.append,
+                 should_run=lambda: len(seen) < 2)
+
+    assert len(connect.sockets) == 2
+
+
+async def test_stream_does_not_connect_without_tokens(monkeypatch):
+    connect = _FakeConnect(lambda n: _FakeWS([]))
+    _install(monkeypatch, connect)
+
+    await stream(load_config(), [], lambda m: None)
+
+    assert connect.urls == []
+
+
+async def test_stream_propagates_cancellation(monkeypatch):
+    """Gorev 10 gorevi iptal ettiginde yeniden baglanma dongusune dusmemeli."""
+    started = asyncio.Event()
+
+    class _Hanging(_FakeWS):
+        async def recv(self):
+            started.set()
+            await asyncio.Event().wait()
+
+    connect = _FakeConnect(lambda n: _Hanging([]))
+    _install(monkeypatch, connect)
+
+    task = asyncio.create_task(
+        stream(load_config(), [TOKEN_UP, "tok2"], lambda m: None, max_per_conn=1))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
