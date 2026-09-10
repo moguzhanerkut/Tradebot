@@ -2,9 +2,11 @@
 
 Ag yok: her test gecici bir dizindeki Archive uzerinde calisir.
 """
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
@@ -219,6 +221,52 @@ def test_live_websocket_pushes_health(client):
     assert msg["prices"] == 1
 
 
+class _ThreadRecordingArchive:
+    """Her sorgunun HANGI is parcaciginda kostugunu kaydeder."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.threads: list[int] = []
+
+    def query(self, sql):
+        self.threads.append(threading.get_ident())
+        return self._inner.query(sql)
+
+    def query_params(self, sql, params):
+        self.threads.append(threading.get_ident())
+        return self._inner.query_params(sql, params)
+
+
+def test_no_database_call_runs_on_the_event_loop(archive):
+    """API toplayici sureci icinde barinacak: olay dongusu CLOB callback'ini
+    tasiyor ve olculen trafik tek marketin iki token'inden ~252 msg/sn. Sunucu
+    bir DuckDB sorgusunu dongude kosturursa callback bekler ve sunucu
+    baglantiyi `1013 slow consumer` ile kapatir. Senkron endpoint'leri FastAPI
+    zaten havuza atiyor; WS itmesi de atmali."""
+    spy = _ThreadRecordingArchive(archive)
+    app = create_app(spy)
+
+    loop_thread: list[int] = []
+
+    @app.get("/deneme/dongu")
+    async def _loop_thread():          # async: olay dongusunde kosar
+        loop_thread.append(threading.get_ident())
+        return {}
+
+    with TestClient(app) as client:
+        client.get("/deneme/dongu")
+        with client.websocket_connect("/ws/live") as ws:
+            ws.receive_json()
+        client.get("/api/health")
+        client.get("/api/book/tok_up")
+
+    assert loop_thread, "olay dongusu is parcacigi tespit edilemedi"
+    assert spy.threads, "hic sorgu kosmadi"
+    assert loop_thread[0] not in spy.threads, (
+        "veritabani cagrisi olay dongusunde kostu"
+    )
+
+
 def test_app_factory_is_callable_with_no_arguments(tmp_path, monkeypatch):
     """`uvicorn --factory` fabrikayi argumansiz cagirir; create_app(archive)
     orada dogrudan kullanilamaz."""
@@ -236,5 +284,7 @@ def test_app_factory_opens_the_archive_read_only(tmp_path, monkeypatch):
     app = app_factory()
     with TestClient(app) as c:
         c.get("/api/health")
-    with pytest.raises(Exception):
+    # DuckDB'nin yazmayi reddetmesi beklenir; cikplak Exception, arsivin hic
+    # acilamamasi (ArchiveUnavailable) durumunu da gecmis sayardi.
+    with pytest.raises(duckdb.InvalidInputException):
         app.state.archive.query("CREATE TABLE deneme (a INTEGER)")

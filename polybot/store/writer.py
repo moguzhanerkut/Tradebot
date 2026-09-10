@@ -1,6 +1,7 @@
 """Arsiv yazici. Sicak yolda tamponlar, periyodik olarak DuckDB'ye yazar."""
 import logging
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
@@ -51,16 +52,19 @@ class Archive:
         self._books: list[tuple] = []
         self._trades: list[tuple] = []
         self._dropped: dict[str, int] = {}
-        self._read_lock = threading.Lock()
+        # Yazma yolu ile cursor dogurmayi ayni kilit korur: ikisi de
+        # `self._con` uzerinde is gorur. RLock cunku close() flush() cagirir.
+        self._lock = threading.RLock()
         self._drop_events: dict[str, int] = {}
 
     def write_market(self, m: Market) -> None:
         """Marketi kaydeder. Ayni slug tekrar gelirse yok sayilir."""
-        self._con.execute(
-            "INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (slug) DO NOTHING",
-            [m.market_id, m.slug, m.asset, m.horizon_s, m.range_start,
-             m.range_end, m.twap_window_s, m.token_up, m.token_down],
-        )
+        with self._lock:
+            self._con.execute(
+                "INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (slug) DO NOTHING",
+                [m.market_id, m.slug, m.asset, m.horizon_s, m.range_start,
+                 m.range_end, m.twap_window_s, m.token_up, m.token_down],
+            )
 
     def write_price(self, t: PriceTick) -> None:
         self._prices.append((t.ts, t.source, t.symbol, t.price))
@@ -114,33 +118,50 @@ class Archive:
 
     def flush(self) -> None:
         """Tamponu diske yazar."""
-        if self._prices:
-            self._con.executemany("INSERT INTO prices VALUES (?,?,?,?)", self._prices)
-            self._prices.clear()
-        if self._books:
-            self._con.executemany("INSERT INTO books VALUES (?,?,?,?,?,?)", self._books)
-            self._books.clear()
-        if self._trades:
-            self._con.executemany("INSERT INTO trades VALUES (?,?,?,?,?,?)", self._trades)
-            self._trades.clear()
+        with self._lock:
+            if self._prices:
+                self._con.executemany("INSERT INTO prices VALUES (?,?,?,?)", self._prices)
+                self._prices.clear()
+            if self._books:
+                self._con.executemany("INSERT INTO books VALUES (?,?,?,?,?,?)", self._books)
+                self._books.clear()
+            if self._trades:
+                self._con.executemany("INSERT INTO trades VALUES (?,?,?,?,?,?)", self._trades)
+                self._trades.clear()
 
-    # Okumalar tek bir DuckDB baglantisini paylasir ve baglanti es zamanli
-    # kullanima uygun degildir: `execute` ile `fetchall` arasina baska bir is
-    # parcacigi girerse sonuc kumeleri KARISIR. Arayuz sunucusu senkron
-    # endpoint'leri is parcacigi havuzunda kosturuyor (defter 1 Hz, islemler
-    # 3 sn), yani istekler gercekten ust uste biniyor; olculen sonuc
-    # /api/trades'in defter satirlarini trade sutunlariyla dondurmesiydi.
-    # Yazma yolu (toplayici) tek is parcaciklidir, bu kilit onu baglamaz.
+    # Bir DuckDB baglantisi TEK bir sonuc kumesi tutar: `execute` ile
+    # `fetchall` arasina baska bir cagri girerse sonuclar KARISIR. Olculen
+    # ariza buydu - /api/trades defter satirlarini trade sutun adlariyla
+    # dondurup arayuzu cokertti. Kilitle siraya dizmek bunu gizler ama okumayi
+    # yazmanin ardina kuyruklar; API toplayici sureci ICINDE barinirken
+    # (bkz. polybot/api/embed.py) olay dongusu yazarken havuz is parcaciklari
+    # okuyor, yani gercek yalitim gerekiyor. Her okuma kendi cursor'unu alir:
+    # cursor ayni veritabanina bagli AYRI bir oturumdur, kendi sonuc kumesi
+    # vardir ve paralel kosar. Kilit yalnizca cursor'u dogurma ve yazma
+    # anlarini korur, sorgunun kendisini degil.
+    @contextmanager
+    def _cursor(self):
+        with self._lock:
+            cur = self._con.cursor()
+        try:
+            # Cursor yeni bir oturumdur ve baglantinin TimeZone ayarini MIRAS
+            # ALMAZ; kurulmazsa TIMESTAMPTZ makinenin yerel saatinde okunur.
+            cur.execute("SET TimeZone='UTC'")
+            yield cur
+        finally:
+            cur.close()
+
     def query(self, sql: str) -> list[tuple]:
-        with self._read_lock:
-            return self._con.execute(sql).fetchall()
+        with self._cursor() as cur:
+            return cur.execute(sql).fetchall()
 
     def query_params(self, sql: str, params: list) -> list[tuple]:
         """Disaridan gelen deger iceren sorgular icin. `?` yer tutucu kullanin;
         deger SQL metnine hicbir zaman gomulmez."""
-        with self._read_lock:
-            return self._con.execute(sql, params).fetchall()
+        with self._cursor() as cur:
+            return cur.execute(sql, params).fetchall()
 
     def close(self) -> None:
-        self.flush()
-        self._con.close()
+        with self._lock:
+            self.flush()
+            self._con.close()

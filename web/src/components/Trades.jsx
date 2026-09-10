@@ -2,11 +2,13 @@ import { clock, price4, size2 } from "../lib/format";
 
 const ROWS = 18;
 
-export default function Trades({ trades }) {
+export default function Trades({ trades, loading }) {
   if (!trades.length) {
     return (
       <p className="px-4 py-6 text-micro leading-relaxed text-dim">
-        Bu markette henüz gerçekleşen işlem arşivlenmedi.
+        {loading
+          ? "İşlemler alınıyor."
+          : "Bu markette henüz gerçekleşen işlem arşivlenmedi."}
       </p>
     );
   }

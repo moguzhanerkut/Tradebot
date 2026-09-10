@@ -15,13 +15,16 @@ Mimariyi belirleyen canli olcum (2026-09-10):
   - Callback'ten kacan bir istisna bir yeniden baglanmaya ve o parcadaki tum
     mesajlarin kaybina mal olur; bu yuzden callback ucuz ve savunmacidir.
 """
+import argparse
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 
+from polybot.api import embed
 from polybot.core.clock import utc_now
 from polybot.core.config import Config, load_config
 from polybot.core.types import Market, PriceTick
@@ -436,11 +439,13 @@ class Collector:
         )
 
 
-async def _stop(task) -> None:
+async def _stop(task, label: str = "CLOB akisi") -> None:
     """Bir gorevi iptal edip bitmesini bekler.
 
     Iptal sessizce yutulur; gercek bir istisna yutulmaz, loglanir: sessizce
     olen bir akis "surec calisiyor ama arsiv bos" arizasinin ta kendisidir.
+    `label` cagri yerine gore verilir - yanlis etiketli bir hata kaydi,
+    hata kaydi olmamasindan daha yaniltici olurdu.
     """
     if task is None:
         return
@@ -450,7 +455,7 @@ async def _stop(task) -> None:
     except asyncio.CancelledError:
         pass
     except Exception:
-        log.exception("CLOB akisi hata ile sonlandi")
+        log.exception("%s hata ile sonlandi", label)
 
 
 # --- giris noktasi --------------------------------------------------------
@@ -489,7 +494,23 @@ async def _run_collector(config: Config, archive, client, dpi) -> None:
     guard = ConnectionGuard(dpi, _make_probe(client, config),
                             interval_s=GUARD_INTERVAL_S)
     collector = Collector(config, archive, guard, client=client)
-    await asyncio.gather(guard.run(), collector.run())
+
+    # Arayuz sunucusu AYNI surecte, AYNI arsiv nesnesiyle. Ayri surec canli
+    # arsivi okuyamaz: DuckDB dosya kilidi surec disi ve tekelcidir.
+    # Ayri bir gorev olarak kosar ve gather'a KATILMAZ: gather'a girseydi
+    # sunucunun kapanmasi toplayiciyi da bitirirdi.
+    api_task = None
+    if config.api_enabled:
+        api_task = asyncio.create_task(
+            embed.serve_guarded(archive, config.api_host, config.api_port),
+            name="api",
+        )
+    try:
+        await asyncio.gather(guard.run(), collector.run())
+    finally:
+        # Once sunucu durur, sonra (cagiran tarafta) arsiv kapanir; ters sirada
+        # kapali bir baglantiya sorgu giderdi.
+        await _stop(api_task, "arayuz sunucusu")
 
 
 def _log_shutdown_wait() -> None:
@@ -503,8 +524,10 @@ def _log_shutdown_wait() -> None:
     )
 
 
-async def _amain() -> None:
+async def _amain(args: argparse.Namespace | None = None) -> None:
     config = load_config()
+    if args is not None:
+        config = _apply_args(config, args)
     dpi = GoodbyeDPI(DPI_EXE, config.goodbyedpi_mode)
     if not dpi.ensure_running():
         log.error("GoodbyeDPI calistigi dogrulanamadi; erisim engelli olabilir")
@@ -524,13 +547,40 @@ async def _amain() -> None:
         log.info("arsiv kapatildi")
 
 
-def main() -> None:
+def _parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="polybot.collector",
+        description="Polymarket 5/15dk kripto marketlerini arsivler.",
+    )
+    parser.add_argument(
+        "--api", action="store_true",
+        help="Arayuz sunucusunu ayni surecte calistir (salt okunur pano). "
+             "POLYBOT_API=1 ile de acilir.",
+    )
+    parser.add_argument("--api-host", default=None, help="Varsayilan 127.0.0.1")
+    parser.add_argument("--api-port", type=int, default=None,
+                        help="Varsayilan 8000")
+    return parser.parse_args(argv)
+
+
+def _apply_args(config: Config, args: argparse.Namespace) -> Config:
+    """CLI bayraklari ayarlari ezer; verilmeyen alan ortamdan geleni korur."""
+    return replace(
+        config,
+        api_enabled=config.api_enabled or args.api,
+        api_host=args.api_host or config.api_host,
+        api_port=args.api_port or config.api_port,
+    )
+
+
+def main(argv=None) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    args = _parse_args(argv)
     try:
-        asyncio.run(_amain())
+        asyncio.run(_amain(args))
     except KeyboardInterrupt:
         # asyncio.run icindeki gorevler iptal edildikten sonra buraya duser.
         log.info("kapanis tamamlandi")

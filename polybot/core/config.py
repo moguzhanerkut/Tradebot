@@ -24,9 +24,27 @@ class Config:
     # saniyede ~25.000 satir demekti; arsivleme bu sabit kadansta yapilir.
     book_sample_hz: float = 1.0
     goodbyedpi_mode: str = "-2"   # mod -5 kullanilmaz
+    # Arayuz sunucusu toplayici sureci ICINDE calissin mi? DuckDB dosya kilidi
+    # surec disi ve tekelcidir: canli arsivi okumanin baska yolu yok. Kapaliyken
+    # toplayici hicbir sey degistirmeden eskisi gibi calisir.
+    api_enabled: bool = False
+    api_host: str = "127.0.0.1"   # asla 0.0.0.0 degil: pano disari acilmaz
+    api_port: int = 8000
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on", "evet"}
 
 
 def load_config() -> Config:
     """Ayarlari ortam degiskenlerini dikkate alarak yukler."""
     data_dir = Path(os.environ.get("POLYBOT_DATA_DIR", "data"))
-    return Config(data_dir=data_dir)
+    return Config(
+        data_dir=data_dir,
+        api_enabled=_env_flag("POLYBOT_API"),
+        api_host=os.environ.get("POLYBOT_API_HOST", "127.0.0.1"),
+        api_port=int(os.environ.get("POLYBOT_API_PORT", "8000")),
+    )

@@ -13,6 +13,7 @@ import logging
 from datetime import datetime
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from polybot.api.readonly import ArchiveUnavailable, ReadOnlyArchive
@@ -155,7 +156,15 @@ def create_app(archive) -> FastAPI:
         await ws.accept()
         try:
             while True:
-                await ws.send_text(json.dumps(_health()))
+                # Sorgu ASLA olay dongusunde kosmaz. Senkron endpoint'leri
+                # FastAPI zaten havuza atiyor; burasi tek async yol ve
+                # atlanirsa, API toplayici sureci icinde barinirken (embed.py)
+                # her istemci icin iki saniyede bir 4 count(*) + 3 max(ts)
+                # dongude kosar, CLOB callback'i bekler ve sunucu baglantiyi
+                # `1013 slow consumer` ile kapatir. Ustelik havuzdaki bir
+                # istek kilidi tutuyorken cursor beklemesi de dongude olurdu.
+                payload = await run_in_threadpool(_health)
+                await ws.send_text(json.dumps(payload))
                 await asyncio.sleep(LIVE_PUSH_INTERVAL_S)
         except (WebSocketDisconnect, asyncio.CancelledError):
             pass

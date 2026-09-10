@@ -3,8 +3,10 @@
 Arayuz sunucusu arsivi yalnizca okur; yazma koluna hic girmemeli ve
 kullanicidan gelen degeri asla SQL metnine gommemeli.
 """
+import threading
 from datetime import datetime, timedelta, timezone
 
+import duckdb
 import pytest
 
 from polybot.core.types import Market, PriceTick
@@ -46,7 +48,10 @@ def test_read_only_archive_refuses_writes(tmp_path):
     a.close()
 
     ro = Archive(tmp_path, read_only=True)
-    with pytest.raises(Exception):
+    # Tur DARALTILDI: cikplak Exception, arsivin hic acilamamasi gibi bir
+    # regresyonu da "gecti" diye okurdu. Beklenen sey DuckDB'nin yazmayi
+    # reddetmesi.
+    with pytest.raises(duckdb.InvalidInputException):
         ro.write_market(_market())
     ro.close()
 
@@ -56,6 +61,74 @@ def test_read_only_archive_opens_a_data_dir_that_does_not_exist_yet(tmp_path):
     ro = Archive(tmp_path / "hic-yok", read_only=True)
     assert ro.query("SELECT count(*) FROM markets") == [(0,)]
     ro.close()
+
+
+def test_reads_are_isolated_from_a_writer_on_another_thread(tmp_path):
+    """Toplayici sureci icinde API'yi barindirinca olay dongusu YAZARKEN havuz
+    is parcaciklari ayni Archive'i OKUR. Tek baglantiyi paylasmak sonuc
+    kumelerini karistirir (olculen ariza: /api/trades defter satirlarini trade
+    sutunlariyla dondurdu). Okuma basina ayri bir cursor bunu yalitir."""
+    a = Archive(tmp_path, flush_every=1)
+    a.write_market(_market())
+    for i in range(300):
+        a.write_price(PriceTick(S + timedelta(seconds=i), "polymarket_rtds",
+                                "btcusdt", 60000.0 + i))
+    a.flush()
+
+    problems: list = []
+    stop = threading.Event()
+
+    def writer():
+        i = 1000
+        while not stop.is_set():
+            a.write_price(PriceTick(S + timedelta(seconds=i), "polymarket_rtds",
+                                    "ethusdt", float(i)))
+            a.write_market(_market())          # dogrudan _con.execute eder
+            i += 1
+
+    def reader(sql, width):
+        for _ in range(120):
+            for row in a.query(sql):
+                if len(row) != width:
+                    problems.append((sql, row))
+
+    w = threading.Thread(target=writer)
+    w.start()
+    try:
+        readers = [
+            threading.Thread(target=reader,
+                             args=("SELECT ts, price FROM prices", 2)),
+            threading.Thread(target=reader,
+                             args=("SELECT slug, asset, horizon_s FROM markets", 3)),
+            threading.Thread(target=reader,
+                             args=("SELECT ts, price FROM prices", 2)),
+        ]
+        for t in readers:
+            t.start()
+        for t in readers:
+            t.join()
+    finally:
+        stop.set()
+        w.join()
+
+    assert not problems, problems[:3]
+    a.close()
+
+
+def test_reads_use_utc_even_on_a_fresh_cursor(tmp_path):
+    """Cursor `SET TimeZone='UTC'` ayarini MIRAS ALMAZ - yeni bir oturumdur ve
+    makinenin yerel saatine duser. Okuma basina cursor acan yol bunu her
+    seferinde yeniden kurmali, yoksa arayuze yerel saatli damga gider."""
+    a = Archive(tmp_path)
+    a.write_market(_market())
+    a.flush()
+    start = a.query("SELECT range_start FROM markets")[0][0]
+    assert start == S
+    assert start.utcoffset() == timedelta(0)
+    assert a.query_params(
+        "SELECT range_start FROM markets WHERE slug = ?",
+        [_market().slug])[0][0].utcoffset() == timedelta(0)
+    a.close()
 
 
 def test_read_only_archive_keeps_timestamps_in_utc(tmp_path):

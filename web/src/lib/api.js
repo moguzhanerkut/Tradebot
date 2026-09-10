@@ -17,6 +17,8 @@ async function getJSON(path, signal) {
 export function usePoll(path, intervalMs, initial) {
   const [data, setData] = useState(initial);
   const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(Boolean(path));
+  const initialRef = useRef(initial);
   const pathRef = useRef(path);
   pathRef.current = path;
 
@@ -27,29 +29,36 @@ export function usePoll(path, intervalMs, initial) {
       setError(null);
     } catch (e) {
       if (e.name !== "AbortError") setError(e);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!path) {
-      setData(initial);
-      return undefined;
-    }
+    // Yol degisti: onceki yolun verisi ekranda BIRAKILMAZ. Yukari/Asagi
+    // token'ini degistirince bir yoklama araligi boyunca otekinin defteri
+    // gosteriliyordu - dogru defteri gostermek bu sayfanin tum isi.
+    setData(initialRef.current);
+    setError(null);
+    setLoading(Boolean(path));
+    if (!path) return undefined;
     const ctl = new AbortController();
     tick(ctl.signal);
     const id = setInterval(() => {
       if (!document.hidden) tick(ctl.signal);
     }, intervalMs);
     return () => {
+      // Ucan istek iptal edilir: geç gelen cevap yeni yolun verisinin
+      // uzerine yazmasin.
       ctl.abort();
       clearInterval(id);
     };
-    // `initial` bilerek disarida: her render'da yeni referans olur ve
-    // dongu kurardi.
+    // `initial` bilerek disarida: her render'da yeni referans olur ve dongu
+    // kurardi; ilk degeri `initialRef` tasiyor.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path, intervalMs, tick]);
 
-  return { data, error };
+  return { data, error, loading };
 }
 
 /** Geri sayimlar icin saniyede bir ilerleyen saat. */

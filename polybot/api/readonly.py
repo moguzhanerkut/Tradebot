@@ -1,18 +1,24 @@
-"""Arsivin salt-okunur, tembel acilan gorunumu.
+"""Arsivin salt-okunur, istek basina acilan gorunumu.
 
-Iki ayri kisit var:
+DuckDB dosya kilidi surec disidir ve CIFT YONLU tekelcidir:
 
-1. Arayuz sunucusu arsivi YAZARAK acmamali. Acsaydi, toplayici baslamak
-   istedigi anda dosyayi kilitli bulurdu - yani arayuz, gostermesi gereken
-   veriyi toplayan sureci disari kilitlerdi.
-2. DuckDB dosya kilidi surec disidir ve yazan surec dosyayi TEKELINDE tutar:
-   toplayici calisirken ayni dosya baska bir surecten salt-okunur bile
-   acilamaz. Bu yuzden baglanti acilis aninda degil, ilk istekte kurulur.
-   API sureci her halukarda ayaga kalkar; kilit kalktiginda kendiliginden
-   baglanir, kilit varken de "arsiv kilitli" diye durum bildirir - sessizce
-   sifir satir gostermek, cokmekten daha yaniltici olurdu.
+- Toplayici arsivi yazarak tutuyorsa baska bir surec onu salt-okunur bile
+  acamaz. Bu yuzden bu sinif bosta duran bir arsiv icindir; canli arsivi
+  okumanin tek yolu API'yi toplayici sureci icinde barindirmaktir
+  (bkz. `polybot/api/embed.py`).
+- Simetrigi daha sinsi: salt-okunur bir kol ACIKKEN toplayicinin yazma kolu
+  acilamaz. Baglanti surekli tutulsaydi, panoyu once acmak
+  `python -m polybot.collector`'i acilista oldururdu ve API sureci
+  kapatilana kadar olu birakirdi - pano, gostermesi gereken veriyi toplayan
+  sureci disari kilitlerdi.
+
+Bu yuzden kol ISTEK BASINA acilir ve hemen birakilir. Arayuz saniyede birkac
+cagri yapiyor; DuckDB acilisi katalog okumasindan ibaret ve bu kadans icin
+fazlasiyla ucuz. Kalici bir hata durumu da tutulmaz: kilit kalktigi anda bir
+sonraki istek calisir.
 """
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 
 from polybot.store.writer import Archive
@@ -29,25 +35,27 @@ class ReadOnlyArchive:
 
     def __init__(self, data_dir: Path) -> None:
         self._data_dir = Path(data_dir)
-        self._archive: Archive | None = None
 
-    def _open(self) -> Archive:
-        if self._archive is None:
-            try:
-                self._archive = Archive(self._data_dir, read_only=True)
-            except Exception as exc:  # duckdb IOException, izin hatasi, ...
-                log.warning("Arsiv salt-okunur acilamadi (%s): %s",
-                            self._data_dir, exc)
-                raise ArchiveUnavailable(str(exc)) from exc
-        return self._archive
+    @contextmanager
+    def _open(self):
+        try:
+            archive = Archive(self._data_dir, read_only=True)
+        except Exception as exc:  # duckdb IOException, izin hatasi, ...
+            log.warning("Arsiv salt-okunur acilamadi (%s): %s",
+                        self._data_dir, exc)
+            raise ArchiveUnavailable(str(exc)) from exc
+        try:
+            yield archive
+        finally:
+            archive.close()
 
     def query(self, sql: str) -> list[tuple]:
-        return self._open().query(sql)
+        with self._open() as archive:
+            return archive.query(sql)
 
     def query_params(self, sql: str, params: list) -> list[tuple]:
-        return self._open().query_params(sql, params)
+        with self._open() as archive:
+            return archive.query_params(sql, params)
 
     def close(self) -> None:
-        if self._archive is not None:
-            self._archive.close()
-            self._archive = None
+        """Tutulan bir kol yok; simetri icin var."""

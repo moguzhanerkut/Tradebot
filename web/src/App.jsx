@@ -85,9 +85,9 @@ export default function App() {
   const token = market ? (side === "up" ? market.token_up : market.token_down) : null;
   const symbol = market ? symbolFor(market.asset) : null;
 
-  const { data: book } = usePoll(
+  const { data: book, loading: bookLoading } = usePoll(
     token ? `/api/book/${encodeURIComponent(token)}` : null, BOOK_MS, null);
-  const { data: trades } = usePoll(
+  const { data: trades, loading: tradesLoading } = usePoll(
     token ? `/api/trades?limit=50&token_id=${encodeURIComponent(token)}` : null,
     TRADES_MS, []);
   const { data: prices } = usePoll(
@@ -238,6 +238,7 @@ export default function App() {
                   >
                     <OrderBook
                       book={book}
+                      loading={bookLoading}
                       tokenLabel={side === "up" ? "yukarı" : "aşağı"}
                     />
                   </Region>
@@ -262,7 +263,7 @@ export default function App() {
                         </span>
                       }
                     >
-                      <Trades trades={trades ?? []} />
+                      <Trades trades={trades ?? []} loading={tradesLoading} />
                     </Region>
                   </div>
                 </div>

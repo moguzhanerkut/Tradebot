@@ -24,7 +24,7 @@ function Level({ level, max, side }) {
   );
 }
 
-export default function OrderBook({ book, tokenLabel }) {
+export default function OrderBook({ book, loading, tokenLabel }) {
   const bids = (book?.bids ?? []).slice(0, DEPTH);
   const asks = (book?.asks ?? []).slice(0, DEPTH);
   const max = Math.max(
@@ -36,10 +36,13 @@ export default function OrderBook({ book, tokenLabel }) {
     bids.length && asks.length ? asks[0].price - bids[0].price : null;
 
   if (!bids.length && !asks.length) {
+    // "Yukleniyor" ile "veri yok" ayri seyler: token degisince eski defter
+    // ekranda birakilmiyor, ama bu bosluk "arsivde yok" diye okunmamali.
     return (
       <p className="px-4 py-6 text-micro leading-relaxed text-dim">
-        Bu token için henüz defter anlığı yok. Toplayıcı defteri saniyede bir
-        örnekliyor; market açıldığında ilk anlık birkaç saniye içinde düşer.
+        {loading
+          ? "Defter alınıyor."
+          : "Bu token için henüz defter anlığı yok. Toplayıcı defteri saniyede bir örnekliyor; market açıldığında ilk anlık birkaç saniye içinde düşer."}
       </p>
     );
   }
