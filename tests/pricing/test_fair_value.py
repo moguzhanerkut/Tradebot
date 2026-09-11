@@ -86,6 +86,10 @@ class FakeVol:
     uygulamadan bilemezdi; sabit sigma testi `settlement_moments`'tan
     BAGIMSIZ kilar.
     """
+    # Duzensiz araliklari tuketebildigini BEYAN eder; beyansiz model
+    # `reason=vol_model_unmarked` ile reddedilir.
+    handles_irregular_ticks = True
+
     sigma: float
     calls: list = field(default_factory=list)
 
@@ -97,10 +101,21 @@ class FakeVol:
 @dataclass
 class RaisingVol:
     """Veri yetersizliginde ValueError firlatan model (VolModel sozlesmesi)."""
+    handles_irregular_ticks = True
+
     message: str = "yetersiz veri"
 
     def estimate(self, ticks, now):
         raise ValueError(self.message)
+
+
+@dataclass
+class UnmarkedVol:
+    """Yetenegini BEYAN ETMEYEN model - ornegin ham tick'lere sarilmis GARCH."""
+    sigma: float = 0.001
+
+    def estimate(self, ticks, now):
+        return self.sigma
 
 
 # ------------------------------------------------- 1. bilinen girdi, elle hesap
@@ -464,46 +479,108 @@ def test_window_open_but_no_ticks_inside_returns_none(tmp_path, caplog):
     assert "reason=no_observed_ticks" in caplog.text
 
 
-def test_sparse_observed_window_returns_none_under_a_tight_threshold(tmp_path, caplog):
-    """Pencerenin ORTASINDAKI bosluk, son tick taze olsa bile kapsama yoktur.
+def test_sparse_observed_window_returns_none_on_DEFAULTS(tmp_path, caplog):
+    """Incelemenin somut senaryosu - VARSAYILAN ayarlarda.
 
-    Bayatlik kontrolu yalnizca son tick'e bakar; tek basina bu epizodu
-    gecirirdi. Varsayilan esikte (pencere kadar) kontrol tetiklenmez -
-    bu yuzden test esigi acikca sikilastiriyor.
+    W=60, pencerede TEK tick (t=841), `at`=898. Penceresinin %95'i
+    orneklenmemis ve cikti kesin 0.0 olurdu. Bayatlik esigi bunu goremez
+    (son tick 57 saniye once, esik 60), bu yuzden kapsama KENDI esigine
+    sahip olmak zorunda. Hicbir parametre verilmiyor: dal varsayilanda
+    erisilebilir olmali, yoksa kapattigi sanilan rejim aciktir.
     """
     market = _market()
-    at = T0 + timedelta(seconds=895)          # pencere [840, 895] gozlendi
-    # Pencerede yalnizca son anda iki tick var: [840, 890] arasi bombos.
-    ticks = _ticks([(-10, 100.0), (835, 100.0), (893, 100.5), (895, 100.5)])
+    at = T0 + timedelta(seconds=898)
+    ticks = _ticks([(-10, 100.0), (841, 99.0)])
     archive = _archive(tmp_path, ticks, market)
 
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        tight = compute_fair_value(
-            archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001),
-            max_staleness_s=10.0)
-    assert tight is None
-    assert "reason=sparse_window" in caplog.text
-
-    # Varsayilan esikte kapsama SATIN ALINMAMISTIR; kontrol yanlis atlama
-    # uretmez ve fiyat cikar.
-    loose = compute_fair_value(
-        archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
+        fv = compute_fair_value(
+            archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
     archive.close()
+
+    assert fv is None
+    assert "reason=sparse_window" in caplog.text
+    # Bosluk 841 -> 898 = 57 saniye; varsayilan esik 60/4 = 15.
+    assert "57.0s>15.0s" in caplog.text
+
+
+def test_coverage_threshold_is_independent_of_the_staleness_threshold(tmp_path):
+    """Kapsama esigi AYRI olmali: tek knob uc politikayi birden baglardi.
+
+    Ayni veri, yalnizca kapsama esigi gevsetilerek fiyatlanabiliyor - yani
+    kapsama isteyen cagiran strike/spot tazeligini de sikilastirmak zorunda
+    degil (ve tersi).
+    """
+    market = _market()
+    at = T0 + timedelta(seconds=898)
+    ticks = _ticks([(-10, 100.0), (841, 99.0)])
+    archive = _archive(tmp_path, ticks, market)
+
+    loose = compute_fair_value(
+        archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001),
+        max_observed_gap_s=90.0)
+    # Bayatlik esigini sikilastirmak kapsamayi DEGISTIRMEZ; strike hala
+    # taze oldugu icin bu cagri kapsamadan eleniyor, tazelikten degil.
+    archive.close()
+
     assert loose is not None
+    assert loose.observed_ticks == 1
+    assert loose.observed_max_gap_s == pytest.approx(57.0)
 
 
-def test_dense_observed_window_passes_the_tight_threshold(tmp_path):
-    """Kapsama kontrolu yalnizca GERCEK bosluklarda tetiklenmeli."""
+def test_fair_value_reports_coverage_so_task7_need_not_trust_the_threshold(tmp_path):
+    """Esigi GECEN bir fiyat bile kapsamasini sayiyla tasimali."""
     market = _market()
     at = T0 + timedelta(seconds=895)
-    ticks = _ticks([(-10, 100.0)] + [(s, 100.0 + 0.001 * s) for s in range(835, 896, 2)])
+    ticks = _ticks([(-10, 100.0)] + [(s, 100.0) for s in range(845, 896, 5)])
     archive = _archive(tmp_path, ticks, market)
     fv = compute_fair_value(
-        archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001),
-        max_staleness_s=10.0)
+        archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
+    archive.close()
+
+    assert fv is not None
+    # [840, 895] icindeki tick'ler: 845..895, 5 saniye araliklarla -> 11 tane
+    assert fv.observed_ticks == 11
+    # Uclar dahil en buyuk bosluk: 840 -> 845 = 5s (ic bosluklar da 5s)
+    assert fv.observed_max_gap_s == pytest.approx(5.0)
+
+
+def test_coverage_fields_are_none_before_the_window_opens(tmp_path):
+    """Pencere acilmadiysa kapsama UYGULANAMAZ - 0.0 "mukemmel" gibi okunurdu."""
+    market = _market()
+    ticks = _ticks([(-10, 100.0), (295, 100.0), (300, 100.0)])
+    archive = _archive(tmp_path, ticks, market)
+    fv = compute_fair_value(
+        archive, market, T0 + timedelta(seconds=300),
+        StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
     archive.close()
     assert fv is not None
+    assert fv.observed_ticks is None
+    assert fv.observed_max_gap_s is None
 
+
+def test_coverage_gap_counts_the_edges_not_only_the_interior(tmp_path, caplog):
+    """Bosluk tamamen pencere BASINDA ya da SONUNDA olabilir.
+
+    Yalnizca ardisik tick'ler arasina bakan bir olcum, "pencere acildiktan
+    20 saniye sonra baslayan yogun akis" epizodunu mukemmel kapsama diye
+    okurdu.
+    """
+    market = _market()
+    at = T0 + timedelta(seconds=900)
+    # [840, 900] penceresinde akis ancak 880'de basliyor: bas ucta 40s bosluk.
+    ticks = _ticks([(-10, 100.0)] + [(s, 99.0) for s in range(880, 901, 2)])
+    archive = _archive(tmp_path, ticks, market)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = compute_fair_value(
+            archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
+    archive.close()
+    assert fv is None
+    assert "reason=sparse_window" in caplog.text
+    assert "40.0s>15.0s" in caplog.text
+
+
+# ---------------------------------------------- sembol kimligi (yalnizca sayi degil)
 
 def test_mixed_symbols_in_the_pure_seam_return_none(tmp_path, caplog):
     """Iki varligin tick'i harmanlanirsa sonuc kimsenin fiyati degildir."""
@@ -521,6 +598,198 @@ def test_mixed_symbols_in_the_pure_seam_return_none(tmp_path, caplog):
             FakeVol(0.001))
     assert fv is None
     assert "reason=mixed_symbols" in caplog.text
+
+
+def test_uniformly_wrong_symbol_returns_none(tmp_path, caplog):
+    """Sessiz olan yari: TEK ama YANLIS sembol.
+
+    Hicbir tutarsizlik yok, sayilar makul, fiyat tamamen baska bir varligin.
+    `len(symbols) > 1` kontrolu bunu tamamen gecirirdi - ve dikis tam da
+    cagiranlarin girdiyi kendilerinin kurmasi icin var, yani bu eslestirme
+    hatasi Gorev 7'de aynen boyle dogar.
+    """
+    from polybot.pricing.fair_value import fair_value_from_inputs
+
+    market = _market(asset="btc")
+    at = T0 + timedelta(seconds=600)
+    eth = _ticks([(-10, 4000.0), (590, 4100.0), (600, 4100.0)], symbol="ethusdt")
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = fair_value_from_inputs(
+            FairValueInputs(market=market, at=at,
+                            convention=StrikeConvention.SPOT_AT_OPEN,
+                            ticks=tuple(eth)),
+            FakeVol(0.001))
+    assert fv is None
+    assert "reason=symbol_mismatch" in caplog.text
+    assert "btcusdt" in caplog.text
+
+
+# ------------------------------------------- vol modeli yetenek beyani (R1)
+
+def test_unmarked_vol_model_is_refused(tmp_path, caplog):
+    """Beyansiz model REDDEDILIR - ham tick'lere sarilmis bir GARCH gibi.
+
+    Bu sapmanin yonu sessizdir: yogun anlarda sigma DUSUK cikar, fiyat
+    0/1'e yaklasir ve model "bozuk" degil "daha emin" okunur. Bu yuzden
+    belgelendirme degil KOD ile kapatildi.
+    """
+    market = _market()
+    ticks = _ticks([(-10, 100.0), (295, 100.5), (300, 101.0)])
+    archive = _archive(tmp_path, ticks, market)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = compute_fair_value(
+            archive, market, T0 + timedelta(seconds=300),
+            StrikeConvention.SPOT_AT_OPEN, UnmarkedVol())
+    archive.close()
+    assert fv is None
+    assert "reason=vol_model_unmarked" in caplog.text
+    assert "UnmarkedVol" in caplog.text
+
+
+def test_ewma_vol_model_is_accepted_without_an_explicit_flag(tmp_path):
+    """`EwmaVolModel` duzensiz araliklari zaten sure-agirlikli tuketiyor."""
+    market = _market()
+    ticks = _ticks([(s, 100.0 + 0.01 * (s % 7)) for s in range(-120, 301, 3)])
+    archive = _archive(tmp_path, ticks, market)
+    fv = compute_fair_value(
+        archive, market, T0 + timedelta(seconds=300),
+        StrikeConvention.SPOT_AT_OPEN, EwmaVolModel(halflife_s=300.0))
+    archive.close()
+    assert fv is not None
+    assert fv.sigma > 0.0
+
+
+# ------------------------------------- aralik acilmadan once fiyatlama yok
+
+@pytest.mark.parametrize("offset_s", [-30, -1, -600])
+def test_pricing_before_range_start_returns_none(tmp_path, caplog, offset_s):
+    """Acilis fiyati HENUZ YOK; `strike_from_ticks` spot'u strike sanardi.
+
+    `at` acilisa penceredan yakinsa bayatlik kontrolu gecer ve fonksiyon
+    GUNCEL fiyati "aralik basindaki fiyat" diye dondurur. Ustelik arsiv
+    yolu tick'leri `at`'te kestigi icin gercek acilisi gormek IMKANSIZDIR -
+    yani veri gelince duzelecek bir eksiklik degil, tanimi geregi uydurma.
+    """
+    market = _market()
+    at = T0 + timedelta(seconds=offset_s)
+    ticks = _ticks([(offset_s - 20, 100.0), (offset_s - 5, 100.0), (offset_s, 100.0)])
+    archive = _archive(tmp_path, ticks, market)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = compute_fair_value(
+            archive, market, at, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
+    archive.close()
+    assert fv is None
+    assert "reason=before_open" in caplog.text
+
+
+def test_pricing_before_range_start_is_refused_in_the_pure_seam_too(caplog):
+    """Guard IKI yerde de duruyor ve ikisi de ayri ayri baglayici.
+
+    `load_inputs` bosa sorgu atmamak icin erken kesiyor; asil guard saf
+    dikiste. Yalnizca arsiv yolundan test etmek, dikise kendi girdisini
+    kuran bir cagirani (yani Gorev 7'yi) korumasiz birakirdi - mutasyon
+    taramasi tam bu bosluga dusup hayatta kalmisti.
+    """
+    market = _market()
+    at = T0 - timedelta(seconds=30)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, _ticks([(-60, 100.0), (-45, 100.0), (-30, 100.0)]))
+    assert fv is None
+    assert "reason=before_open" in caplog.text
+
+
+def test_pricing_exactly_at_range_start_is_allowed(tmp_path):
+    """Sinir acik: T0'daki tick "aralik basindaki fiyat"tir, uydurma degil."""
+    market = _market()
+    ticks = _ticks([(-20, 99.0), (0, 100.0)])
+    archive = _archive(tmp_path, ticks, market)
+    fv = compute_fair_value(
+        archive, market, T0, StrikeConvention.SPOT_AT_OPEN, FakeVol(0.001))
+    archive.close()
+    assert fv is not None
+    assert fv.strike == pytest.approx(100.0)
+    assert fv.spot == pytest.approx(100.0)
+
+
+# ------------------------------- bozuk deger dallari (hepsi ayri ayri test)
+
+def _pure(market, at, ticks, vol=None, **kw):
+    from polybot.pricing.fair_value import fair_value_from_inputs
+    return fair_value_from_inputs(
+        FairValueInputs(market=market, at=at,
+                        convention=StrikeConvention.SPOT_AT_OPEN,
+                        ticks=tuple(ticks), **kw),
+        vol if vol is not None else FakeVol(0.001))
+
+
+def test_nonpositive_strike_returns_none(caplog):
+    """Log'u alinamayan strike; bozuk bir tick'ten gelir."""
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, _ticks([(-10, 0.0), (300, 100.0)]))
+    assert fv is None
+    assert "reason=bad_strike" in caplog.text
+
+
+def test_nonpositive_spot_returns_none(caplog):
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, _ticks([(-10, 100.0), (300, -5.0)]))
+    assert fv is None
+    assert "reason=bad_spot_price" in caplog.text
+
+
+def test_nonpositive_price_inside_the_window_returns_none(caplog):
+    """Pencere icindeki bozuk fiyat ortalamayi da bozar; atlanir."""
+    market = _market()
+    at = T0 + timedelta(seconds=870)
+    ticks = _ticks([(-10, 100.0), (845, -1.0), (855, 100.0),
+                    (865, 100.0), (870, 100.0)])
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, ticks)
+    assert fv is None
+    assert "reason=bad_observed_price" in caplog.text
+
+
+def test_nan_sigma_returns_none(caplog):
+    """NaN sigma her karsilastirmadan gecip NaN olasilik uretirdi."""
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, _ticks([(-10, 100.0), (300, 100.0)]),
+                   vol=FakeVol(float("nan")))
+    assert fv is None
+    assert "reason=bad_sigma" in caplog.text
+
+
+def test_infinite_sigma_returns_none(caplog):
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, _ticks([(-10, 100.0), (300, 100.0)]),
+                   vol=FakeVol(float("inf")))
+    assert fv is None
+    assert "reason=bad_sigma" in caplog.text
+
+
+def test_no_spot_defensive_branch_skips_instead_of_crashing(monkeypatch, caplog):
+    """`no_spot` normal akista erisilemez; savunma dali yine de sayilabilmeli.
+
+    Strike uretilebildiyse `at`'ten once bir tick VARDIR (before_open guard'i
+    `at >= range_start`i garanti eder). Dalin IndexError yerine atlama
+    urettigini dogrulamak icin strike kaynagi taklit ediliyor.
+    """
+    import polybot.pricing.fair_value as fvmod
+
+    monkeypatch.setattr(fvmod, "strike_from_ticks", lambda *a, **k: 100.0)
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, _ticks([(400, 100.0), (500, 100.0)]))
+    assert fv is None
+    assert "reason=no_spot" in caplog.text
 
 
 def test_unknown_asset_returns_none(tmp_path, caplog):
@@ -593,7 +862,8 @@ def test_ticks_after_range_end_do_not_enter_the_settled_value(tmp_path):
     at = T0 + timedelta(seconds=1200)
     ticks = _ticks([
         (-10, 100.0),                                  # strike = 100
-        (850, 99.0), (870, 99.0), (890, 99.0),         # pencere ortalamasi 99
+        (845, 99.0), (855, 99.0), (865, 99.0),         # pencere ortalamasi 99
+        (875, 99.0), (885, 99.0), (895, 99.0),
         (950, 500.0), (1100, 500.0), (1200, 500.0),    # aralik BITTIKTEN sonra
     ])
     archive = _archive(tmp_path, ticks, market)

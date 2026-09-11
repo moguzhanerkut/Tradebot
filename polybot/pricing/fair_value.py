@@ -37,9 +37,30 @@ sabit izgaraya yeniden ornekleme gerekir; forward-fill ile ornekleme ise
 `ewma_sigma`'yi yaklasik sqrt(dolu oran) kadar ASAGI saptirir (C4) - yani
 bir yanliligi otekiyle degismis oluruz. Bu yuzden bu modul HIC yeniden
 ornekleme yapmaz ve GARCH icin adapter TASIMAZ; desteklenen yol, duzensiz
-araliklari dogrudan ve sure-agirlikli tuketen `EwmaVolModel`'dir. GARCH'i
-kullanmak isteyen cagiran once kendi izgarasini kurmali ve fill oranini
-kendi hesaba katmalidir - bu modul onu sessizce ustlenmez.
+araliklari dogrudan ve sure-agirlikli tuketen `EwmaVolModel`'dir.
+
+Bu yasak BELGELENDIRME DEGIL, KOD ile tutuluyor: model `estimate`
+cagrilmadan once `_accepts_irregular_ticks`'ten gecer ve yetenegini
+BEYAN ETMEYEN model reddedilir (`reason=vol_model_unmarked`). Gerekce,
+bu modulun ana kuralinin kendisi: GARCH'in ham tick uzerindeki sapmasi
+sigma'yi DUSUK gosterir, fiyat 0/1'e yaklasir ve model "bozuk" degil
+"daha emin" okunur - yani ariza sessizlesir. Sessizlesen her sey burada
+kapatilir.
+
+
+KAPSAMA OLCULUR VE RAPORLANIR. Bayatlik esigi yalnizca SON tick'e bakar;
+TWAP penceresinin ortasinda ya da sonunda kalan bir bosluk ondan gorunmez.
+Orneklenmemis bir pencereden hesaplanan "gozlenen ortalama" sessizce KESIN
+bir 0.0/1.0 uretir - C1'in sigma icin kapattigi "en az bilgiden en yuksek
+guven" seklinin aynisi. Bu yuzden:
+
+  - gozlenen kismin EN BUYUK KESINTISIZ boslugu olculur (uclar dahil),
+  - kendi esigiyle karsilastirilir (`max_observed_gap_s`, varsayilani
+    pencerenin ceyregi) - bayatlik esigiyle DEGIL, cunku o tek knob strike
+    tazeligi, spot tazeligi ve kapsama politikasini ayni anda baglardi,
+  - ve esik gecilse bile `FairValue.observed_ticks` /
+    `observed_max_gap_s` ile DISARI VERILIR. Gorev 7 kapsamayi gormeli,
+    bir esigin gectigine guvenmek zorunda kalmamali.
 
 
 PENCERE MARKET'IN KENDISINDENDIR (C5). `market.twap_window_s`
@@ -64,7 +85,7 @@ from polybot.pricing.conventions import (
     strike_from_ticks,
 )
 from polybot.pricing.twap_digital import prob_up
-from polybot.pricing.vol import VolModel
+from polybot.pricing.vol import EwmaVolModel, VolModel
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -77,6 +98,27 @@ log = logging.getLogger(__name__)
 # cekerdi; sinir acik ve parametredir, gomulu degil.
 DEFAULT_VOL_LOOKBACK_S = 1800.0
 
+# Gozlenen TWAP penceresinde kabul edilen EN BUYUK KESINTISIZ bosluk,
+# pencere suresinin orani olarak.
+#
+# NEDEN ORAN, SABIT SANIYE DEGIL: pencere market turune gore degisiyor
+# (15dk -> 60s, 5dk -> 30s). Sabit bir saniye esigi 60'lik pencerede gevsek,
+# 30'lukta siki olurdu; oran ikisinde de ayni ANLAMI tasir - "ortalamanin
+# hicbir kesintisiz ceyregi orneklenmemis olamaz".
+#
+# NEDEN 1/4: RTDS canli olcumde sembol basina ~1 Hz yayin yapiyor
+# (docs: 91 saniyede 535 mesaj / 6 sembol). 60 saniyelik bir pencerede 15
+# saniyelik bosluk ~15 ardisik kayip tick demek - bu jitter degil, kesinti.
+# Daha sikisi (ornegin 1/10) jitter'a takilir ve saglam marketleri atardi;
+# daha gevsegi bu esigi yeniden islevsiz kilardi.
+#
+# BU ESIK BAYATLIK ESIGINDEN AYRIDIR VE AYRI OLMAK ZORUNDADIR.
+# `max_staleness_s` ayni anda UC politikayi belirliyor: strike tazeligi,
+# spot tazeligi ve (eskiden) pencere kapsamasi. 10 saniyelik kapsama isteyen
+# bir cagiran, ayni knob'la `range_start`'tan 10 saniye icinde tick de talep
+# etmis olurdu ve niyetinden cok daha fazla marketi atardi.
+DEFAULT_MAX_OBSERVED_GAP_RATIO = 0.25
+
 
 @dataclass(frozen=True)
 class FairValue:
@@ -85,6 +127,14 @@ class FairValue:
     `prob_up` disindaki alanlar DENETIM icindir: bir fiyat sasirtici
     geldiginde strike mi, spot mu, sigma mi sorumlu, tekrar hesaplamadan
     gorulebilmeli.
+
+    `observed_ticks` ve `observed_max_gap_s` KAPSAMA alanlaridir: kapanis
+    degerinin gerceklesmis kismi NE KADAR orneklenmisti. Bir esik testi
+    gecti/kaldi bilgisi yeterli degil - Gorev 7 kapsamayi GORMELI, guvenmek
+    zorunda kalmamali: esik neyi elediyse, elemedigi seyin ne kadar zayif
+    oldugu da sayiyla durmali. Pencere henuz acilmadiysa ikisi de `None`'dir
+    ("uygulanamaz", "sifir kapsama" degil - 0.0 bir bosluk mukemmel kapsama
+    gibi okunurdu).
     """
 
     market_id: str
@@ -94,6 +144,8 @@ class FairValue:
     sigma: float                 # saniye^-0.5
     spot: float
     window_progress: float       # 0.0 - 1.0
+    observed_ticks: int | None = None
+    observed_max_gap_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -115,8 +167,12 @@ class FairValueInputs:
     ticks: tuple[PriceTick, ...] = field(default_factory=tuple)
     vol_lookback_s: float = DEFAULT_VOL_LOOKBACK_S
     # None -> `strike_from_ticks`'in varsayilani, yani pencere kadar.
+    # YALNIZCA strike ve spot TAZELIGINI baglar; pencere KAPSAMASI icin
+    # asagidaki ayri esik vardir.
     max_staleness_s: float | None = None
     min_ticks: int = DEFAULT_MIN_TICKS
+    # None -> pencere * DEFAULT_MAX_OBSERVED_GAP_RATIO.
+    max_observed_gap_s: float | None = None
 
 
 def _skip(market: Market, at: datetime, reason: str, detail: str = "") -> None:
@@ -176,6 +232,31 @@ def observed_mean_log_from_ticks(
     return math.log(sum(inside) / len(inside))
 
 
+def _accepts_irregular_ticks(vol_model: VolModel) -> bool:
+    """Model, ESIT ARALIKLI OLMAYAN ham tick akisini tuketebiliyor mu?
+
+    POZITIF YETENEK BEYANI. Bir modelin ic tahmincisi disaridan gozlenemez,
+    ama modelin KENDISI ne tukettigini beyan edebilir. Beyan yoksa cevap
+    "hayir"dir - yani bilinmeyen bir model sessizce kullanilmaz, GURULTULU
+    bicimde reddedilir.
+
+    Neden gerekli: `garch11_sigma` esit aralik ister ve bunu dogrulayamaz.
+    Ham RTDS getirileriyle sarilmis bir GARCH modeli buraya verilse, sapma
+    yogun anlarda sigma'yi DUSUK gosterir; fiyatlar 0/1'e yaklasir ve model
+    "bozuk" degil "daha emin" okunur. Tam da sessizlesen ariza sekli. Bu
+    yuzden kod ile kapatilir, belgelendirme ile degil.
+
+    Beyan yontemi: sinifta `handles_irregular_ticks = True`. `EwmaVolModel`
+    bu beyani tasimiyor (docstring'inde davranis yazili ama alan yok), bu
+    yuzden burada acikca taninir. DOGRU NIHAI BICIM alanin `vol.py`'de
+    sinifa eklenmesidir; bu tur `vol.py` degistirme kapsamim disinda oldugu
+    icin tanima burada duruyor ve tek satirlik takip isi olarak kayitli.
+    """
+    if getattr(vol_model, "handles_irregular_ticks", False):
+        return True
+    return isinstance(vol_model, EwmaVolModel)
+
+
 def _window_seconds(market: Market, at: datetime) -> float | None:
     """Market'in otoriter TWAP penceresi; kullanilamazsa `None` (C5)."""
     window_s = market.twap_window_s
@@ -202,6 +283,7 @@ def load_inputs(
     vol_lookback_s: float = DEFAULT_VOL_LOOKBACK_S,
     max_staleness_s: float | None = None,
     min_ticks: int = DEFAULT_MIN_TICKS,
+    max_observed_gap_s: float | None = None,
 ) -> FairValueInputs | None:
     """Arsivden bu fiyatlama icin gereken tick'leri okur.
 
@@ -217,9 +299,18 @@ def load_inputs(
     require_positive(vol_lookback_s, "vol_lookback_s")
     if max_staleness_s is not None:
         require_positive(max_staleness_s, "max_staleness_s", allow_inf=True)
+    if max_observed_gap_s is not None:
+        require_positive(max_observed_gap_s, "max_observed_gap_s", allow_inf=True)
 
     window_s = _window_seconds(market, at)
     if window_s is None:
+        return None
+    if at < market.range_start:
+        # Aralik acilmadan once strike HENUZ YOKTUR. Bkz.
+        # `fair_value_from_inputs`; burada da kesiliyor ki bosa sorgu
+        # atilmasin.
+        _skip(market, at, "before_open",
+              f"range_start={market.range_start.isoformat()}")
         return None
 
     symbols = symbols_for([market.asset])
@@ -255,6 +346,7 @@ def load_inputs(
         vol_lookback_s=vol_lookback_s,
         max_staleness_s=max_staleness_s,
         min_ticks=min_ticks,
+        max_observed_gap_s=max_observed_gap_s,
     )
 
 
@@ -274,6 +366,26 @@ def fair_value_from_inputs(
     if window_s is None:
         return None
 
+    if at < market.range_start:
+        # ARALIK ACILMADAN ONCE FIYAT YOK. `strike_from_ticks` bu durumda
+        # sessizce YANLIS cevap verir: `at` acilisa `window_s`'ten yakinsa
+        # bayatlik kontrolu gecer ve fonksiyon GUNCEL spot'u "acilis fiyati"
+        # diye dondurur. Ustelik `load_inputs` tick'leri `at`'te kestigi
+        # icin gercek acilis fiyatinin gorulmesi IMKANSIZDIR - yani bu, veri
+        # gelince duzelecek bir eksiklik degil, tanimi geregi uydurma bir
+        # strike. Aralik acilmadan once fiyatlanacak bir sey yoktur.
+        _skip(market, at, "before_open",
+              f"range_start={market.range_start.isoformat()}")
+        return None
+
+    if not _accepts_irregular_ticks(vol_model):
+        # Bkz. `_accepts_irregular_ticks`. Beyansiz model REDDEDILIR;
+        # sessizce kullanilip yanlis sigma uretmesinden iyidir.
+        _skip(market, at, "vol_model_unmarked",
+              f"{type(vol_model).__name__} `handles_irregular_ticks` beyan "
+              "etmiyor; ham RTDS tick'leri esit aralikli DEGILDIR")
+        return None
+
     ticks = sorted(inputs.ticks, key=lambda t: t.ts)
     for i, tick in enumerate(ticks):
         require_aware(tick.ts, f"ticks[{i}].ts")
@@ -281,16 +393,35 @@ def fair_value_from_inputs(
         _skip(market, at, "no_ticks")
         return None
 
-    # Tek bir fiyatlama TEK bir varligin tick'leriyle yapilir. Karisik sembol
-    # `load_inputs` yolundan gelemez (SQL suzuyor) ama girdiyi baska yerden
-    # kuran bir cagiran farkinda olmadan iki varligi harmanlayabilir: sonuc
-    # hic hata vermeden, kimsenin fiyati olmayan bir sayi olurdu.
+    # Tek bir fiyatlama TEK bir varligin tick'leriyle yapilir. `load_inputs`
+    # yolundan bozuk sembol gelemez (SQL suzuyor) ama dikis tam da
+    # cagiranlarin girdiyi kendilerinin kurmasi icin var: Gorev 7'de bir
+    # market/tick eslestirme hatasi aynen boyle dogar.
+    #
+    # IKI AYRI ARIZA, IKI AYRI ETIKET - ve ikincisi daha tehlikeli olani:
+    #   mixed_symbols  : birden fazla sembol harmanlanmis (gurultulu ariza)
+    #   symbol_mismatch: TEK ama YANLIS sembol - hicbir tutarsizlik yok,
+    #                    sayilar makul, fiyat tamamen baska bir varligin.
+    # Yalnizca `len(symbols) > 1`'e bakmak ikinciyi tamamen gecirirdi.
     symbols = {tick.symbol for tick in ticks}
     if len(symbols) > 1:
         _skip(market, at, "mixed_symbols", f"semboller={sorted(symbols)}")
         return None
+    expected_symbols = symbols_for([market.asset])
+    if not expected_symbols:
+        _skip(market, at, "unknown_symbol", f"asset={market.asset!r}")
+        return None
+    if symbols != {expected_symbols[0]}:
+        _skip(market, at, "symbol_mismatch",
+              f"beklenen={expected_symbols[0]!r} gelen={sorted(symbols)}")
+        return None
 
     staleness_s = window_s if inputs.max_staleness_s is None else inputs.max_staleness_s
+    gap_limit_s = (
+        window_s * DEFAULT_MAX_OBSERVED_GAP_RATIO
+        if inputs.max_observed_gap_s is None
+        else inputs.max_observed_gap_s
+    )
 
     # --- strike: aralik acilisindaki fiyat, secilen konvansiyona gore
     strike = strike_from_ticks(
@@ -308,6 +439,13 @@ def fair_value_from_inputs(
     # --- spot: `at` anindaki (ya da oncesindeki son) fiyat
     before_at = [t for t in ticks if t.ts <= at]
     if not before_at:
+        # SAVUNMA DALI - `before_open` guard'i eklendikten sonra normal
+        # akista ERISILEMEZ: strike uretilebildiyse `range_start`'ta ya da
+        # oncesinde bir tick vardir, ve `at >= range_start` oldugu icin o
+        # tick `at`'ten de oncedir. Yine de silinmedi; `strike_from_ticks`
+        # bir gun baska bir kaynaktan strike uretirse burasi IndexError
+        # yerine sayilabilir bir atlama verir. (Testi, o ihtimali taklit
+        # etmek icin strike fonksiyonunu monkeypatch ediyor.)
         _skip(market, at, "no_spot")
         return None
     spot_tick = before_at[-1]
@@ -342,6 +480,8 @@ def fair_value_from_inputs(
     # --- gozlenen TWAP penceresi (yalnizca pencere acildiysa)
     window_start = market.range_end - timedelta(seconds=window_s)
     observed_mean_log = None
+    observed_ticks: int | None = None
+    observed_max_gap_s: float | None = None
     if at > window_start:
         # Ust sinir `range_end`: aralik bittikten sonraki tick'ler kapanis
         # degerinin parcasi DEGILDIR.
@@ -361,25 +501,28 @@ def fair_value_from_inputs(
             return None
 
         # KAPSAMA. Bayatlik kontrolu yalnizca SON tick'e bakar; pencerenin
-        # ortasindaki 50 saniyelik bir bosluk ondan gorunmez. Tek bir tick,
-        # %90'i gecmis bir pencerenin "gozlenen ortalamasi" olarak gecebilir
-        # ve hicbir sey bunu soylemez - ortalama yine bir sayidir.
-        # Bu yuzden gozlenen kismin EN BUYUK boslugu (pencere basindan ilk
-        # tick'e ve son tick'ten `until`'a olan uclar dahil) esikle
-        # karsilastirilir.
-        # VARSAYILAN ESIKTE BU KONTROL TANIMI GEREGI HIC TETIKLENMEZ: bosluk
-        # gecen sureden buyuk olamaz, gecen sure de pencereden. Yani yanlis
-        # atlama uretmez; kapsama isteyen cagiran `max_staleness_s`'i
-        # pencereden KUCUK secerek onu satin alir. Boylece o parametre
-        # yalnizca "son tick taze mi" degil, "pencere gercekten orneklendi
-        # mi" sorusunu da baglar.
+        # ortasindaki bosluk ondan gorunmez. Tek bir tick, %97'si gecmis bir
+        # pencerenin "gozlenen ortalamasi" olarak gecebilir ve sonuc KESIN
+        # 0.0/1.0 cikar - hicbir sey bunu soylemeden. Ortalama yine bir
+        # sayidir; iste bu yuzden olculmesi gerekiyor.
+        #
+        # Olcu: gozlenen kismin EN BUYUK KESINTISIZ boslugu. Uclar DAHIL -
+        # pencere basindan ilk tick'e ve son tick'ten `until`'a olan
+        # bosluklar da orneklenmemis suredir. Uclar sayilmazsa yukaridaki
+        # tek-tick epizodu (bosluk tamamen SON ucta) yine gorunmez kalirdi.
+        #
+        # Esik `max_staleness_s` DEGIL, kendi parametresi: bkz.
+        # DEFAULT_MAX_OBSERVED_GAP_RATIO. Varsayilani pencerenin ceyregidir
+        # ve VARSAYILANDA GERCEKTEN TETIKLENIR.
         inside = [t for t in ticks if window_start <= t.ts <= until]
         edges = [window_start, *(t.ts for t in inside), until]
-        max_gap_s = max((b - a).total_seconds() for a, b in zip(edges, edges[1:]))
-        if max_gap_s > staleness_s:
+        observed_ticks = len(inside)
+        observed_max_gap_s = max(
+            (b - a).total_seconds() for a, b in zip(edges, edges[1:]))
+        if observed_max_gap_s > gap_limit_s:
             _skip(market, at, "sparse_window",
-                  f"en buyuk bosluk {max_gap_s:.1f}s>{staleness_s}s "
-                  f"({len(inside)} tick)")
+                  f"en buyuk bosluk {observed_max_gap_s:.1f}s>{gap_limit_s:.1f}s "
+                  f"({observed_ticks} tick, pencere {window_s:.0f}s)")
             return None
 
     probability = prob_up(
@@ -396,6 +539,8 @@ def fair_value_from_inputs(
         # DOGRULANMIS `window_s` ile: ham alan ikinci kez okunsaydi iki
         # hesap (varyans ve ilerleme) farkli pencerelere dayanabilirdi.
         window_progress=twap_progress(at, market.range_end, window_s),
+        observed_ticks=observed_ticks,
+        observed_max_gap_s=observed_max_gap_s,
     )
 
 
@@ -409,6 +554,7 @@ def compute_fair_value(
     vol_lookback_s: float = DEFAULT_VOL_LOOKBACK_S,
     max_staleness_s: float | None = None,
     min_ticks: int = DEFAULT_MIN_TICKS,
+    max_observed_gap_s: float | None = None,
 ) -> FairValue | None:
     """`at` anindaki teorik "Up" olasiligi; girdi eksikse `None`.
 
@@ -423,6 +569,7 @@ def compute_fair_value(
         vol_lookback_s=vol_lookback_s,
         max_staleness_s=max_staleness_s,
         min_ticks=min_ticks,
+        max_observed_gap_s=max_observed_gap_s,
     )
     if inputs is None:
         return None
