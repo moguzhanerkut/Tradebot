@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from polybot.core.clock import twap_window_for, utc_now
-from polybot.core.types import Market
+from polybot.core.types import Market, Resolution
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +51,23 @@ def _json_list(raw) -> list | None:
     return raw if isinstance(raw, list) else None
 
 
+def _twap_lookback(inner: dict) -> int | None:
+    """Market'in cryptoMarketConfig'indeki otoriter TWAP penceresi (saniye).
+
+    Konfig yoksa ya da deger kullanilamazsa None doner; cagiran sabit ufuk
+    tablosuna duser. Pozitif olmayan bir pencere kabul edilmez: fiyatlama
+    varyansi pencereye BOLUYOR, yani 0 sessiz bir sifira bolme demek.
+    """
+    config = inner.get("cryptoMarketConfig")
+    if not isinstance(config, dict):
+        return None
+    raw = config.get("twapLookbackSeconds")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        # bool int'tir; True'nun 1 saniyelik pencereye donusmesi engellenir.
+        return None
+    return raw if raw > 0 else None
+
+
 def market_from_event(event: dict) -> Market | None:
     """Gamma event sozlugunu Market'e cevirir. Parse edilemezse None."""
     parsed = parse_slug(event.get("slug", ""))
@@ -77,6 +94,7 @@ def market_from_event(event: dict) -> Market | None:
         # Ornegin milisaniye epoch'lu slug. Tek bozuk event tum kesfi durdurmamali.
         log.warning("gecersiz epoch: %s", event.get("slug"))
         return None
+    lookback = _twap_lookback(inner)
     return Market(
         market_id=str(inner.get("id") or event.get("slug")),
         slug=event["slug"],
@@ -84,9 +102,73 @@ def market_from_event(event: dict) -> Market | None:
         horizon_s=horizon_s,
         range_start=start,
         range_end=start + timedelta(seconds=horizon_s),
-        twap_window_s=twap_window_for(horizon_s),
+        # Market'in kendi konfigurasyonu sabit tabloyu EZER: pencere market
+        # basina yayinlaniyor ve tablo yalnizca bugunku varsayilanlari
+        # biliyor. Konfig yoksa ufuk tablosuna dusulur.
+        twap_window_s=lookback if lookback is not None else twap_window_for(horizon_s),
         token_up=tokens[0],
         token_down=tokens[1],
+        twap_lookback_s=lookback,
+        resolution_source=str(inner.get("resolutionSource") or ""),
+    )
+
+
+_RESOLVED_STATUS = "resolved"
+
+
+def _parse_ts(raw) -> datetime:
+    """Gamma zaman damgasini UTC'ye cevirir.
+
+    Canli veride AYNI yukte iki bicim birden gorulur:
+    closedTime "2026-09-11 02:30:57+00", umaEndDate "2026-09-11T02:30:57Z".
+    Python 3.13'un fromisoformat'i ikisini de okur.
+
+    Ofsetsiz (naive) bir damga REDDEDILIR: hangi saat diliminde oldugu
+    bilinmeden UTC sanilirsa sonuc zamani sessizce saatlerce kayar.
+    """
+    if not isinstance(raw, str):
+        raise TypeError(f"zaman damgasi metin degil: {type(raw)}")
+    value = datetime.fromisoformat(raw.strip())
+    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+        raise ValueError(f"zaman damgasinda saat dilimi yok: {raw!r}")
+    return value.astimezone(timezone.utc)
+
+
+def parse_resolution(event: dict) -> Resolution | None:
+    """Cozulmus bir Gamma event'inden sonucu cikarir.
+
+    Sonuc `outcomePrices` icinde tam olarak BIR tane "1" olmasindan okunur.
+    Belirsiz ya da henuz cozulmemis marketlerde None doner - yanlis bir
+    sonuc arsivlemektense hic arsivlememek dogrudur, cunku kalibrasyon
+    dogrudan bu degere dayanir.
+    """
+    markets = event.get("markets") or []
+    if not markets:
+        return None
+    m = markets[0]
+    if m.get("umaResolutionStatus") != _RESOLVED_STATUS:
+        return None
+    outcomes = _json_list(m.get("outcomes"))
+    prices = _json_list(m.get("outcomePrices"))
+    if not outcomes or not prices or len(outcomes) != len(prices):
+        return None
+    winners = [i for i, p in enumerate(prices) if str(p).strip() == "1"]
+    if len(winners) != 1:
+        log.warning("belirsiz sonuc, atlaniyor: %s -> %s", event.get("slug"), prices)
+        return None
+    stamp = m.get("closedTime") or m.get("umaEndDate") or m.get("endDate")
+    try:
+        resolved_at = _parse_ts(stamp)
+    except (TypeError, ValueError):
+        log.warning("cozum zamani okunamadi, atlaniyor: %s -> %r",
+                    event.get("slug"), stamp)
+        return None
+    return Resolution(
+        market_id=str(m.get("id") or event.get("slug")),
+        slug=event.get("slug", ""),
+        outcome=outcomes[winners[0]],
+        resolved_at=resolved_at,
+        source=str(m.get("resolutionSource") or ""),
     )
 
 

@@ -85,6 +85,16 @@ Panodaki bütün saatler **UTC**'dir.
 Dosya: **`data/polybot.duckdb`** (git'e girmez). Tablolar: `markets`,
 `prices`, `books`, `trades`, `resolutions`.
 
+`resolutions` tablosunu toplayıcı DEĞİL, ayrı bir tur doldurur:
+
+```bash
+./.venv/Scripts/python.exe -m polybot.resolve     # toplayıcı DURURKEN
+```
+
+DuckDB yazma kolu süreç dışı ve tekelcidir; toplayıcı çalışırken bu komut
+arşivi açamaz. UMA çözümü market bitiminden ~1 dakika sonra geldiği için
+tur, bitişinin üzerinden 30 dakika geçmemiş marketleri sormaz.
+
 Bu arşivi okuyacaklar için iki kritik nokta:
 
 1. **`books` tablosundaki boşluk "toplanmadı" değil, "defter değişmedi"

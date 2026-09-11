@@ -14,6 +14,12 @@ class Market:
     twap_window_s: int
     token_up: str
     token_down: str
+    # Market'in kendi cryptoMarketConfig'inden okunan otoriter TWAP penceresi.
+    # Konfig tasimayan event'lerde None; twap_window_s o durumda sabit ufuk
+    # tablosundan (clock.twap_window_for) doldurulur. Kalibrasyon pencerenin
+    # olculmus mu varsayilmis mi oldugunu bu alandan ayirt eder.
+    twap_lookback_s: int | None = None
+    resolution_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -37,3 +43,17 @@ class BookSnapshot:
     bids: list[BookLevel]   # artan fiyat sirasi
     asks: list[BookLevel]   # artan fiyat sirasi
     seq: int
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """Bir marketin GERCEKTEN nasil kapandigi.
+
+    Kalibrasyonun tek referansi budur; belirsiz bir sonucu tahminle doldurmak
+    yerine hic Resolution uretilmez (bkz. gamma.parse_resolution).
+    """
+    market_id: str
+    slug: str
+    outcome: str          # "Up" | "Down"
+    resolved_at: datetime
+    source: str

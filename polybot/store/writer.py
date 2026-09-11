@@ -7,7 +7,7 @@ from pathlib import Path
 import duckdb
 import pyarrow as pa
 
-from polybot.core.types import BookSnapshot, Market, PriceTick
+from polybot.core.types import BookSnapshot, Market, PriceTick, Resolution
 from polybot.store.schema import SCHEMA
 
 log = logging.getLogger(__name__)
@@ -137,9 +137,28 @@ class Archive:
         """Marketi kaydeder. Ayni slug tekrar gelirse yok sayilir."""
         with self._lock:
             self._con.execute(
-                "INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (slug) DO NOTHING",
+                "INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT (slug) DO NOTHING",
                 [m.market_id, m.slug, m.asset, m.horizon_s, m.range_start,
-                 m.range_end, m.twap_window_s, m.token_up, m.token_down],
+                 m.range_end, m.twap_window_s, m.token_up, m.token_down,
+                 m.twap_lookback_s, m.resolution_source],
+            )
+
+    def write_resolution(self, r: Resolution) -> None:
+        """Market sonucunu kaydeder. Ayni market tekrar gelirse yok sayilir.
+
+        TAMPONLANMAZ, write_market gibi dogrudan yazar. Iki nedeni var:
+        hacim kucuk (market basina tek satir, 15 dakikada bir avuc) ve tablo
+        market_id uzerinde PRIMARY KEY tasiyor - backfill ayni marketi
+        tekrar gorebildigi icin ON CONFLICT sart. Arrow'lu toplu yazim yolu
+        ON CONFLICT desteklemez; tamponlansaydi ikinci kez gelen bir sonuc
+        butun flush partisini patlatir ve tampon kalici olarak zehirlenirdi.
+        """
+        with self._lock:
+            self._con.execute(
+                "INSERT INTO resolutions VALUES (?,?,?,?,?) "
+                "ON CONFLICT (market_id) DO NOTHING",
+                [r.market_id, r.slug, r.outcome, r.resolved_at, r.source],
             )
 
     def write_price(self, t: PriceTick) -> None:
@@ -359,6 +378,17 @@ class Archive:
         deger SQL metnine hicbir zaman gomulmez."""
         with self._cursor() as cur:
             return cur.execute(sql, params).fetchall()
+
+    def query_df(self, sql: str, params: list | None = None) -> pa.Table:
+        """Toplu okuma icin Arrow tablosu dondurur.
+
+        Kalibrasyon on binlerce satiri bir kerede okur; satir satir Python
+        tuple'i uretmek yerine sutunlu Arrow tablosu alinir (yazma yolunda
+        olculen 531x farkin okuma tarafindaki karsiligi).
+        """
+        with self._cursor() as cur:
+            cur.execute(sql, params if params is not None else [])
+            return cur.to_arrow_table()
 
     def close(self) -> None:
         # flush KILIT DISINDA: kendi kilitlerini _buffer_lock -> _lock
