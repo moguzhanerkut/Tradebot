@@ -32,18 +32,29 @@ BATCH_SIZE = 50
 # bir sonraki turda tekrar sorulur, yani zarari yok - ama bosuna istek olur.
 DEFAULT_BACKFILL_DELAY_S = 1800
 
+# Sonucu ZATEN KAYITLI bir market ne kadar sure daha tekrar sorulur.
+# UMA bir marketi itiraz uzerine TERSINE cozebiliyor; kayitli satir bir daha
+# hic sorulmasaydi `Archive.write_resolution`'daki catisma tespiti normal
+# akista hic tetiklenmezdi. Sonsuza kadar sormak ise sorguyu arsivle birlikte
+# sinirsiz buyuturdu ve hicbir sey kazandirmazdi: itirazlar saatler icinde
+# kapanir, haftalar sonra degil. 0 verilirse yeniden kontrol KAPANIR.
+DEFAULT_RECHECK_WINDOW_S = 24 * 3600
+
 
 @dataclass(frozen=True)
 class CollectResult:
     """Bir toplama turunun sonucu.
 
-    `failed_batches` AYRI tasinir cunku tek basina `written` iki BAMBASKA
-    durumu ayni gosterir: "bekleyen market yoktu" ile "her istek patladi".
-    Ornegin tarayici UA'si duserse Cloudflare her parcaya 403 doner ve
-    `written` sifir kalir - sayilmazsa bu tur saglikli gorunur.
+    Iki ariza sayaci da AYRI tasinir cunku tek basina `written` UC BAMBASKA
+    durumu ayni gosterir: "bekleyen market yoktu", "her istek patladi",
+    "her satirin yazimi patladi". Ornegin tarayici UA'si duserse Cloudflare
+    her parcaya 403 doner; disk dolarsa istekler calisir ama hicbir satir
+    yazilamaz. Ikisi de `written` sifir birakir ve sayilmazlarsa tur
+    saglikli gorunur.
     """
     written: int
-    failed_batches: int
+    failed_batches: int      # HTTP istegi / cevabi kullanilamadi
+    failed_writes: int       # sonuc ayristirildi ama arsive yazilamadi
 
 
 async def collect_resolutions(client, config: Config, archive: Archive,
@@ -51,7 +62,8 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                               batch_size: int = BATCH_SIZE) -> CollectResult:
     """Verilen slug'larin sonuclarini Gamma'dan alip arsivler.
 
-    Yazilan sonucu VE patlayan parca sayisini doner. Henuz cozulmemis ya da
+    Yazilan sonucu, patlayan parca sayisini VE yazilamayan satir sayisini
+    doner. Henuz cozulmemis ya da
     belirsiz marketler sessizce atlanir (bkz. `gamma.parse_resolution`). Bir
     istegin ya da tek bir event'in patlamasi digerlerini dusurmez - ama
     sayilir, cunku sifir sonuc tek basina bir ariza isareti degildir.
@@ -63,6 +75,7 @@ async def collect_resolutions(client, config: Config, archive: Archive,
     """
     written = 0
     failed = 0
+    failed_writes = 0
     for start in range(0, len(slugs), batch_size):
         batch = slugs[start:start + batch_size]
         # limit sart: canli API varsayilani 20 ve fazlasini sessizce kirpiyor.
@@ -95,46 +108,63 @@ async def collect_resolutions(client, config: Config, archive: Archive,
             if r is None or r.slug not in wanted:
                 continue
             try:
-                archive.write_resolution(r)
+                inserted = archive.write_resolution(r)
             except Exception:
-                # Tek satirin yazimi patlarsa geri kalan sonuclar yazilsin.
+                # Tek satirin yazimi patlarsa geri kalan sonuclar yazilsin -
+                # ama sayilsin: hepsi patlarsa tur sessizce "0 yazildi" derdi.
+                failed_writes += 1
                 log.warning("sonuc yazilamadi: %s", r.slug, exc_info=True)
                 continue
-            written += 1
+            # Yeniden kontrol penceresi ayni marketi tekrar getirir; yalnizca
+            # GERCEKTEN yeni yazilan satir sayilir.
+            if inserted:
+                written += 1
     if failed:
         log.warning("%d/%d parca basarisiz oldu; bu turda eksik sonuc var",
                     failed, (len(slugs) + batch_size - 1) // batch_size)
-    return CollectResult(written=written, failed_batches=failed)
+    if failed_writes:
+        log.error("%d sonuc ayristirildi ama ARSIVE YAZILAMADI", failed_writes)
+    return CollectResult(written=written, failed_batches=failed,
+                         failed_writes=failed_writes)
 
 
-def _pending_slugs(archive: Archive, older_than_s: int) -> list[str]:
-    """Sonucu olmayan ve yeterince eskimis marketlerin slug'lari."""
-    cutoff = utc_now().timestamp() - older_than_s
+def _pending_slugs(archive: Archive, older_than_s: int,
+                   recheck_window_s: int = DEFAULT_RECHECK_WINDOW_S) -> list[str]:
+    """Sorulacak marketlerin slug'lari.
+
+    Iki kume: (1) hic sonucu olmayanlar, (2) sonucu `recheck_window_s`
+    icinde kaydedilmis olanlar. Ikincisi SINIRLI bir yeniden kontrol
+    penceresidir - bkz. DEFAULT_RECHECK_WINDOW_S.
+
+    Her ikisi de yalnizca bitisinin uzerinden `older_than_s` gecmisse.
+    """
+    now = utc_now().timestamp()
     rows = archive.query_params(
         "SELECT m.slug FROM markets m "
-        "WHERE NOT EXISTS (SELECT 1 FROM resolutions r "
-        "                  WHERE r.market_id = m.market_id) "
-        "  AND epoch(m.range_end) <= ? "
+        "LEFT JOIN resolutions r ON r.market_id = m.market_id "
+        "WHERE epoch(m.range_end) <= ? "
+        "  AND (r.market_id IS NULL OR epoch(r.resolved_at) >= ?) "
         "ORDER BY m.range_end DESC",
-        [cutoff],
+        [now - older_than_s, now - recheck_window_s],
     )
     return [r[0] for r in rows]
 
 
 async def backfill(archive: Archive, config: Config,
                    older_than_s: int = DEFAULT_BACKFILL_DELAY_S,
-                   client=None, batch_size: int = BATCH_SIZE) -> CollectResult:
-    """Arsivde sonucu eksik kalan marketleri tamamlar.
+                   client=None, batch_size: int = BATCH_SIZE,
+                   recheck_window_s: int = DEFAULT_RECHECK_WINDOW_S) -> CollectResult:
+    """Sonucu eksik marketleri tamamlar, yakin gecmistekileri yeniden kontrol eder.
 
-    `collect_resolutions`'in sonucunu OLDUGU GIBI gecirir: basarisiz parca
-    sayisi cagirana kadar kaybolmamali.
+    `collect_resolutions`'in sonucunu OLDUGU GIBI gecirir: ariza sayaclari
+    cagirana kadar kaybolmamali.
 
     `client` verilmezse kendi HTTP istemcisini acar; test ve cagiran taraf
     kendi istemcisini gecirebilir.
     """
-    slugs = _pending_slugs(archive, older_than_s)
+    slugs = _pending_slugs(archive, older_than_s, recheck_window_s)
     if not slugs:
-        return CollectResult(written=0, failed_batches=0)
+        return CollectResult(written=0, failed_batches=0, failed_writes=0)
     log.info("sonucu eksik %d market bulundu", len(slugs))
     if client is not None:
         return await collect_resolutions(client, config, archive, slugs,
@@ -147,15 +177,21 @@ async def backfill(archive: Archive, config: Config,
 def main() -> None:
     """`python -m polybot.resolve` - bir backfill turu kosar.
 
-    Cikis kodu: basarisiz parca varsa 1. Sessizce 0 ile bitmek, UA
-    regresyonu gibi her istegi dusuren bir arizayi "yapacak is yoktu" diye
-    gosterirdi ve hicbir otomasyon bunu yakalayamazdi.
+    Cikis kodlari: temiz tur 0, eksik/basarisiz tur 1, arsiv acilamadi 2.
+    Sessizce 0 ile bitmek, UA regresyonu (her istek 403) ya da dolu disk
+    (hicbir satir yazilamiyor) gibi arizalari "yapacak is yoktu" diye
+    gosterirdi ve hicbir otomasyon bunu yakalayamazdi. Bu yuzden UC durum
+    ayri ayri yazilir.
     """
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     parser = argparse.ArgumentParser(description="Market sonuclarini arsivler")
     parser.add_argument("--older-than", type=int, default=DEFAULT_BACKFILL_DELAY_S,
                         help="market bitiminden sonra beklenecek saniye")
+    parser.add_argument("--recheck-window", type=int,
+                        default=DEFAULT_RECHECK_WINDOW_S,
+                        help="sonucu bu saniye icinde kaydedilmis marketler "
+                             "yeniden sorulur (0: yeniden kontrol kapali)")
     args = parser.parse_args()
     config = load_config()
     try:
@@ -171,14 +207,25 @@ def main() -> None:
         print(f"Ayrinti: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     try:
-        result = asyncio.run(backfill(archive, config, args.older_than))
+        result = asyncio.run(backfill(
+            archive, config, args.older_than,
+            recheck_window_s=args.recheck_window))
     finally:
         archive.close()
     print(f"yazilan sonuc: {result.written}")
     if result.failed_batches:
-        print(f"BASARISIZ PARCA: {result.failed_batches} - bu turda eksik "
-              "sonuc var, tekrar kosulmali (ayrinti icin loglara bakin)")
+        print(f"BASARISIZ PARCA: {result.failed_batches} istek Gamma'dan "
+              "cevap alamadi - bu turda eksik sonuc var, tekrar kosulmali")
+    if result.failed_writes:
+        # Parca arizasindan AYRI bildirilir: biri agi, digeri arsivi isaret
+        # eder ve yapilacak sey farklidir.
+        print(f"YAZILAMAYAN SATIR: {result.failed_writes} sonuc ayristirildi "
+              "ama arsive yazilamadi - disk ya da sema sorunu olabilir")
+    if result.failed_batches or result.failed_writes:
+        print("(ayrinti icin loglara bakin)")
         raise SystemExit(1)
+    if not result.written:
+        print("(yapilacak is yoktu: bekleyen market bulunmadi)")
 
 
 if __name__ == "__main__":

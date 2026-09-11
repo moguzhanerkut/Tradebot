@@ -404,7 +404,7 @@ async def test_collect_with_no_slugs_makes_no_request(tmp_path):
     a = Archive(tmp_path)
     client = _GammaClient()
     result = await collect_resolutions(client, _config(), a, [])
-    assert (result.written, result.failed_batches) == (0, 0)
+    assert (result.written, result.failed_batches, result.failed_writes) == (0, 0, 0)
     assert client.calls == []
     a.close()
 
@@ -425,6 +425,7 @@ def _seed_markets(archive: Archive) -> list:
 
 
 async def test_backfill_asks_only_for_markets_without_a_resolution(tmp_path, monkeypatch):
+    """Yeniden kontrol penceresi KAPALIYKEN yalnizca sonucu olmayanlar sorulur."""
     a = Archive(tmp_path)
     markets = _seed_markets(a)
     a.write_resolution(_resolution(market_id=markets[0].market_id))
@@ -433,7 +434,7 @@ async def test_backfill_asks_only_for_markets_without_a_resolution(tmp_path, mon
     _freeze(monkeypatch, latest + timedelta(hours=2))
     client = _GammaClient()
 
-    result = await backfill(a, _config(), client=client)
+    result = await backfill(a, _config(), client=client, recheck_window_s=0)
 
     assert result.written == len(markets) - 1
     assert markets[0].slug not in client.requested()
@@ -453,7 +454,7 @@ async def test_backfill_waits_for_the_uma_delay(tmp_path, monkeypatch):
 
     result = await backfill(a, _config(), older_than_s=3600, client=client)
 
-    assert (result.written, result.failed_batches) == (0, 0)
+    assert (result.written, result.failed_batches, result.failed_writes) == (0, 0, 0)
     assert client.calls == []
     a.close()
 
@@ -513,7 +514,7 @@ def test_main_exits_nonzero_when_a_batch_failed(monkeypatch, tmp_path, capsys):
     import polybot.resolve as resolve
 
     async def _fake(*a, **kw):
-        return resolve.CollectResult(written=2, failed_batches=3)
+        return resolve.CollectResult(written=2, failed_batches=3, failed_writes=0)
     monkeypatch.setattr(resolve, "backfill", _fake)
 
     try:
@@ -530,7 +531,7 @@ def test_main_exits_zero_on_a_clean_round(monkeypatch, tmp_path, capsys):
     import polybot.resolve as resolve
 
     async def _fake(*a, **kw):
-        return resolve.CollectResult(written=4, failed_batches=0)
+        return resolve.CollectResult(written=4, failed_batches=0, failed_writes=0)
     monkeypatch.setattr(resolve, "backfill", _fake)
 
     _run_main(monkeypatch, tmp_path)      # SystemExit ATMAMALI
@@ -555,3 +556,142 @@ def test_main_explains_a_locked_archive_instead_of_a_traceback(monkeypatch, tmp_
         raise AssertionError("kilitli arsivde sessizce basarili olundu")
     err = capsys.readouterr()
     assert "toplayici" in (err.out + err.err).lower()
+
+
+class _BrokenArchive:
+    """write_resolution'i her zaman patlayan arsiv (dolu disk / sema uyusmazligi)."""
+
+    def __init__(self):
+        self.attempts = 0
+
+    def write_resolution(self, r):
+        self.attempts += 1
+        raise RuntimeError("disk dolu")
+
+
+async def test_collect_counts_rows_it_could_not_write():
+    """Her satirin yazimi patlasa bile tur "0 yazildi" deyip basarili gorunurdu.
+
+    Bu, parca seviyesinde duzeltilen arizanin SATIR seviyesindeki ayni hali.
+    """
+    broken = _BrokenArchive()
+    slugs = [e["slug"] for e in _events()]
+    client = _GammaClient()
+
+    result = await collect_resolutions(client, _config(), broken, slugs)
+
+    assert result.written == 0
+    assert result.failed_batches == 0        # istekler basariliydi
+    assert result.failed_writes == len(slugs)
+    assert broken.attempts == len(slugs)
+
+
+def test_main_exits_nonzero_when_rows_could_not_be_written(
+        monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+
+    async def _fake(*a, **kw):
+        return resolve.CollectResult(written=0, failed_batches=0, failed_writes=5)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("hicbir satir yazilamadigi halde 0 ile cikildi")
+    out = capsys.readouterr().out
+    assert "5" in out
+    assert "yaz" in out.lower()          # "yazilamayan" - parca degil SATIR sorunu
+
+
+# --- yeniden kontrol penceresi ------------------------------------------
+
+def _resolution_at(market_id: str, slug: str, moment: datetime,
+                   outcome: str = "Up") -> Resolution:
+    return Resolution(market_id=market_id, slug=slug, outcome=outcome,
+                      resolved_at=moment, source="chain.link")
+
+
+async def test_backfill_rechecks_a_recently_resolved_market(tmp_path, monkeypatch):
+    """UMA bir marketi saatler icinde TERSINE cozebilir; pencere icinde tekrar sorulur."""
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    now = max(m.range_end for m in markets) + timedelta(hours=2)
+    a.write_resolution(_resolution_at(markets[0].market_id, markets[0].slug,
+                                      now - timedelta(hours=2)))
+    a.flush()
+    _freeze(monkeypatch, now)
+    client = _GammaClient()
+
+    await backfill(a, _config(), client=client, recheck_window_s=24 * 3600)
+
+    assert markets[0].slug in client.requested()
+    a.close()
+
+
+async def test_backfill_does_not_recheck_an_old_resolution(tmp_path, monkeypatch):
+    """Pencere disi sonuclar bir daha sorulmaz; aksi halde sorgu sonsuza kadar buyurdu."""
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    now = max(m.range_end for m in markets) + timedelta(hours=2)
+    a.write_resolution(_resolution_at(markets[0].market_id, markets[0].slug,
+                                      now - timedelta(hours=48)))
+    a.flush()
+    _freeze(monkeypatch, now)
+    client = _GammaClient()
+
+    await backfill(a, _config(), client=client, recheck_window_s=24 * 3600)
+
+    assert markets[0].slug not in client.requested()
+    # digerlerinin hicbirinde sonuc yok, hepsi sorulmali
+    assert sorted(client.requested()) == sorted(m.slug for m in markets[1:])
+    a.close()
+
+
+async def test_recheck_window_can_be_switched_off(tmp_path, monkeypatch):
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    now = max(m.range_end for m in markets) + timedelta(hours=2)
+    a.write_resolution(_resolution_at(markets[0].market_id, markets[0].slug,
+                                      now - timedelta(minutes=5)))
+    a.flush()
+    _freeze(monkeypatch, now)
+    client = _GammaClient()
+
+    await backfill(a, _config(), client=client, recheck_window_s=0)
+
+    assert markets[0].slug not in client.requested()
+    a.close()
+
+
+async def test_rechecked_unchanged_market_is_not_counted_as_written(
+        tmp_path, monkeypatch):
+    """Yeniden kontrol turu "yazilan sonuc" sayisini SISIRMEMELI.
+
+    Pencere icindeki her market her turda tekrar soruluyor; degismeyenler
+    yazilmis gibi sayilsaydi CLI'nin bastigi sayi anlamini yitirirdi.
+    """
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    now = max(m.range_end for m in markets) + timedelta(hours=2)
+    # Fixture'daki gercek sonucu onceden yaz: yeniden kontrol AYNI sonucu bulur.
+    stored = parse_resolution(_events()[0])
+    a.write_resolution(stored)
+    a.flush()
+    _freeze(monkeypatch, now)
+    client = _GammaClient()
+
+    result = await backfill(a, _config(), client=client)
+
+    assert stored.slug in client.requested()      # yine de soruldu
+    assert result.written == len(markets) - 1     # ama yeniden yazilmadi
+    assert a.query("SELECT count(*) FROM resolutions")[0][0] == len(markets)
+    a.close()
+
+
+def test_write_resolution_reports_whether_it_inserted(tmp_path):
+    a = Archive(tmp_path)
+    assert a.write_resolution(_resolution()) is True
+    assert a.write_resolution(_resolution()) is False       # zaten kayitli
+    a.close()

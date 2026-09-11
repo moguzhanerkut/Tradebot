@@ -144,8 +144,14 @@ class Archive:
                  m.twap_lookback_s, m.resolution_source],
             )
 
-    def write_resolution(self, r: Resolution) -> None:
+    def write_resolution(self, r: Resolution) -> bool:
         """Market sonucunu kaydeder. Kayitli satir KORUNUR.
+
+        YENI SATIR yazildiysa True, kayitli satir korunduysa False doner.
+        Cagiran boylece "kac yeni sonuc arsivlendi" sorusunu dogru
+        cevaplayabilir: yeniden kontrol penceresi ayni marketleri tekrar
+        tekrar getirir ve degismeyenler yazilmis gibi sayilsaydi sayac
+        anlamini yitirirdi.
 
         TAMPONLANMAZ, write_market gibi dogrudan yazar. Hacim kucuk (market
         basina tek satir) ve tablo market_id uzerinde PRIMARY KEY tasiyor;
@@ -172,7 +178,7 @@ class Archive:
                     "INSERT INTO resolutions VALUES (?,?,?,?,?)",
                     [r.market_id, r.slug, r.outcome, r.resolved_at, r.source],
                 )
-                return
+                return True
         if stored[0] != r.outcome:
             log.error(
                 "SONUC DEGISTI, arsivdeki satir KORUNDU: %s (market %s) "
@@ -182,6 +188,7 @@ class Archive:
                 r.slug, r.market_id, stored[0], stored[1], r.outcome,
                 r.resolved_at,
             )
+        return False
 
     def write_price(self, t: PriceTick) -> None:
         # Kilit sart: flush tamponu kopardigi anla Arrow'a cevirdigi an
