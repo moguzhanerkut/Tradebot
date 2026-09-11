@@ -59,7 +59,12 @@ from polybot.research.diagnostics import (
     sigma_vs_density,
     strikes_differ,
 )
-from polybot.shadow.engine import MakerOrder, ShadowEngine, ShadowResult
+from polybot.shadow.engine import (
+    MakerOrder,
+    ShadowEngine,
+    ShadowFill,
+    ShadowResult,
+)
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -82,6 +87,35 @@ PRICE_TICK = 0.001
 # Tamamlanmis marketlerin en az bu orani gozleme donusmeli.
 DEFAULT_MIN_COVERAGE = 0.80
 
+# Sart 3'un ANLAMLILIK BARI: PnL, sifir kenar varsayimi altindaki kendi
+# saciliminin kac katinda olmali.
+#
+# NEDEN ASGARI DOLUM SAYISI DEGIL. "En az 200 dolum" gibi bir sayi
+# keyfidir ve YANLIS SEYI olcer: 0.5 fiyatindan 500 kucuk dolum, 0.02
+# fiyatindan 3 buyuk dolumdan daha fazlasini kanitlamaz. Onemli olan
+# adet degil, olculen karin kendi gurultusune orani. Bu yuzden esik
+# MIKTARIN kendisinden turetiliyor:
+#
+#   Bos hipotez: maker kenari SIFIR, yani her pozisyon marketin KENDI
+#   fiyatiyla adil fiyatlanmis. O halde bir markette net `E` hisselik
+#   pozisyonun odemesi p olasilikla E, (1-p) olasilikla 0'dir ve
+#   standart sapmasi  |E| * sqrt(p*(1-p))  olur. Marketler bagimsiz
+#   (ayri 15 dakikalik olaylar), ayni market icindeki dolumlar DEGIL -
+#   bu yuzden sacilim MARKET basina toplanir:
+#
+#       sigma_0 = sqrt( sum_m  E_m^2 * p_m * (1 - p_m) )
+#       t       = pnl / sigma_0
+#
+#   `E_m` o marketteki net yon farki (Up pozisyonu eksi Down pozisyonu),
+#   `p_m` marketin kendi ima ettigi olasilik - yani bos hipotezin
+#   kendisi, bizim modelimiz DEGIL.
+#
+# Geriye tek bir secilmis sayi kaliyor: kac sigma. 2.0, tek yanli ~%97.5
+# olan alisildik iki-standart-hata cubugu. Daha yuksegi Faz 2'nin veri
+# hacminde hicbir seyin gecmemesi demek olurdu; daha dusugu "pozitif" ile
+# "sifirdan ayirt edilebilir sekilde pozitif" arasindaki farki silerdi.
+MIN_PNL_T_STAT = 2.0
+
 
 class GateFailure(StrEnum):
     """`passed=False`in SEBEBI - dordu birden ayri ayri sayilir."""
@@ -95,6 +129,10 @@ class GateFailure(StrEnum):
     MODEL_LOST_TO_MARKET = "model_lost_to_market"
     SHADOW_NO_TRADES = "shadow_no_trades"
     SHADOW_PNL_NOT_POSITIVE = "shadow_pnl_not_positive"
+    # POZITIF ama SIFIRDAN AYIRT EDILEMEZ. Ayri kod: "zarar ettik" ile
+    # "kar ettik ama uc dolumluk" bambaska seylerdir ve ikincisi tek
+    # basina en tehlikelisidir - sart 3 paranin yerine gecen sarttir.
+    SHADOW_PNL_NOT_SIGNIFICANT = "shadow_pnl_not_significant"
     # IKI AYRI WALK-FORWARD ARIZASI (bkz. `WalkForwardFailure`): model
     # ornek disinda SINANMADI ile model ornek disinda YENILDI ayni sey
     # degil. `walk_forward_failed` ikisini de karsilardi.
@@ -112,6 +150,7 @@ class GateConfig:
     quote_margin: float = DEFAULT_QUOTE_MARGIN
     quote_size: float = DEFAULT_QUOTE_SIZE
     price_tick: float = PRICE_TICK
+    min_pnl_t_stat: float = MIN_PNL_T_STAT
     category: str = "crypto"
 
     def __post_init__(self) -> None:
@@ -127,7 +166,8 @@ class GateConfig:
         if not 0.0 < self.min_coverage <= 1.0:
             raise ValueError(
                 f"min_coverage 0 ile 1 arasinda olmali: {self.min_coverage}")
-        for name in ("quote_margin", "quote_size", "price_tick"):
+        for name in ("quote_margin", "quote_size", "price_tick",
+                     "min_pnl_t_stat"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} pozitif ve sonlu olmali: {value}")
@@ -272,6 +312,11 @@ class ProofGateReport:
     shadow_markets_requested: int
     shadow_markets_simulated: int
     shadow_coverage: float | None
+    shadow_fills: int
+    shadow_markets_with_fills: int
+    shadow_pnl_sigma: float | None
+    shadow_pnl_t: float | None
+    min_pnl_t_stat: float
 
     walk_forward: WalkForwardResult
     reliability: tuple[ReliabilityBin, ...]
@@ -346,7 +391,15 @@ class ProofGateReport:
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [
+            # DOLUM SAYISI VE t HER ZAMAN BASILIR, gecse de gecmese de:
+            # 3. sart paranin yerine gecen sart ve kimse bir "GECTI"yi
+            # kac dolum uzerinde durdugunu bilmeden okumamali.
             f"shadow PnL      : {pnl}   [status={self.shadow_status}]"
+            + f"  ({self.shadow_fills} dolum / "
+            + f"{self.shadow_markets_with_fills} market, t="
+            + ("olculemedi" if self.shadow_pnl_t is None
+               else f"{self.shadow_pnl_t:.2f}")
+            + f", esik {self.min_pnl_t_stat:.2f})"
             + (f"  (simule {self.shadow_markets_simulated}/"
                f"{self.shadow_markets_requested} market"
                + ("" if self.shadow_coverage is None
@@ -399,6 +452,48 @@ class ProofGateReport:
         lines.append(
             f"(sure {self.elapsed_s:.2f}s, defter sorgusu {self.book_queries})")
         return "\n".join(lines)
+
+
+def pnl_null_sigma(
+    fills: Sequence[ShadowFill], observations: Sequence[Observation]
+) -> tuple[float, int]:
+    """Sifir kenar varsayimi altinda toplam PnL'in standart sapmasi.
+
+    Bkz. `MIN_PNL_T_STAT`. Sacilim MARKET basina toplanir: ayni
+    marketteki iki dolum ayni kapanisa bagli oldugu icin BAGIMSIZ
+    DEGILDIR, ve onlari ayri gozlem saymak sacilimi kucuk gosterir -
+    yani kari oldugundan anlamli gosterir. Tam ters yonde hata.
+
+    (sigma, dolumu olan market sayisi) doner. Hicbir markette net
+    pozisyon yoksa (ornegin alis ve satis birbirini tam goturmusse)
+    sigma 0.0'dir ve cagiran bunu "olculemedi" saymalidir - sifira
+    bolmek yerine.
+    """
+    by_market: dict[str, dict[str, float]] = {}
+    for fill in fills:
+        net = by_market.setdefault(fill.market_id, {})
+        signed = fill.shares if fill.side == "buy" else -fill.shares
+        net[fill.token_id] = net.get(fill.token_id, 0.0) + signed
+    probs = {o.market_id: o.market_prob for o in observations}
+    tokens = {o.market_id: (o.token_up, o.token_down) for o in observations}
+
+    variance = 0.0
+    for market_id, net in by_market.items():
+        p = probs.get(market_id)
+        if p is None:
+            # GOZLEMI OLMAYAN BIR MARKETTE DOLUM: strateji fiyatlamadigi
+            # bir markete kotasyon koymus demektir, yani KOD hatasi -
+            # veri eksigi degil. Sessizce atlanirsa o marketin sacilimi
+            # toplama girmez, sigma KUCUK cikar ve t BUYUR: tam ters
+            # yonde, yani kapiyi kolaylastiran yonde bir hata.
+            raise ValueError(
+                f"dolumu olan market gozlemler arasinda yok: {market_id!r}")
+        up, down = tokens[market_id]
+        # Iki sonuclu markette odeme net_up*1{Up} + net_down*1{Down};
+        # varyansi (net_up - net_down)^2 * p(1-p).
+        exposure = net.get(up, 0.0) - net.get(down, 0.0)
+        variance += exposure * exposure * p * (1.0 - p)
+    return math.sqrt(variance), len(by_market)
 
 
 def _non_default_thresholds(config: GateConfig) -> dict[str, str]:
@@ -570,7 +665,13 @@ def run_proof_gate(
              f"({shadow_coverage:.1%} < {config.min_coverage:.0%}); "
              f"atlamalar: {detail or 'yok'}")
 
-    # --- Sart 3: ucret ve rebate sonrasi PnL pozitif
+    # --- Sart 3: ucret ve rebate sonrasi PnL pozitif VE sifirdan
+    # ayirt edilebilir. Ikinci yari olmadan sart, uc dolumluk +0.01 ile
+    # saglanabilirdi - ve sart 3 bu kapida PARANIN yerine gecen sarttir.
+    pnl_sigma, markets_with_fills = pnl_null_sigma(
+        shadow.trades, observations)
+    pnl_t = (None if not pnl_sigma or shadow.pnl is None
+             else shadow.pnl / pnl_sigma)
     if shadow.pnl is None:
         fail(GateFailure.SHADOW_NO_TRADES,
              f"shadow PnL yok: hicbir emir dolmadi "
@@ -578,7 +679,21 @@ def run_proof_gate(
     elif shadow.pnl <= 0.0:
         fail(GateFailure.SHADOW_PNL_NOT_POSITIVE,
              f"shadow PnL ucret ve rebate sonrasi pozitif DEGIL: "
-             f"{shadow.pnl:+.4f}")
+             f"{shadow.pnl:+.4f} ({len(shadow.trades)} dolum, "
+             f"{markets_with_fills} markette)")
+    elif pnl_t is None:
+        fail(GateFailure.SHADOW_PNL_NOT_SIGNIFICANT,
+             f"shadow PnL {shadow.pnl:+.4f} ama SACILIMI OLCULEMEDI "
+             f"({len(shadow.trades)} dolum, {markets_with_fills} markette; "
+             f"net pozisyon sifir). Sifirdan ayirt edilemeyen bir kar "
+             f"karliligin kaniti degildir.")
+    elif pnl_t < config.min_pnl_t_stat:
+        fail(GateFailure.SHADOW_PNL_NOT_SIGNIFICANT,
+             f"shadow PnL {shadow.pnl:+.4f} POZITIF AMA SIFIRDAN AYIRT "
+             f"EDILEMEZ: t={pnl_t:.2f} < {config.min_pnl_t_stat:.2f} "
+             f"(sifir kenar altinda sacilim {pnl_sigma:.4f}; "
+             f"{len(shadow.trades)} dolum, {markets_with_fills} markette). "
+             f"Bir avuc dolumla saglanan 3. sart karliligi sinamaz.")
 
     # --- Sart 4: walk-forward. Kodu KAYNAKTAN gelir; burada tek bir
     # koda indirgenseydi "sinanmadi" ile "yenildi" ayni gorunurdu.
@@ -639,6 +754,11 @@ def run_proof_gate(
         shadow_markets_requested=shadow.markets_requested,
         shadow_markets_simulated=shadow.markets_simulated,
         shadow_coverage=shadow_coverage,
+        shadow_fills=len(shadow.trades),
+        shadow_markets_with_fills=markets_with_fills,
+        shadow_pnl_sigma=pnl_sigma,
+        shadow_pnl_t=pnl_t,
+        min_pnl_t_stat=config.min_pnl_t_stat,
         walk_forward=wf,
         reliability=tuple(curve),
         observations=observations,

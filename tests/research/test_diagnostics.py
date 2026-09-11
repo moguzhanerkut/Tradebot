@@ -162,10 +162,13 @@ def test_log_price_gap_is_measured_against_the_arithmetic_mean(tmp_path):
     assert "n=1" in result.verdict
 
 
-def test_reassuring_verdict_needs_enough_markets(tmp_path):
-    """"Yon hicbirinde degismedi" ancak YETERINCE bakildiysa bir seydir.
+def test_float_ties_do_not_count_toward_the_reassuring_threshold(tmp_path):
+    """OTUZ market, hepsi kayan nokta beraberligi: HUKUM YOK.
 
-    Karar 1 ve 3 ile ayni desen; esik yalnizca guven veren yonu baglar.
+    Ilk duzeltme hatayi YANLIS YONE tasimisti: `measured` esigi
+    sagladigi icin SIFIR bilgi veren gozlem uzerinde "IHMAL EDILEBILIR"
+    basiliyordu. Ayni veri duzeltmeden once yanlis bir ANLAMLI
+    bagiriyordu - yanlis alarm arastirilir, yanlis guvence arastirilmaz.
     """
     n = MIN_APPROXIMATION_MARKETS + 2
     archive = build_archive(tmp_path, _coin(n))
@@ -176,12 +179,30 @@ def test_reassuring_verdict_needs_enough_markets(tmp_path):
     finally:
         archive.close()
     assert result.measured >= MIN_APPROXIMATION_MARKETS
-    # Kapanis penceresi duz: iki tanim yalnizca KAYAN NOKTA kadar
-    # ayriliyor. Bunu "yon degisti" saymak, exp(mean(ln p))'nin son
-    # bitini Jensen farki gibi raporlamak olurdu - olculdu ve 31/31
-    # yanlis alarm veriyordu.
-    assert result.flips == 0
     assert result.numerically_tied == result.measured
+    assert result.informative == 0
+    assert result.flips == 0
+    # Hukum OLCULEMEDI ile BASLAR; "IHMAL EDILEBILIR" sozu yalnizca
+    # "...oldugunu soylemeye yetmez" cumlesinin icinde gecer.
+    assert result.verdict.startswith("OLCULEMEDI")
+    assert "BILGI VEREN ornek yetersiz" in result.verdict
+
+
+def test_reassuring_verdict_needs_enough_informative_markets(tmp_path):
+    """"Yon hicbirinde degismedi" ancak YETERINCE BILGI VEREN markette
+    bakildiysa bir seydir."""
+    n = MIN_APPROXIMATION_MARKETS + 2
+    lo, hi = BASE_PRICE * 1.02, BASE_PRICE * 1.03
+    archive = build_archive(tmp_path, _coin(n, settlement_prices=(lo, hi)))
+    config = _config(n)
+    try:
+        result = log_price_approximation(
+            archive, load_research_data(archive, config), config)
+    finally:
+        archive.close()
+    assert result.numerically_tied == 0
+    assert result.informative >= MIN_APPROXIMATION_MARKETS
+    assert result.flips == 0
     assert "IHMAL EDILEBILIR" in result.verdict
     assert f"n={result.measured}" in result.verdict
 
@@ -199,6 +220,7 @@ def test_float_noise_is_not_reported_as_a_direction_flip(tmp_path):
         archive.close()
     assert result.flips == 0
     assert result.numerically_tied == result.measured > 0
+    assert result.informative == 0
     assert "sayisal olarak ayni" in result.verdict
 
 

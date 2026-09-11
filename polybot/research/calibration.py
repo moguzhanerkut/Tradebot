@@ -216,6 +216,7 @@ class Observation:
     market_id: str
     slug: str
     token_up: str
+    token_down: str
     range_start: datetime
     range_end: datetime
     decided_at: datetime
@@ -659,6 +660,7 @@ def observations_for(
                 market_id=market.market_id,
                 slug=market.slug,
                 token_up=market.token_up,
+                token_down=market.token_down,
                 range_start=market.range_start,
                 range_end=market.range_end,
                 decided_at=at,

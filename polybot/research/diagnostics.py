@@ -78,7 +78,15 @@ MIN_DIFFERING_MARKETS = 30
 MIN_DENSITY_OBSERVATIONS = 30
 MIN_DENSITY_RANGE = 2.0
 
-# Karar 2'nin GUVEN VEREN hukmu icin en az market sayisi. Karar 1 ve 3
+# Karar 2'nin GUVEN VEREN hukmu icin en az BILGI VEREN market sayisi.
+#
+# "BILGI VEREN" = olculen eksi sayisal olarak ayni cikanlar. Ilk surumde
+# esik ham `measured`'a bakiyordu ve sonucu HATAYI YANLIS YONE TASIDI:
+# hepsi kayan nokta beraberligi olan otuz market esigi sagliyor ve
+# "IHMAL EDILEBILIR" basiliyordu - yani SIFIR bilgi veren gozlem
+# uzerinde guven veren bir hukum. Duzeltmeden onceki hali ayni veride
+# yanlis bir ANLAMLI bagiriyordu; yanlis alarm arastirilir, yanlis
+# guvence arastirilmaz. Bu projenin kuralina gore ikincisi daha kotudur. Karar 1 ve 3
 # ile ayni buyukluk ve ayni gerekce.
 #
 # ASIMETRIK, BILEREK: esik yalnizca "ihmal edilebilir" ve "sinirda"
@@ -315,6 +323,8 @@ class LogPriceApproximation:
     max_abs_rel_diff: float | None
     median_abs_moneyness: float | None
     flips: int
+    # Hukum bunun uzerinde verilir: olculen eksi sayisal beraberlikler.
+    informative: int
     # Iki tanimin farki kayan nokta gurultusu mertebesinde kalan market
     # sayisi. `flips`e KARISMAZ: "yaklasim yonu degistirdi" ile "iki
     # hesap son bitte ayrildi" ayni sey degil.
@@ -343,7 +353,10 @@ class LogPriceApproximation:
                else f"{self.median_abs_moneyness:.3e}"),
             f"  KAPANIS YONU DEGISEN market: {self.flips}",
             f"  iki tanim kayan nokta gurultusu kadar ayrilan market: "
-            f"{self.numerically_tied} (yon degisimi SAYILMAZ)",
+            f"{self.numerically_tied} (yon degisimi SAYILMAZ, hukme de "
+            f"GIRMEZ)",
+            f"  BILGI VEREN market: {self.informative} "
+            f"(guven veren hukum icin >= {MIN_APPROXIMATION_MARKETS})",
             f"  SONUC: {self.verdict}",
         ]
         return "\n".join(lines)
@@ -363,7 +376,7 @@ def log_price_approximation(
     convention = convention or config.conventions[0]
     if not data.markets:
         return LogPriceApproximation(
-            0, 0, MappingProxyType({}), None, None, None, None, 0, 0,
+            0, 0, MappingProxyType({}), None, None, None, None, 0, 0, 0,
             "OLCULEMEDI: tamamlanmis market yok (n=0)")
 
     # Alt sinir ACILIS penceresini de kapsamali: strike oradan cikiyor.
@@ -430,7 +443,7 @@ def log_price_approximation(
                    f"{len(data.markets)} market)")
         return LogPriceApproximation(
             len(data.markets), 0, MappingProxyType(skipped), None, None,
-            None, None, 0, numerically_tied, verdict)
+            None, None, 0, numerically_tied, 0, verdict)
 
     median_rel = _median(rel_diffs)
     median_money = _median(moneyness)
@@ -439,8 +452,9 @@ def log_price_approximation(
     # sayisi ve kiyas olcegi metnin ICINDE durur, yoksa "ihmal
     # edilebilir" cumlesi kac markete bakildigini kaybederek seyahat
     # eder.
+    informative = measured - numerically_tied
     context = (
-        f"n={measured}, ortanca |V/K-1|="
+        f"n={measured} (bilgi veren {informative}), ortanca |V/K-1|="
         + ("olculemedi" if median_money <= 0.0 else f"{median_money:.3e}")
         + (f", {numerically_tied} markette iki tanim sayisal olarak ayni"
            if numerically_tied else "")
@@ -451,30 +465,37 @@ def log_price_approximation(
             f"yonunu FARKLI veriyor. Jensen duzeltmesi ihmal edilemez. "
             f"[{context}]"
         )
-    elif measured < MIN_APPROXIMATION_MARKETS:
+    elif informative < MIN_APPROXIMATION_MARKETS:
         # Bkz. MIN_APPROXIMATION_MARKETS: "hicbirinde degismedi" ancak
-        # yeterince bakildiysa bir seydir.
+        # BILGI VEREN marketlerde yeterince bakildiysa bir seydir.
+        # `measured`'a bakmak, hepsi kayan nokta beraberligi olan otuz
+        # marketi "yaklasim ihmal edilebilir" diye raporlardi.
         verdict = (
-            f"OLCULEMEDI: yon degisimi gorulmedi ama ornek yetersiz "
-            f"({measured} < {MIN_APPROXIMATION_MARKETS} market) - "
-            f"yaklasimin IHMAL EDILEBILIR oldugunu soylemeye yetmez. "
-            f"[{context}]"
+            f"OLCULEMEDI: yon degisimi gorulmedi ama BILGI VEREN ornek "
+            f"yetersiz ({informative} < {MIN_APPROXIMATION_MARKETS} "
+            f"market"
+            + (f"; {numerically_tied} markette iki tanim yalnizca kayan "
+               f"nokta kadar ayriliyor" if numerically_tied else "")
+            + f") - yaklasimin IHMAL EDILEBILIR oldugunu soylemeye "
+            f"yetmez. [{context}]"
         )
     elif median_money > 0.0 and median_rel / median_money > 0.05:
         verdict = (
-            f"SINIRDA: {measured} marketin hicbirinde yon degismedi ama "
+            f"SINIRDA: bilgi veren {informative} marketin hicbirinde yon "
+            f"degismedi ama "
             f"yaklasim hatasi kapanis mesafesinin "
             f"%{100 * median_rel / median_money:.1f}'i kadar; ornek "
             f"buyudukce yon degistiren market beklenmeli. [{context}]"
         )
     else:
         verdict = (
-            f"IHMAL EDILEBILIR: {measured} markette yon HIC degismedi ve "
-            f"hata, kapanisin strike'a uzakliginin "
+            f"IHMAL EDILEBILIR: bilgi veren {informative} markette yon HIC "
+            f"degismedi ve hata, kapanisin strike'a uzakliginin "
             f"%{100 * median_rel / median_money:.2f}'i kadar. [{context}]"
             if median_money > 0.0 else
-            f"IHMAL EDILEBILIR: {measured} markette yon HIC degismedi "
-            f"(kapanis strike'a TAM esit, kiyas olcegi yok). [{context}]"
+            f"IHMAL EDILEBILIR: bilgi veren {informative} markette yon HIC "
+            f"degismedi (kapanis strike'a TAM esit, kiyas olcegi yok). "
+            f"[{context}]"
         )
     return LogPriceApproximation(
         markets=len(data.markets),
@@ -486,6 +507,7 @@ def log_price_approximation(
         median_abs_moneyness=median_money,
         flips=flips,
         numerically_tied=numerically_tied,
+        informative=informative,
         verdict=verdict,
     )
 

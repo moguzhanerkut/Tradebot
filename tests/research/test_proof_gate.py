@@ -24,6 +24,7 @@ from polybot.research.proof_gate import (
     GateConfig,
     GateFailure,
     main,
+    pnl_null_sigma,
     quote_for,
     run_proof_gate,
 )
@@ -41,7 +42,20 @@ from datetime import timedelta
 # kural degisirse islem bizim seviyemizde basilmaz, dolum olmaz ve
 # `_gate_with`in PnL dogrulamasi patlar - sessizce degil, GURULTULU.
 QUOTE_PRICE = 0.504
-TRADED_MARKETS = 4
+# ISLEM YAZILAN MARKET SAYISI. 4 degil 60, ve sebebi kapinin kendisi:
+# 3. sart artik PnL'in SIFIRDAN AYIRT EDILEBILIR olmasini istiyor
+# (bkz. `proof_gate.MIN_PNL_T_STAT`). Bu kurguda her islem kazandigi
+# icin t tam olarak sqrt(market sayisi) cikar:
+#
+#     t = m*q*u / (sqrt(m)*q*sqrt(p(1-p))) = sqrt(m) * u / sqrt(p(1-p))
+#     u = 1 - 0.504 + rebate = 0.49950,  sqrt(p(1-p)) = 0.49998
+#     -> t ~ sqrt(m)
+#
+# yani 4 market t~2.00 ile TAM SINIRDA kalirdi ve testin gectigi/kaldigi
+# kayan noktanin son bitine baglanirdi. 60 market t~7.7 verir: "gecmesi
+# gereken kosum" ile "sinirdaki kosum" ayni fixture'a binmez. Sinirin
+# KENDISI ayri bir testte, az marketle sinaniyor.
+TRADED_MARKETS = 60
 MID_TRADED = 0.5
 _FEE_RATE = FEE_RATES["crypto"]
 _REBATE_RATE = MAKER_REBATE_RATES["crypto"]
@@ -72,7 +86,8 @@ def _interleave(groups):
     return [item for _, _, item in keyed]
 
 
-def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok):
+def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok,
+           traded_markets=None):
     """Istenen olculere ULASAN market planlari.
 
     Model tarafi uc turden olusur ve her turun Brier katkisi TAM bilinir:
@@ -83,7 +98,8 @@ def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok):
     sonuctan `d` uzakta (katki d^2). Sayimlar hedeften COZULUR - sonradan
     duzeltilmez.
     """
-    traded = 0 if shadow_pnl is None else TRADED_MARKETS
+    traded = 0 if shadow_pnl is None else (
+        TRADED_MARKETS if traded_markets is None else traded_markets)
     if traded > n:
         raise ValueError(f"n={n} islem yazilacak kadar buyuk degil")
     win = bool(shadow_pnl and shadow_pnl > 0)
@@ -146,7 +162,7 @@ def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok):
 
 
 def _gate_with(tmp_path, *, n, model_brier=None, market_brier=None,
-               shadow_pnl=None, walk_forward_ok=True):
+               shadow_pnl=None, walk_forward_ok=True, traded_markets=None):
     """Istenen olculere ULASAN sentetik bir arsiv kurar ve kapiyi kosar.
 
     Donmeden once INSANIN TUTTUGUNU dogrular: olculen Brier ve PnL
@@ -156,7 +172,8 @@ def _gate_with(tmp_path, *, n, model_brier=None, market_brier=None,
     """
     model_brier = 0.25 if model_brier is None else model_brier
     market_brier = 0.25 if market_brier is None else market_brier
-    plans = _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok)
+    plans = _plans(n, model_brier, market_brier, shadow_pnl,
+                   walk_forward_ok, traded_markets)
     assert len(plans) == n
 
     archive = build_archive(tmp_path, plans)
@@ -301,6 +318,54 @@ def test_low_coverage_blocks_a_pass(tmp_path):
     assert report.excluded_total > 0
 
 
+def test_a_tiny_profit_on_a_few_fills_is_not_a_pass(tmp_path):
+    """3. sart PARANIN yerine gecen sart; uc dolumla saglanamamali.
+
+    Sart 1, 2 ve 4 saglaniyor; PnL POZITIF. Tek eksik, karin kendi
+    sacilimindan ayirt edilebilir olmasi: uc kazanan market t=sqrt(3)=1.73
+    verir. "Pozitif" ile "sifirdan ayirt edilebilir sekilde pozitif"
+    ayni sey degildir ve kapi ikincisini ister.
+    """
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=1.5, traded_markets=3)
+    assert report.shadow_pnl is not None and report.shadow_pnl > 0.0
+    assert report.shadow_markets_with_fills == 3
+    assert report.shadow_pnl_t == pytest.approx(math.sqrt(3.0), rel=0.02)
+    assert GateFailure.SHADOW_PNL_NOT_SIGNIFICANT in report.failures
+    assert GateFailure.SHADOW_PNL_NOT_POSITIVE not in report.failures
+    assert GateFailure.MODEL_LOST_TO_MARKET not in report.failures
+    assert GateFailure.INSUFFICIENT_DATA not in report.failures
+    assert report.passed is False
+
+
+def test_the_fill_count_is_printed_whether_or_not_the_gate_passes(tmp_path):
+    """Hicbir "GECTI" kac dolum uzerinde durdugu bilinmeden okunmamali."""
+    passing = _gate_with(tmp_path / "a", n=600, model_brier=0.18,
+                         market_brier=0.20, shadow_pnl=15.0)
+    assert passing.passed is True
+    line = next(x for x in passing.describe().splitlines()
+                if x.startswith("shadow PnL"))
+    assert f"{passing.shadow_fills} dolum" in line
+    assert f"{passing.shadow_markets_with_fills} market" in line
+    assert "t=" in line and "esik" in line
+
+
+def test_scale_alone_does_not_buy_significance(tmp_path):
+    """Ayni marketlerde hisse buyuklugunu artirmak t'yi DEGISTIRMEZ.
+
+    Sacilim da hisseyle dogru orantili buyudugu icin t olcekten
+    bagimsizdir - yani "daha buyuk bahis koy" 3. sarti gecmenin yolu
+    degil. Esigin sayi degil ORAN olmasinin sebebi bu.
+    """
+    small = _gate_with(tmp_path / "s", n=600, model_brier=0.18,
+                       market_brier=0.20, shadow_pnl=1.5, traded_markets=3)
+    big = _gate_with(tmp_path / "b", n=600, model_brier=0.18,
+                     market_brier=0.20, shadow_pnl=7.5, traded_markets=3)
+    assert big.shadow_pnl == pytest.approx(5.0 * small.shadow_pnl, rel=1e-6)
+    assert big.shadow_pnl_t == pytest.approx(small.shadow_pnl_t, rel=1e-6)
+    assert GateFailure.SHADOW_PNL_NOT_SIGNIFICANT in big.failures
+
+
 def test_shadow_skips_block_a_pass_they_do_not_just_get_printed(tmp_path):
     """Marketlerin cogu simule EDILEMEMISKEN kalanin PnL'i kanit degildir.
 
@@ -414,6 +479,44 @@ def test_default_thresholds_leave_no_stamp(tmp_path):
     assert "min_coverage" not in report.non_default_thresholds
     assert "folds" not in report.non_default_thresholds
     assert "VARSAYILAN DISI ESIKLER" not in report.describe()
+
+
+def test_a_fill_without_an_observation_is_a_loud_error():
+    """Sessizce atlanirsa o marketin sacilimi toplama girmez, sigma
+    KUCUK cikar ve t BUYUR - yani kapiyi KOLAYLASTIRAN yonde bir hata."""
+    from polybot.shadow.engine import ShadowFill
+    from datetime import datetime, timezone
+
+    fill = ShadowFill(
+        ts=datetime(2026, 1, 1, tzinfo=timezone.utc), market_id="hayalet",
+        token_id="up", side="buy", price=0.5, shares=10.0,
+        queue_ahead_at_placement=0.0)
+    with pytest.raises(ValueError):
+        pnl_null_sigma([fill], [])
+
+
+def test_the_printed_bar_is_the_bar_the_decision_used(tmp_path):
+    """Rapor MODUL sabitini degil KARARIN kullandigi esigi basmali.
+
+    `min_pnl_t_stat` gevsetilmisken modul sabitini basmak, raporu
+    sessizce yalanci yapardi - ve damga olmasa fark edilmezdi.
+    """
+    archive = build_archive(tmp_path, _plans(600, 0.18, 0.20, 1.5, True, 3))
+    config = GateConfig(
+        min_pnl_t_stat=1.0,
+        research=ResearchConfig(now=last_range_end(600) + timedelta(seconds=60)))
+    try:
+        report = run_proof_gate(archive, config)
+    finally:
+        archive.close()
+    assert report.min_pnl_t_stat == 1.0
+    line = next(x for x in report.describe().splitlines()
+                if x.startswith("shadow PnL"))
+    assert "esik 1.00" in line
+    # t = sqrt(3) = 1.73 > 1.0 -> gevsetilmis baride anlamlilik saglanir,
+    # ama damga bunu SOYLER.
+    assert GateFailure.SHADOW_PNL_NOT_SIGNIFICANT not in report.failures
+    assert "min_pnl_t_stat" in report.non_default_thresholds
 
 
 def test_zero_required_markets_is_rejected_not_treated_as_enough():
