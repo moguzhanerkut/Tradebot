@@ -1,18 +1,130 @@
 # Canlı Uçtan Uca Doğrulama
 
-**Koşum tarihi:** 2026-09-10 22:25 – 22:40 UTC (yerel 2026-09-11 01:25 – 01:40, UTC+3)
-**Commit:** `0eb6ded` + `scripts/verify_live.py`
-**Makine:** Windows 11 Pro 26200, Python 3.13, proje venv'i
-**Ağ önkoşulu:** GoodbyeDPI mod `-2` çalışıyordu (PID 20652), **koşum boyunca hiç durmadı.**
+Bu belge iki katmandır ve ikisi de bilerek duruyor:
 
-Bu belge Faz 2'nin başlangıç noktasıdır. Buradaki her sayı ölçülmüştür; hiçbiri
-tahmin ya da beklenti değildir. Ölçülemeyen yerde sayı değil "ölçülemedi" yazar.
+1. **Şu an geçerli olan durum** (aşağıdaki ilk bölüm).
+2. **2026-09-10 koşumunun ham ölçümleri** - düzeltmeleri tetikleyen kanıt.
+   Bu sayılar DÜZELTME ÖNCESİNE aittir ve her biri öyle etiketlenmiştir;
+   silinmediler çünkü "neden böyle yazıldı" sorusunun tek cevabı onlar.
 
-**Özet sonuç: veri yolları çalışıyor, arşivleme kadansı ÇALIŞMIYOR.**
-Keşif, RTDS, CLOB ve arayüz beklendiği gibi; ancak defter örnekleme kadansı
-1 Hz yerine **0,065 Hz** ölçüldü ve bunun sonucunda arşive **donmuş defterler
-taze zaman damgasıyla** yazıldı. Ayrıntı: [Bulgu 1](#bulgu-1) ve
-[Bulgu 3](#bulgu-3).
+Buradaki her sayı ölçülmüştür; hiçbiri tahmin ya da beklenti değildir.
+Ölçülemeyen yerde sayı değil "ölçülemedi" yazar.
+
+---
+
+# 1. Şu anki durum (dal başı `df49970` + son düzeltme turu)
+
+**Özet: veri yolları çalışıyor, arşivleme kadansı da çalışıyor.**
+2026-09-10 koşumunun üç ana bulgusu (kadans, olay döngüsünün bloke olması,
+donmuş defterlerin taze damgayla yazılması) `3f36677` ve `df49970` ile
+kapandı; son inceleme turunda çıkan tampon-sınırı varyantı da bu turda
+kapatıldı.
+
+| Konu | 2026-09-10 (düzeltme öncesi) | Şimdi |
+|---|---|---|
+| Defter örnekleme kadansı | **0,069 Hz** ölçüldü | turlar arası medyan boşluk **1,003 s** ölçüldü (bkz. §1.1) |
+| Yazma yolu | `executemany`, ~218 satır/sn | pyarrow `INSERT..SELECT`, ~123.000 satır/sn |
+| Yazımın koştuğu yer | asyncio olay döngüsü | `asyncio.to_thread` (ayrı iş parçacığı) |
+| Donmuş defter | taze `ts` ile tekrar tekrar yazılıyordu | içerik değişmedikçe hiç yazılmıyor |
+| Tampon sınırında düşen satır | dedup durumu "arşivlendi" demeye devam ediyordu | düşme görülünce dedup durumu sıfırlanır |
+| Ölü CLOB parçası | hiçbir yerden görünmüyordu | parça ve token başına canlılık: log, `/api/health`, pano |
+| Kalıcı satır kaybı | yalnızca log | `/api/health` → `collector.dropped_total` ve panoda |
+| Pano saati | makinenin yerel saati (UTC+3), etiketsiz | UTC, etiketli |
+| Test | 204 geçti | **243 geçti** |
+
+## 1.1 Bu turun canlı koşumları (2026-09-10 23:46 – 23:59 UTC)
+
+`python -m polybot.collector --api` iki kez koşturuldu (ayrı veri
+dizinlerinde), sonra iptal ile graceful kapatıldı. GoodbyeDPI mod `-2` ikisi
+boyunca da çalıştı (PID 20652). Her iki koşumda da 48 token / 6 bağlantı.
+
+| Ölçüm | Koşum A (170 s) | Koşum B (240 s) |
+|---|---|---|
+| Örnekleme anı (`count(DISTINCT ts)`) | 158 | 218 |
+| Kapsanan süre | 166,6 s | 236,0 s |
+| Ortalama | **0,948 Hz** | **0,924 Hz** |
+| Turlar arası **medyan** boşluk | **1,003 s** | **1,003 s** |
+| 2 saniyeden uzun boşluk | 1 tane (10,1 s) | 2 tane (10,1 s + 10,1 s) |
+| Bu boşluklar hariç kadans | — | **0,996 Hz** |
+| Düşen satır (`dropped_total`) | 0 | 0 |
+| Sessiz **parça** | (kural o koşumda token bazlıydı) | **0 / 6** |
+| Sessiz **token** | 8 / 48 (t=45 s), 0 / 48 (t=160 s) | 2 / 48 (t=230 s) |
+| `prices` / `books` / `trades` satırı | 669 / 261 627 / 1 026 | 570 / 364 267 / 1 348 |
+
+**Kadans düzeltmesi tutuyor:** turlar arası medyan boşluk iki koşumda da
+1,003 saniye. Ortalamayı 1 Hz'in altına çeken şey kadans değil, **abonelik
+yenilemeleri**: her yenilemede örnekleme ~10,1 saniye satır üretmiyor.
+Nedeni ölçüldü - yenileme önce eski akışı durduruyor (`_restart_clob` ->
+`_stop`) ve `websockets` kapanış el sıkışması için varsayılan olarak 10
+saniye bekliyor; o sırada hiçbir defter değişmediği için (doğru olarak)
+hiçbir satır yazılmıyor. Koşum B'deki iki boşluk, keşfin token kümesini
+değiştirdiği iki ana denk geliyor (23:55:54 ve 23:57:56). 5 dakikalık
+marketler sürekli yenilendiği için bu, koşum başına birkaç kez oluyor:
+**açık iş** (bkz. §4, madde 8).
+
+**Token sessizliği arıza değil, parça sessizliği arıza.** Koşum A'da 48
+token'ın 8'i 90 saniye boyunca tek mesaj üretmedi ama aynı parçadaki
+kardeşleri akıyordu; o koşumdaki token bazlı kural bu yüzden aboneliği
+yeniledi ve yenilemeden sonra 48 token'ın 48'i canlı göründü - yani sebep
+ölü parça değil, **henüz işlem görmeyen market**: gelecek pencerelerin
+token'ları abonelikte bir snapshot gönderip susuyor, defterleri gerçekten
+değişmiyor ve arşiv doğru. Ölçüt bu yüzden parçaya çevrildi (bir bağlantının
+TAMAMI susuyorsa açıklama tek: o bağlantı çalışmıyor). Koşum B bu kuralla
+koştu: sessiz parça 0, sessizlik yüzünden yenileme 0, yenilemelerin üçü de
+token kümesi değişikliğinden.
+
+`/api/health` artık toplayıcı durumunu da taşıyor. Koşum B, t=230 s'deki
+gerçek yanıt:
+
+```json
+{"ok":true,"markets":52,"prices":1154,"books":613821,"trades":2890,
+ "last_price_ts":"2026-09-10T23:57:16Z",
+ "last_book_ts":"2026-09-10T23:58:38.682455Z",
+ "last_trade_ts":"2026-09-10T23:58:39.296000Z",
+ "collector":{"tokens_tracked":48,"tokens_live":46,"tokens_silent":2,
+  "silent_tokens":["38579974...","43307706..."],
+  "shards_tracked":6,"shards_silent":0,"silence_threshold_s":30.0,
+  "clob_streaming":true,"clob_restarts":3,"dropped_rows":{},
+  "dropped_total":0,"sink_failures":{},"empty_discovery_cycles":0,
+  "skipped_discovery_cycles":0}}
+```
+
+Kapanış her iki koşumda da temiz: `kapanis istendi (iptal)` ->
+`arsiv kapatildi`, arada tek bir `arsive yazilamadi` satırı yok (öksüz
+döngülerin kapalı arşive yazma arızası).
+
+## 1.2 `books` tablosunu okuyacaklar için
+
+- **Bir token için ardışık iki örnekleme anında satır olmaması "toplanmadı"
+  değil, "defter değişmedi" demektir.** Toplayıcı defteri yalnızca içeriği
+  (fiyat/boyut seviyeleri) en son arşivlenen görüntüden farklıysa yazar; bir
+  boşluk boyunca geçerli defter, boşluktan önceki son satırdır. "Her saniye
+  her token için satır olmalı" varsayan bir kapsama kontrolü yanlış sonuç
+  verir; forward-fill gerekir. Ölçülen etki (`3f36677` sonrası, 150 saniyelik
+  bir koşumda): 7.056
+  olası örneğin 3.169'u yazıldı, 3.887'si (%55) değişmediği için atlandı.
+- **`seq` ile bayat satır ayıklanamaz.** Bu belgenin eski hali "Faz 2
+  tüketicisi `ts - seq` farkına bakarak bayat satırları ayıklayabilir"
+  diyordu; **bu yöntem her iki yönde de yanlıştır** ve artık geçersizdir:
+  - `seq`, kaynağın (CLOB) kendi ms damgasıdır, bizim sayacımız değil.
+    `OrderBook._accept_delta` zaman damgası **olmayan** bir güncellemeyi
+    uygular ama `last_ts_ms`'i ilerletmez; ayrıca canlıda `snapshot esigi
+    geri cekti` satırları görüldü. Yani **tazeyken de** `seq` geride
+    kalabilir: gerçek bir değişikliği taşıyan satır "bayat" diye elenir.
+  - Ters yönde: aynı milisaniyeli güncellemeler defteri değiştirir ama
+    `seq`'i ilerletmez, yani küçük bir `ts - seq` farkı tazeliğin kanıtı
+    değildir.
+  - Düzeltme öncesi yazılmış satırların doğru çaresi filtre değil,
+    **arşivi silmektir** (bkz. §1.3).
+
+## 1.3 `data/polybot.duckdb` KARIŞIK DÖNEMLİ
+
+Bu makinedeki mevcut arşiv dosyasında düzeltme öncesi ~24.000 satır (donmuş
+defterler, taze zaman damgasıyla - [Bulgu 3](#bulgu-3)) ile düzeltme sonrası
+satırlar bir arada duruyor ve ikisini güvenilir biçimde ayırmanın bir yolu
+yok (§1.2). Dosya `.gitignore`'da olduğu için merge edilmiyor, ama Faz 2'nin
+üzerine yazmaya devam edeceği dosya bu. **Gerçek toplamaya başlamadan önce
+silinmelidir.**
 
 ---
 
@@ -30,6 +142,17 @@ taze zaman damgasıyla** yazıldı. Ayrıntı: [Bulgu 1](#bulgu-1) ve
 dışı ve tekelcidir.
 
 ---
+
+# 2. 2026-09-10 koşumunun ölçümleri (düzeltme ÖNCESİ)
+
+**Koşum tarihi:** 2026-09-10 22:25 – 22:40 UTC (yerel 2026-09-11 01:25 – 01:40, UTC+3)
+**Commit:** `0eb6ded` + `scripts/verify_live.py`
+**Makine:** Windows 11 Pro 26200, Python 3.13, proje venv'i
+**Ağ önkoşulu:** GoodbyeDPI mod `-2` çalışıyordu (PID 20652), **koşum boyunca hiç durmadı.**
+
+Bu bölümün tamamı `0eb6ded` üzerinde ölçülmüştür. a/b/c/d adımları (veri
+yolları) o gün de geçti ve bugün de geçerli; **arşiv bölümü ve Bulgu 1/2/3
+ise artık geçmiştir** - düzeltilmiş durum §1'dedir.
 
 ## a) Keşif — GEÇTİ
 
@@ -161,16 +284,15 @@ Negatif gecikme iki şeyden biri olabilir ve **bu koşum ikisini ayırt
 edemez**: (a) yerel saat ~0,3 sn ileri, ya da (b) sunucu değeri bir sonraki
 saniye sınırına önceden damgalıyor. Ayırmak için bir NTP referansı gerekir.
 **Faz 2 strike karşılaştırması yapmadan önce bu çözülmelidir**; 0,3 saniye,
-5 dakikalık bir markette TWAP penceresinin (30 sn) %1'idir.
+5 dakikalık bir markette TWAP penceresinin (30 sn) %1'idir. **Bu madde hâlâ
+açıktır.**
 
 Binance 1 dakikalık mum kapanışı karşılaştırması **bu koşumda yeniden
 yapılmadı**: proje kısıtı gereği Binance'e istek atılmıyor. "RTDS değerleri
 Binance 1dk mum kapanışlarıyla birebir eşiyor" ifadesi **daha önceki elle
 yapılmış bir ölçümdür**, bu belgede yeniden doğrulanmamıştır.
 
----
-
-## 2. Toplayıcı koşumu ve arşiv
+## 2.1 Toplayıcı koşumu ve arşiv (düzeltme ÖNCESİ)
 
 `python -m polybot.collector --api` **180 saniye** koşturuldu, sonra graceful
 (iptal -> `archive.close()`) kapatıldı. 24 market, **48 token**, 6 bağlantı
@@ -187,23 +309,23 @@ yapılmış bir ölçümdür**, bu belgede yeniden doğrulanmamıştır.
 
 `trades` sıfır değil — o pencerede gerçek işlem geçti, ayrıca doğrulandı.
 
-### Defter örnekleme kadansı — **KALDI** (Bulgu 1)
+### Defter örnekleme kadansı — O KOŞUMDA KALDI (Bulgu 1, sonradan düzeltildi)
 
-| Ölçüm | Beklenen | **Ölçülen** |
-|---|---|---|
-| Farklı `ts` sayısı | ~247 | **17** |
-| Örnek/sn | 1,000 Hz | **0,069 Hz** |
-| Turlar arası ortalama boşluk | 1,00 s | **15,42 s** |
-| Kapsanan süre | — | 246,7 s |
-| Farklı token | — | 48 |
+| Ölçüm | Beklenen | **O gün ölçülen** | Bugün (koşum B) |
+|---|---|---|---|
+| Farklı `ts` sayısı | ~247 | **17** | 218 |
+| Örnek/sn | 1,000 Hz | **0,069 Hz** | **0,924 Hz** (yenileme boşlukları hariç 0,996) |
+| Turlar arası **medyan** boşluk | 1,00 s | **15,42 s** | **1,003 s** |
+| Kapsanan süre | — | 246,7 s | 236,0 s |
+| Farklı token | — | 48 | 48 |
 
-Turlar arası boşluklar: `8,2 / 19,5 / 17,9 / 17,7 / 17,3 / 15,7 / 15,5 / 15,2 /
-15,9 / 15,0 / 15,5 / 15,8 / 15,5 / 15,6 / 15,7 / 10,8` saniye.
+Turlar arası boşluklar (o gün): `8,2 / 19,5 / 17,9 / 17,7 / 17,3 / 15,7 /
+15,5 / 15,2 / 15,9 / 15,0 / 15,5 / 15,8 / 15,5 / 15,6 / 15,7 / 10,8` saniye.
 
-Yani: **mesaj başına yazılmıyor** (iyi haber, on binlerce `ts` yok) ama
-**1 Hz'de de yazılmıyor** — 15 kat yavaş.
+Yani o gün: **mesaj başına yazılmıyordu** (iyi haber, on binlerce `ts` yok)
+ama **1 Hz'de de yazılmıyordu** — 15 kat yavaş.
 
-## 3. Arayüz — GEÇTİ
+## 2.2 Arayüz — GEÇTİ
 
 **Toplayıcı içinde barındırılmış (`--api`), arşiv canlı yazılırken:** tüm
 endpoint'ler `HTTP 200` ve dolu JSON döndü.
@@ -214,6 +336,8 @@ endpoint'ler `HTTP 200` ve dolu JSON döndü.
  "last_book_ts":"2026-09-10T22:33:07.560766Z",
  "last_trade_ts":"2026-09-10T22:30:00.521000Z"}
 ```
+
+(Yanıt o gün `collector` alanını taşımıyordu; bugünkü hali §1.1'de.)
 
 `/api/book/<token>` canlı olarak **48 bid / 47 ask** döndürdü.
 
@@ -233,16 +357,20 @@ brief'teki imza **çalıştı**, beş endpoint de `HTTP 200`:
 
 Tarayıcı ekran görüntüsü alınmadı; endpoint çıktıları kanıt olarak kullanıldı.
 
-**Test suite:** `pytest -q` -> **204 passed**, 2 uyarı (üçüncü parti
-deprecation), 18,39 s.
+**Test suite (o gün):** `pytest -q` -> **204 passed**, 2 uyarı (üçüncü parti
+deprecation), 18,39 s. **Bugün: 243 passed.**
 
 ---
 
-# Beklenenden farklı çıkanlar
+# 3. Beklenenden farklı çıkanlar
 
 ## Bulgu 1
 
 ### Defter örnekleme kadansı 1 Hz değil, 0,065 Hz — kök neden `executemany`
+
+> **DURUM: ÇÖZÜLDÜ** (`3f36677`). Yazma yolu pyarrow `INSERT..SELECT`'e
+> taşındı; bugün ölçülen kadans 1,003 Hz. Aşağıdaki sayılar düzeltme öncesine
+> aittir ve değişikliğin gerekçesidir.
 
 **Belirti:** 246,7 saniyede 1 Hz'de ~247 örnekleme anı olmalıydı; 17 oldu.
 
@@ -261,7 +389,7 @@ ulaşılabilen kadans: 0.065 Hz
 ```
 
 Canlı arşivde ölçülen 0,069 Hz ile çevrimdışı ölçülen 0,065 Hz **birbirini
-doğruluyor**. Kadans döngüsü çalışıyor; tek bir turu bitiremiyor.
+doğruluyor**. Kadans döngüsü çalışıyordu; tek bir turu bitiremiyordu.
 
 **Yavaşlık nerede?** Disk değil, OneDrive değil, antivirüs değil:
 
@@ -275,30 +403,28 @@ C)  PROJE dizini (OneDrive) executemany           15.609s (      215 satır/s)
 
 Aynı dosyaya `INSERT..SELECT` **saniyede 1,17 milyon satır** yazıyor;
 `executemany` **saniyede 218 satır**. Fark 5000 kat ve tamamen DuckDB'nin
-**parametre bağlama** yolunda. `polybot/store/writer.py::flush()` tam olarak
-bu yolu kullanıyor:
+**parametre bağlama** yolunda. O günkü `flush()` tam olarak bu yolu
+kullanıyordu:
 
 ```python
 self._con.executemany("INSERT INTO books VALUES (?,?,?,?,?,?)", self._books)
 ```
 
-`writer.py`'deki tasarım yorumu "1 Hz'de ~50 token x ~100 seviye = ~5.000
-satır/sn" diyor. Ölçülen kapasite **218 satır/sn** — varsayım ~23 kat
-iyimser çıkmış.
+O günkü tasarım yorumu "1 Hz'de ~50 token x ~100 seviye = ~5.000 satır/sn"
+diyordu. Ölçülen kapasite **218 satır/sn** — varsayım ~23 kat iyimser çıkmış.
 
-**Çözüm mevcut ve ucuz.** Aynı 3 360 satır, temiz bağlantıda:
+**Çözüm ölçülerek seçildi.** Aynı 3 360 satır, temiz bağlantıda:
 
 | yol | süre | hız |
 |---|---|---|
-| `executemany` (mevcut) | 15,724 s | 214 satır/s |
+| `executemany` (o günkü) | 15,724 s | 214 satır/s |
 | tek `INSERT`, çok satırlı `VALUES` | 7,840 s | 429 satır/s |
 | **`pyarrow` register + `INSERT..SELECT`** | **0,143 s** | **23 485 satır/s** |
 
 pyarrow yolu **110 kat** hızlı ve `pyarrow>=18` zaten `pyproject.toml`'da
-bağımlılık olarak duruyor. (Bu bir öneridir; bu görevde **kod
-değiştirilmemiştir**.)
+bağımlılık olarak duruyordu; `3f36677` bu yolu uyguladı.
 
-**Ölçek notu:** arıza market sayısıyla büyüyor. 8 token'da tur ~560 satır
+**Ölçek notu:** arıza market sayısıyla büyüyordu. 8 token'da tur ~560 satır
 (~2,6 sn, yine 1 sn bütçesinin üstünde); yapılandırmadaki 48 token'da 15 kat
 aşım.
 
@@ -306,9 +432,13 @@ aşım.
 
 ### Yazma yolu olay döngüsünde koştuğu için tüm süreci durduruyor
 
+> **DURUM: ÇÖZÜLDÜ** (`3f36677`). `Archive.flush()` artık
+> `asyncio.to_thread` ile ayrı bir iş parçacığında koşuyor ve otomatik flush
+> sıcak yoldan kaldırıldı (`flush_every=0`).
+
 `sample_books_once()` ve `Archive.flush()` senkron ve **asyncio olay
-döngüsünde** çalışıyor. Bulgu 1'deki 15,5 saniye, o süre boyunca **her şeyi**
-durduruyor. 180 saniyelik koşumda gözlenen sonuçlar:
+döngüsünde** çalışıyordu. Bulgu 1'deki 15,5 saniye, o süre boyunca **her şeyi**
+durduruyordu. 180 saniyelik koşumda gözlenen sonuçlar:
 
 - **`127.0.0.1`'e `httpx.ConnectTimeout`.** t=110 sn'deki endpoint yoklaması
   *localhost'a* bağlanamadı. Ağ değil; döngü bloke.
@@ -323,7 +453,7 @@ durduruyor. 180 saniyelik koşumda gözlenen sonuçlar:
   `ping_interval=20` + `ping_timeout=20` keepalive'ının döngü bloke olunca
   patlaması.
 
-**Bu bulgunun en tehlikeli yanı: loglar suçu ağa atıyor.** GoodbyeDPI koşum
+**Bu bulgunun en tehlikeli yanı: loglar suçu ağa atıyordu.** GoodbyeDPI koşum
 boyunca kesintisiz çalıştı ve doğrudan koşturulan `verify_live.py` aynı
 dakikalarda Gamma'dan 0,73 sn'de cevap aldı. "Bağlantı bozuldu" satırlarının
 hiçbiri gerçek bir ağ arızası değildi.
@@ -331,6 +461,11 @@ hiçbiri gerçek bir ağ arızası değildi.
 ## Bulgu 3
 
 ### Donmuş defterler arşive TAZE zaman damgasıyla yazıldı
+
+> **DURUM: ÇÖZÜLDÜ** (`3f36677`, `df49970` ve son turdaki tampon-sınırı
+> düzeltmesi). Defter yalnızca **içeriği** değiştiyse yazılır; `seq`'e
+> bakılmaz. Tampon sınırında satır düşerse dedup durumu sıfırlanır, yani
+> "düşürülmüş bir değişiklik" bir daha "defter değişmedi" diye okunamaz.
 
 `collector.py` docstring'inin "bayat veri arşive canlı veri diye girer - bu
 projede çöken bir süreçten daha kötüdür" diye uyardığı senaryo **gerçekleşti.**
@@ -350,24 +485,26 @@ Bulgu 2 yüzünden CLOB bağlantıları koparken defterler bellekte dondu, ama
 `seq` sabit 1789079401066 = **22:30:01 UTC**. Yani 22:32:51'de yazılan satır,
 22:30:01'deki defteri taşıyor ama `ts` alanı 22:32:51 diyor.
 
-**Arşivde ~24 000 satır bayat veri, taze zaman damgasıyla duruyor.**
+**O koşumun arşivinde ~24 000 satır bayat veri, taze zaman damgasıyla
+duruyor** ve bu satırlar hâlâ `data/polybot.duckdb` içinde (§1.3).
 
-**Tek kurtarıcı ayrıntı:** `seq` alanı gerçeği söylüyor. Faz 2 tüketicisi
-`ts - seq` farkına bakarak bayat satırları ayıklayabilir. Faz 2'ye giren her
-sorgu bunu yapmalı; `books` tablosu **olduğu gibi güvenilir değildir.**
+**Bu belgenin eski hali burada `ts - seq` ile ayıklama öneriyordu; o öneri
+GERİ ÇEKİLDİ** — neden yanlış olduğu §1.2'de. Düzeltme öncesi satırların
+çaresi arşivi silmektir.
 
 ## Bulgu 4
 
-### RTDS zaman damgası gecikmesi negatif — çözülmemiş
+### RTDS zaman damgası gecikmesi negatif — **HÂLÂ AÇIK**
 
 Bkz. [d) Kaynak kimliği](#d-kaynak-kimliği). -0,017 ile -0,286 saniye arası
 negatif gecikme ölçüldü. Yerel saat kayması mı sunucu ön-damgalaması mı
 olduğu **bu koşumla ayırt edilemedi**; NTP referansı gerekiyor. Faz 2'nin
-strike karşılaştırması için çözülmesi gerekir.
+strike karşılaştırması için çözülmesi gerekir. Bu faz veri topladığı için
+engelleyici değil.
 
 ## Bulgu 5
 
-### `price_change` zaman damgaları token başına monoton değil
+### `price_change` zaman damgaları token başına monoton değil — TASARIM GEREĞİ
 
 Toplayıcı koşumunda 234 uyarı satırının neredeyse tamamı
 `bayat guncelleme atildi`. Örnek:
@@ -376,8 +513,8 @@ Toplayıcı koşumunda 234 uyarı satırının neredeyse tamamı
 Bu, `OrderBook._accept_delta`'nın **tasarlandığı gibi çalıştığını** gösteriyor
 (`seq` alanı olmadığı için tek koruma bu). Ancak sıklık, CLOB zaman
 damgalarının normal işleyişte bile token başına monoton **olmadığını**
-söylüyor. Sayaçlar tek tokende 1000'i aştı. Faz 2'de sıralama bu alana
-güvenmemeli.
+söylüyor. Sayaçlar tek tokende 1000'i aştı. **Faz 2'de sıralama bu alana
+güvenmemeli** - `ts` kullanılmalı (§1.2).
 
 Ayrıca `snapshot esigi geri cekti` satırları da görüldü (ör.
 `1789079368081 -> 1789079363370`), yani `apply_snapshot`'ın eşiği geri çekme
@@ -385,50 +522,25 @@ yolu da canlıda gerçekten tetikleniyor.
 
 ## Bulgu 6
 
-### `tick_size_change` canlı olarak görülmedi
+### `tick_size_change` canlı olarak görülmedi — HÂLÂ DOĞRULANMADI
 
 60 saniyelik CLOB penceresinde hiç gelmedi. Kod bu tipi ele alıyor ve önceki
 yakalamalarda görüldüğü not edilmiş, ama **bu koşumda doğrulanamadı.**
 
 ---
 
-# Faz 2'ye devredilen işler
+# 4. Faz 2'ye devredilen işler
 
-| # | İş | Öncelik |
+| # | İş | Durum |
 |---|---|---|
-| 1 | `Archive.flush()`'ı `executemany`'den pyarrow `INSERT..SELECT`'e taşı (110x) | **Yüksek** |
-| 2 | Arşiv yazımını olay döngüsünden çıkar (`asyncio.to_thread` / ayrı yazıcı) | **Yüksek** |
-| 3 | Defterin gerçekten değiştiğini kontrol et; `seq` değişmediyse yazma | **Yüksek** |
-| 4 | Mevcut `books` satırlarını `ts - seq` ile bayat/taze diye ayıkla | **Yüksek** |
-| 5 | RTDS negatif gecikmesini NTP referansıyla çöz | Orta |
-| 6 | Kadans için regresyon testi (N token -> tur süresi bütçesi) | Orta |
-| 7 | `tick_size_change`'i canlı doğrula | Düşük |
+| 1 | `Archive.flush()`'ı pyarrow `INSERT..SELECT`'e taşı | **BİTTİ** (`3f36677`) |
+| 2 | Arşiv yazımını olay döngüsünden çıkar | **BİTTİ** (`3f36677`) |
+| 3 | Defterin gerçekten değiştiğini kontrol et, değişmediyse yazma | **BİTTİ** (`3f36677`, içerik karşılaştırması - `seq` değil) |
+| 4 | Mevcut `books` satırlarını bayat/taze diye ayıkla | **İPTAL** - `ts - seq` yöntemi yanlış (§1.2); doğrusu arşivi silmek (§1.3) |
+| 5 | RTDS negatif gecikmesini NTP referansıyla çöz | **AÇIK** (Orta) |
+| 6 | Kadans için regresyon testi (N token -> tur süresi bütçesi) | **AÇIK** (Orta) |
+| 7 | `tick_size_change`'i canlı doğrula | **AÇIK** (Düşük) |
+| 8 | Abonelik yenilemesinin ~10 saniyelik maliyetini kaldır (eskiyi durdurmadan yenisini aç, ya da `close_timeout`u kıs) | **AÇIK** (Orta, §1.1'de ölçüldü) |
 
-**1 ve 2 çözülmeden arşivlenen veri fiyatlama için kullanılamaz.** Şu anki
-haliyle `books` tablosu 15 saniyede bir örneklenmiş ve bir kısmı donmuş
-defter içeriyor; TWAP kalibrasyonu bu veriyle sessizce yanlış sonuç verir.
-
-
----
-
-# Arşivi okuyacaklar için: `books` tablosunda boşluk ne demek
-
-> Bu not, Bulgu 1/2/3 düzeltildikten sonra (commit `3f36677`) eklendi.
-
-`books` tablosunda bir token için **ardışık iki örnekleme anında satır
-olmaması "toplanmadı" değil, "defter değişmedi" demektir.** Toplayıcı defteri
-yalnızca içeriği (fiyat/boyut seviyeleri) en son arşivlenen görüntüden
-farklıysa yazar; bir boşluk boyunca geçerli defter, boşluktan önceki son
-satırdır.
-
-Yani:
-
-- "her saniye her token için satır olmalı" varsayan bir kapsama kontrolü
-  **yanlış sonuç verir**; okurken forward-fill gerekir.
-- Ölçülen etki: 150 saniyelik canlı koşumda 7 056 olası örneğin 3 169'u
-  yazıldı, 3 887'si (%55) değişmediği için atlandı.
-
-Bu, Bulgu 3'ün (donmuş defterin taze `ts` ile tekrar tekrar yazılması)
-düzeltmesidir. Kural `polybot/collector.py::Collector.sample_books_once`
-içinde, aynı uyarı `polybot/store/schema.py` ve `Archive.write_book`
-docstring'inde de duruyor.
+Arşivlenen veri artık fiyatlama için kullanılabilir durumda; tek şart, **§1.3
+gereği karışık dönemli mevcut dosyanın silinmiş olması.**

@@ -1,53 +1,130 @@
-# Pure Python Advanced Crypto Trading & Statistical Arbitrage System
+# polybot
 
-## 1. Mimari Felsefe ve Kısıtlamalar
-Bu proje, yüksek frekanslı veri akışını ve ağır makine öğrenimi modellerini tamamen Python ekosisteminde, yerel donanım üzerinde çalıştıracak şekilde tasarlanmıştır.
-* **Asenkron I/O:** Borsalarla olan tüm WebSocket ve REST API haberleşmeleri `asyncio` ve `aiohttp` kullanılarak non-blocking (bloke etmeyen) yapıda kurgulanmıştır.
-* **İşlemci İzolasyonu:** Piyasayı dinleme, sinyal üretme ve emir iletme süreçleri `multiprocessing` ile farklı CPU çekirdeklerine dağıtılarak Python'ın GIL (Global Interpreter Lock) darboğazı aşılmıştır.
-* **Donanım Optimizasyonu:** Model çıkarımları (inference) ve eğitim süreçleri CUDA üzerinden RTX 3060 GPU'suna devredilirken, 16GB RAM limitini korumak için veri akışı chunk (parçalı) mimarisiyle Redis üzerinden yönetilir.
+Polymarket'in 5 ve 15 dakikalık kripto **"Up or Down"** marketlerini
+arşivleyen toplayıcı. Emir defteri, fiyat akışı ve gerçekleşen işlemler
+boşluksuz biçimde yerel bir DuckDB dosyasına yazılır.
 
-## 2. Teknoloji Yığını (Tech Stack)
-* **Ağ & API:** `asyncio`, `websockets`, `aiohttp`, `ccxt` (pro/async versiyonu).
-* **Veri İçi Haberleşme (IPC):** `Redis` (Pub/Sub mimarisi ile modüller arası mikrosaniyelik veri aktarımı).
-* **Veri Analizi & ML:** `Pandas`, `NumPy`, `PyTorch` (CUDA-enabled).
-* **Veritabanı:** `MySQL` (XAMPP üzerinden yerel veri depolama).
+Amaç, bu marketleri **daha sonraki bir fazda** TWAP ile kapanan dijital
+opsiyonlar olarak fiyatlayabilmek için gereken veriyi biriktirmektir.
 
-## 3. Sistem Bileşenleri (Core Modules)
+## Bu fazın kapsamı
 
-### 3.1. Market Feed Handler (Veri Toplayıcı) - `Asyncio`
-Borsaların WebSocket kanallarına bağlanır. CPU'nun bir çekirdeğini tamamen bu işe ayırırız.
-* **L2 Order Book Stream:** Binance, OKX gibi borsalardan anlık emir defteri güncellemelerini alır.
-* **Veri Yayını:** Gelen JSON verilerini hızlıca parse edip doğrudan yerel Redis sunucusuna (Pub/Sub) fırlatır. Asla veriyi kendi içinde tutmaz, sadece ileticidir.
+**Yapar:**
 
-### 3.2. Arbitraj Motoru (Statistical Arbitrage) - `Multiprocessing`
-Fiziksel ping (gecikme) dezavantajını ekarte eden, zekaya dayalı arbitraj stratejileri yürütür:
-* **Funding Rate / Basis Arbitrage:** Sürekli vadeli işlem (Perp) ile Spot piyasa arasındaki fiyat farklarını ve fonlama oranlarını anlık tarar. Makas açıldığında risksiz delta-neutral (Örn: Spot al, Perp sat) pozisyonlar kurgular.
-* **Pairs Trading (İkili Ticaret):** Koinler arasındaki tarihsel korelasyonu (örn: BTC/ETH) takip eder. Korelasyon geçici olarak bozulduğunda istatistiksel dönüş (mean-reversion) bekleyerek işlem açar.
+- Gamma API'den açık 5/15dk market pencerelerini keşfeder (`markets`).
+- Polymarket RTDS'ten varlık fiyat tick'lerini arşivler (`prices`).
+- CLOB WebSocket'inden emir defterini bellekte tutar ve sabit **1 Hz**
+  kadansla arşivler (`books`), gerçekleşen işlemleri de yazar (`trades`).
+- İsteğe bağlı, salt okunur bir pano sunar (`--api`).
 
-### 3.3. Prediktif Alpha (ML/Trade) Motoru - `PyTorch + CUDA`
-Sistemin yönsel ticaret (directional trade) yapan zeka katmanıdır. Doğrudan RTX 3060 6GB VRAM limitlerine göre optimize edilmiştir:
-* **Model:** Zaman serisi tahmini için hafifletilmiş `LSTM` veya `Transformer` tabanlı ağlar. (VRAM'i taşırmamak için Batch Size değerleri düşük tutulur).
-* **Feature Engineering:** Redis'ten akan canlı verilerden anlık RSI, MACD, Order Book Imbalance (Emir Defteri Dengesizliği) gibi özellikleri hesaplar ve GPU'ya tensör (tensor) olarak besler.
-* **Sinyal Üretimi:** Model bir yükseliş veya düşüş öngördüğünde (threshold aşıldığında) eyleme geçilebilir bir AL/SAT sinyali üretir.
+**YAPMAZ - ve bilerek yapmaz:**
 
-### 3.4. Execution & Risk Manager (OEMS) - `Asyncio`
-Strateji ve Arbitraj motorlarından gelen sinyalleri toplayıp borsaya ileten nihai karargâhtır.
-* **Concurrency:** Emirleri borsaya gönderirken asenkron REST API veya WebSocket kullanır, böylece bot diğer işlemleri yaparken emrin sonucunu beklemez.
-* **Lokal Risk Kontrolü:** Maksimum açık pozisyon sayısı, günlük drawdown (düşüş) limiti ve donanımsal çökme ihtimaline karşı "Kill-Switch" (tüm pozisyonları acil kapatma) mekanizması içerir.
+- **Emir göndermez.** Kod tabanında emir gönderen, imzalayan ya da cüzdan
+  bağlayan hiçbir yol yoktur; bu fazda eklenmemelidir.
+- Sinyal üretmez, model eğitmez, backtest koşmaz, pozisyon/risk yönetmez.
+- Redis, MySQL, ccxt, PyTorch kullanmaz. (Projenin terk edilmiş ilk halinin
+  mimarisi `legacy/` altındadır; oradaki hiçbir modül `polybot` tarafından
+  import edilmez.)
 
-## 4. Donanım Kaynak Dağılımı (Hardware Utilization Plan)
-* **CPU (8 Çekirdek / 16 Thread):**
-  * Core 0-1: İşletim sistemi ve arka plan işlemleri.
-  * Core 2: WebSocket Feed Handler (Piyasayı dinleme).
-  * Core 3-4: Arbitraj Motoru hesaplamaları.
-  * Core 5-6: Veri ön işleme ve Redis yönetimi.
-  * Core 7: Order Execution (Emir iletimi ve risk yönetimi).
-* **RAM (16GB):** Redis in-memory cache için ~2GB ayrılır. Geri kalanı işletim sistemi, Python işlemleri ve anlık Pandas DataFrame'leri arasında dinamik paylaştırılır.
-* **GPU (RTX 3060 6GB):** PyTorch modellerinin canlı çıkarımı (inference) ve backtest sırasındaki model eğitimi için tam kapasite rezerve edilir.
+## Kurulum
 
-## 5. Başlangıç Adımları
-1. **Ortam Kurulumu:** Python 3.11+, Redis Server, CUDA Toolkit ve PyTorch kurulumu.
-2. **Faz 1:** `asyncio` ve `websockets` kullanarak Binance Testnet L2 veri akışını Redis'e yazan scriptin kodlanması.
-3. **Faz 2:** Redis'ten veriyi okuyup istatistiksel arbitraj hesaplayan fonksiyonların yazılması.
-4. **Faz 3:** Toplanan verilerle PyTorch üzerinden model eğitimi.
-5. **Faz 4:** Emir iletimi ve canlı test.
+Python 3.13+ ve proje venv'i:
+
+```bash
+python -m venv .venv
+./.venv/Scripts/python.exe -m pip install -e ".[dev]"
+```
+
+## Ön koşul: GoodbyeDPI
+
+Türkiye'den Polymarket'e erişim SNI tabanlı DPI ile engelli; GoodbyeDPI
+çalışmadan bu makineden **hiçbir istek ulaşmaz** (toplayıcı çalışıyor
+görünür ama arşiv boş kalır).
+
+- Kullanılan mod **`-2`**: ölçümde %100 başarılı. `-1`, `-3`, `-6` da %100
+  ölçüldüğü için izin listesindedir. **`-5` kullanılmaz** (%58 başarı,
+  `INVALID_SESSION_ID`), `-4` ve `-9` tamamen başarısızdır.
+- Toplayıcı açılışta `tools/goodbyedpi/x86_64/goodbyedpi.exe`'yi kendisi
+  başlatmayı dener, ama WinDivert sürücüsü yönetici yetkisi ister: ekranda
+  bir **UAC istemi** belirir ve cevaplanmadan bağlantı açılmaz. Zaten çalışan
+  bir örnek varsa yenisi başlatılmaz.
+- Çalışıp çalışmadığı: `Get-Process goodbyedpi`.
+
+## Çalıştırma
+
+```bash
+# yalnızca toplayıcı
+./.venv/Scripts/python.exe -m polybot.collector
+
+# toplayıcı + salt okunur pano (http://127.0.0.1:8000)
+./.venv/Scripts/python.exe -m polybot.collector --api
+```
+
+Kapatmak için Ctrl+C: tamponda bekleyen satırlar diske yazılır. UAC istemi
+ekranda duruyorsa kapanış bir süre asılabilir (bkz. kapanış logu).
+
+Ortam değişkenleri: `POLYBOT_DATA_DIR` (varsayılan `data`), `POLYBOT_API`,
+`POLYBOT_API_HOST`, `POLYBOT_API_PORT`. Bozuk bir port değeri toplayıcıyı
+öldürmez; uyarı basılıp varsayılana düşülür.
+
+### Pano
+
+Pano toplayıcı **sürecinin içinde** barınır (`--api`): DuckDB dosya kilidi
+süreç dışı ve tekelcidir, canlı arşivi okumanın başka yolu yoktur.
+Toplayıcı kapalıyken boşta duran arşiv ayrı bir süreçten de okunabilir:
+
+```bash
+./.venv/Scripts/python.exe -m uvicorn polybot.api.server:app_factory --factory
+```
+
+Arayüz kaynağı `web/` altındadır (`npm run dev` / `npm run build`).
+Panodaki bütün saatler **UTC**'dir.
+
+## Arşiv
+
+Dosya: **`data/polybot.duckdb`** (git'e girmez). Tablolar: `markets`,
+`prices`, `books`, `trades`, `resolutions`.
+
+Bu arşivi okuyacaklar için iki kritik nokta:
+
+1. **`books` tablosundaki boşluk "toplanmadı" değil, "defter değişmedi"
+   demektir.** Toplayıcı defteri yalnızca içeriği (fiyat/boyut seviyeleri)
+   en son arşivlenen görüntüden farklıysa yazar; bir boşluk boyunca geçerli
+   defter, boşluktan önceki son satırdır. Okurken forward-fill gerekir.
+2. **`seq` bizim sayacımız değil**, kaynağın (CLOB) kendi milisaniye zaman
+   damgasıdır ve token başına monoton olmayabilir. Sıralama için `ts`
+   kullanın.
+
+> **Mevcut `data/polybot.duckdb` dosyası KARIŞIK DÖNEMLİDİR.** İçinde
+> düzeltmelerden önce yazılmış ~24.000 satır (donmuş defterler, taze zaman
+> damgasıyla) ile düzeltme sonrası satırlar bir arada duruyor ve ikisini
+> birbirinden ayırmanın güvenilir bir yolu yok. **Gerçek toplamaya
+> başlamadan önce bu dosya silinmelidir**; toplayıcı yeni ve boş bir arşiv
+> yaratır.
+
+## Testler
+
+```bash
+./.venv/Scripts/python.exe -m pytest -q
+```
+
+Ağ kullanılmaz. Canlı doğrulama ayrı ve **elle** koşturulur (GoodbyeDPI
+gerektirir):
+
+```bash
+./.venv/Scripts/python.exe scripts/verify_live.py --seconds 60
+./.venv/Scripts/python.exe scripts/verify_live.py --archive   # toplayıcı KAPALIYKEN
+```
+
+Son canlı koşumun ölçümleri: `docs/LIVE_VERIFICATION.md`.
+
+## Dizin düzeni
+
+```
+polybot/      toplayıcı (feed/, store/, net/, api/, core/)
+web/          salt okunur pano (React + Vite)
+scripts/      elle koşturulan canlı doğrulama
+docs/         spec, plan, canlı doğrulama ölçümleri
+tests/        pytest (ağsız)
+legacy/       projenin terk edilmiş ilk hali - hiçbir yerden import edilmez
+```
