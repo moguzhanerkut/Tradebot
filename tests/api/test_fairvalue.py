@@ -152,15 +152,25 @@ def test_sparse_window_is_a_named_skip_not_a_gap(tmp_path):
 
 
 def test_unknown_market_is_a_404_not_an_empty_series(client):
-    """Bos bir seri "bu markette hicbir sey olmadi" gibi okunurdu."""
+    """Bos bir seri "bu markette hicbir sey olmadi" gibi okunurdu.
+
+    `detail` metnine de bakiliyor: yalnizca 404'e bakan bir test, ROTA
+    TAMAMEN SILINDIGINDE de gecerdi - yani endpoint'in yoklugunu
+    "dogru davranis" diye onaylardi."""
     r = _get(client, market_id="yok")
     assert r.status_code == 404
+    assert r.json()["detail"] == "market yok: yok"
 
 
 def test_market_id_is_bound_as_a_parameter(client):
-    """Enjeksiyon denemesi veri getirmez; SQL metnine gomulmez."""
+    """Enjeksiyon denemesi veri getirmez; SQL metnine gomulmez.
+
+    f-string ile gomulseydi `OR '1'='1` butun marketleri esleyip 200 ya
+    da 409 dondururdu. `detail` yine sinaniyor: rota silinseydi bu test
+    de sessizce gecerdi."""
     r = _get(client, market_id="m1' OR '1'='1")
     assert r.status_code == 404
+    assert r.json()["detail"] == "market yok: m1' OR '1'='1"
 
 
 def test_convention_must_be_stated(client):
@@ -421,3 +431,116 @@ def test_a_market_that_has_not_opened_yet_still_names_its_reason(tmp_path):
     a.close()
     assert body["model_skipped"] == {"before_open": 8}
     assert all(p["model_skipped"] == "before_open" for p in body["points"])
+
+
+# ------------------------------------- asagi token MODELIN EKSENINE cevrilir
+
+UP_BID, UP_ASK = 0.60, 0.64          # yukari token kotasyonu
+DOWN_BID, DOWN_ASK = 0.36, 0.40      # ayni piyasanin asagi tarafi (1 - ust)
+
+
+@pytest.fixture
+def two_sided(tmp_path):
+    """Iki tarafi da kotasyonlu, TUTARLI fiyatlanmis bir market:
+    asagi tarafin ortasi (0.38) tam olarak 1 - yukarinin ortasidir (0.62)."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    _books(a, -TWAP_S, HORIZON_S, token="tok_up", bid=UP_BID, ask=UP_ASK)
+    _books(a, -TWAP_S, HORIZON_S, token="tok_down", bid=DOWN_BID, ask=DOWN_ASK)
+    a.flush()
+    yield a
+    a.close()
+
+
+def test_the_implied_probability_does_not_depend_on_which_token_you_read(
+        two_sided):
+    """Model YALNIZCA P(yukari) uretiyor. Asagi token'in kotasyonu ham
+    haliyle onun yaninda dururdu ve `prob_up - mid_down` OLMAYAN bir
+    avantaj bildirirdi - tam da bu projenin olcmek icin var oldugu sayinin
+    yerinde, hem de bir sorgu parametresiyle uydurulmus olarak."""
+    client = TestClient(create_app(two_sided))
+    up = _get(client, side="up", points=20).json()
+    down = _get(client, side="down", points=20).json()
+
+    assert up["quote_basis"] == "token_up"
+    assert down["quote_basis"] == "1 - token_down"
+    assert down["token_id"] == "tok_down"
+
+    for a, b in zip(up["points"], down["points"], strict=True):
+        assert a["ts"] == b["ts"]
+        # Ayni piyasa, ayni an: ima edilen P(yukari) tek bir sayidir.
+        assert b["mid"] == pytest.approx(a["mid"])
+        assert b["bid"] == pytest.approx(a["bid"])
+        assert b["ask"] == pytest.approx(a["ask"])
+        if a["gap"] is None:
+            assert b["gap"] is None
+        else:
+            assert b["gap"] == pytest.approx(a["gap"])
+
+
+def test_the_down_book_is_never_compared_uncomplemented(two_sided):
+    """Ham asagi ortasi (0.38) `prob_up`in yaninda DURMAZ. Cevrim
+    yapilmasaydi bu iki sayi 0.24 puan ayrisirdi."""
+    client = TestClient(create_app(two_sided))
+    body = _get(client, side="down", points=20).json()
+    raw_mid = (DOWN_BID + DOWN_ASK) / 2.0            # 0.38 - modelin ekseninde DEGIL
+    quoted = [p for p in body["points"] if p["mid"] is not None]
+    assert quoted
+    assert all(p["mid"] == pytest.approx(1.0 - raw_mid) for p in quoted)
+    assert all(p["mid"] != pytest.approx(raw_mid) for p in quoted)
+    # Alis/satis da yer degistirir: asagiyi 0.40'tan SATABILMEK,
+    # yukariyi 0.60'tan ALABILMEK demektir.
+    assert all(p["bid"] == pytest.approx(1.0 - DOWN_ASK) for p in quoted)
+    assert all(p["ask"] == pytest.approx(1.0 - DOWN_BID) for p in quoted)
+    for p in quoted:
+        if p["prob_up"] is not None:
+            assert p["gap"] == pytest.approx(p["prob_up"] - p["mid"])
+
+
+# ------------------------------------------------- izgara ve sebep sizintisi
+
+def test_the_grid_never_samples_faster_than_once_per_second(tmp_path):
+    """Grafik saniye cozunurlugunde calisiyor: ayni saniyeye dusen iki
+    nokta orada BIRLESIR ve biri atlanmis digeri fiyatlanmissa atlama
+    sessizce kaybolurdu."""
+    now = utc_now()
+    start = now + timedelta(seconds=20)
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(Market("m3", "btc-updown-15m-dar", "btc", HORIZON_S, start,
+                          start + timedelta(seconds=HORIZON_S), TWAP_S,
+                          "u3", "d3", TWAP_S, "chainlink"))
+    a.flush()
+    body = _get(TestClient(create_app(a)), market_id="m3", points=60).json()
+    a.close()
+    stamps = [p["ts"] for p in body["points"]]
+    # Izgara ~40 saniye; 60 nokta istendi ama saniye basina birden fazla
+    # ornek uretilmedi.
+    assert len(stamps) <= 41
+    seconds = {s[:19] for s in stamps}
+    assert len(seconds) == len(stamps)
+
+
+def test_the_endpoint_does_not_leak_skip_reasons_to_other_listeners(client):
+    """`calibration`in kendi sebep yakalayicisi AYNI logger'a takiliyor ve
+    is parcacigina BAKMIYOR. Bu endpoint'in uretttigi bir sebep oraya
+    sizsaydi, es zamanli bir kalibrasyon olcumunun `excluded` sayacina
+    duserdi: iki bambaska ariza tek satirda toplanir ve AYRIM kaybolur."""
+    import logging
+
+    seen = []
+
+    class Listener(logging.Handler):
+        def emit(self, record):
+            seen.append(str(record.msg))
+
+    listener = Listener(level=logging.WARNING)
+    fv_log = logging.getLogger("polybot.pricing.fair_value")
+    fv_log.addHandler(listener)
+    try:
+        body = _get(client, points=20).json()
+    finally:
+        fv_log.removeHandler(listener)
+
+    assert body["model_skipped"], "bu istek en az bir an atlamali"
+    assert not [m for m in seen if m.startswith("fair value uretilmedi")]

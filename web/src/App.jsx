@@ -314,11 +314,19 @@ export default function App() {
                   </Region>
 
                   <div className="min-w-0">
-                    <FairValue
-                      market={market}
-                      convention={convention}
-                      onConvention={setConvention}
-                    />
+                    {/* KENDI siniri: fair value grafigi tek canvas
+                        kutuphanesine dayanan tek bolge, ve bir cizim
+                        hatasi paylasilan sinira dusseydi emir defteri,
+                        fiyat serisi ve islemler de birlikte kaybolurdu -
+                        yani cizilemeyen bir panel yuzunden CALISAN uc
+                        panel kararirdi. */}
+                    <Boundary key={`fv-${market.slug}-${convention}`}>
+                      <FairValue
+                        market={market}
+                        convention={convention}
+                        onConvention={setConvention}
+                      />
+                    </Boundary>
 
                     <Region
                       title={`${market.asset.toUpperCase()} fiyatı`}

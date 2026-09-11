@@ -20,13 +20,24 @@ const SKIP_BAND = "rgba(232,163,61,0.13)";
 const SKIP_SCALE = "skip";
 const GAP_SCALE = "gap";
 
-/** Ayni saniyeye dusen noktalar tek anahtar altinda toplanir (son kazanir);
- *  kutuphane tekrar eden zamanda "duplicate time" atar. */
+/**
+ * Ayni saniyeye dusen noktalar tek anahtar altinda toplanir; kutuphane
+ * tekrar eden zamanda "duplicate time" atar.
+ *
+ * CAKISMADA ATLANAN AN KAZANIR. Sunucu artik saniyede birden fazla
+ * ornek uretmiyor (izgara `int(span_s) + 1` ile sinirli), yani bu dal
+ * normalde hic calismaz. Yine de "son kazanir" birakilmadi: fiyatlanmis
+ * bir komsu, atlanmis bir ani sessizce yutabilirdi - ve bu dosyada
+ * kaybolan sey tam olarak grafigin gostermek icin var oldugu sey olurdu.
+ */
 function bySecond(points) {
   const m = new Map();
   for (const p of points ?? []) {
     const t = Math.floor(new Date(p.ts).getTime() / 1000);
-    if (Number.isFinite(t)) m.set(t, p);
+    if (!Number.isFinite(t)) continue;
+    const held = m.get(t);
+    if (held && held.model_skipped && !p.model_skipped) continue;
+    m.set(t, p);
   }
   return [...m.entries()].sort((a, b) => a[0] - b[0]);
 }

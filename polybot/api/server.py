@@ -82,14 +82,14 @@ _SKIP_PREFIX = "fair value uretilmedi"
 # ve sessizce bir baska sebebin uzerine yazilmamali.
 _UNNAMED_SKIP = str(ExcludeReason.NO_FAIR_VALUE)
 
-# Sebep yakalayan hesaplar SIRAYLA kosar. `fair_value` sebebini KURESEL
-# bir logger'a yaziyor; `calibration.observations_for` de kendi
-# yakalayicisini ayni logger'a takiyor ve o yakalayici is parcacigina
-# BAKMAZ. Iki endpoint ayni anda kosarsa bir marketin sebebi otekinin
-# sayacina duser - iki ayri ariza tek satirda toplanir, toplamlar dogru
-# kalir, AYRIM kaybolur. Bu projenin imza defekti tam olarak budur.
-# Iki endpoint de saniyede bir cagrilmiyor; sira maliyeti yok.
-_REASON_LOCK = threading.Lock()
+# YALNIZCA kalibrasyon olcumleri sirayla kosar. `calibration`in kendi
+# sebep yakalayicisi is parcacigina bakmiyor, yani iki es zamanli olcum
+# birbirinin sebebini sayardi. Fair value bu kilidi ALMAZ: o yol kendi
+# kayitlarini `_ReasonCapture` ile kaynaginda durduruyor, ve kilidi
+# paylassaydi 5 saniyelik her yoklama, butun arsivi tarayan bir olcumun
+# arkasinda kuyruga girerdi - pano donmus gorunurken toplayici gayet
+# saglikli olurdu.
+_CALIBRATION_LOCK = threading.Lock()
 
 
 def _iso(value):
@@ -101,27 +101,66 @@ def _iso(value):
     return value.isoformat().replace("+00:00", "Z")
 
 
-class _ReasonCapture(logging.Handler):
+class _ReasonCapture(logging.Filter):
     """`fair_value`'nun `reason=` etiketini bu is parcacigindan yakalar.
 
-    IS PARCACIGI SUZGECI ZORUNLU. Endpoint'ler senkron `def`, yani her
-    istek havuzda AYRI bir is parcacigindadir; suzgec olmasa iki es
-    zamanli istek birbirinin sebebini okurdu ve bir marketin
-    "sparse_window"u otekinin grafiginde gorunurdu.
+    HANDLER DEGIL FILTRE, VE BU FARK ONEMLI. Logger'a takilan bir filtre
+    `callHandlers`tan ONCE kosar ve `False` dondurerek kaydi BUTUN
+    handler'lardan geri cevirebilir. Ikisi birden gerekiyordu:
+
+    1. IS PARCACIGI SUZGECI - endpoint'ler senkron `def`, yani her istek
+       havuzda AYRI bir is parcacigindadir. Suzgec olmasa iki es zamanli
+       istek birbirinin sebebini okurdu ve bir marketin "sparse_window"u
+       otekinin grafiginde gorunurdu.
+    2. KENDI KAYITLARINI GERI CEVIRMEK - `calibration.observations_for`
+       kendi yakalayicisini AYNI logger'a takiyor ve o yakalayici is
+       parcacigina BAKMIYOR. Bu endpoint'in urettigi bir "sparse_window",
+       es zamanli kosan bir kalibrasyon olcumunun `excluded` sayacina
+       duserdi: iki bambaska ariza tek satirda toplanir, toplamlar dogru
+       kalir, AYRIM kaybolur. Kaydi burada durdurmak bu sizintiyi
+       kaynaginda keser - ve kilit gerekmez.
+
+       ALTERNATIF DAHA TEMIZDI ama baska bir ajanin dosyasinda:
+       `calibration._FairValueReasons` da `record.thread` suzgecini
+       kullansaydi kimsenin kimseden bir sey calmasi mumkun olmazdi.
+       Bkz. rapor.
+
+    Kaydin bastirilmasi ayrica istenen bir sey: pano bu endpoint'i 5
+    saniyede bir cagiriyor ve her cagri 60 ani fiyatliyor; atlanan her an
+    icin bir WARNING satiri, toplayicinin gunlugunu bogardi. `calibration`
+    ayni sebeple `propagate`i kapatiyor.
     """
 
     def __init__(self) -> None:
-        super().__init__(level=logging.WARNING)
+        super().__init__()
         self._thread = threading.get_ident()
+        self._log = logging.getLogger("polybot.pricing.fair_value")
+        self._previous_level: int | None = None
         self.reason: str | None = None
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def __enter__(self) -> "_ReasonCapture":
+        # Kuresel log ayarindan bagimsiz: kok logger ERROR'a alinmissa
+        # `_skip` kaydi HIC olusmaz ve her atlama tek bir adsiz kovaya
+        # duserdi - gurultuyu kismak icin yazilmis bir satir, sebepleri
+        # yok ederdi. Seviye YALNIZCA gerekiyorsa oynaniyor: gereksiz bir
+        # yazma, es zamanli istekler arasinda eski degeri geri koyabilirdi.
+        if self._log.getEffectiveLevel() > logging.WARNING:
+            self._previous_level = self._log.level
+            self._log.setLevel(logging.WARNING)
+        self._log.addFilter(self)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._log.removeFilter(self)
+        if self._previous_level is not None:
+            self._log.setLevel(self._previous_level)
+
+    def filter(self, record: logging.LogRecord) -> bool:
         if record.thread != self._thread:
-            return
-        if not str(record.msg).startswith(_SKIP_PREFIX):
-            return
-        if record.args:
+            return True
+        if str(record.msg).startswith(_SKIP_PREFIX) and record.args:
             self.reason = str(record.args[0])
+        return False
 
     def take(self) -> str | None:
         reason, self.reason = self.reason, None
@@ -202,6 +241,27 @@ def _top_at(stamps, snapshots, first_ts, at: datetime, staleness_s: float):
     if not (0.0 < bid < 1.0 and 0.0 < ask < 1.0) or ask <= bid:
         return None, age_s, str(ExcludeReason.BAD_BOOK_PRICE)
     return (bid, ask), age_s, None
+
+
+def _implied_prob_up(top: tuple[float, float], side: str) -> tuple[float, float]:
+    """Defter ustunu MODELIN EKSENINE, yani ima edilen P(yukari)'ya cevirir.
+
+    MODEL YALNIZCA P(YUKARI) URETIYOR. Asagi token'in kotasyonu ham
+    haliyle o sayinin yaninda duramaz: adil fiyatlanmis bir markette
+    P(up)=0.60 iken asagi tarafin ortasi 0.40'tir ve `0.60 - 0.40`
+    OLMAYAN yirmi puanlik bir avantaj bildirir - hem de tam olarak bu
+    projenin olcmek icin var oldugu sayinin yerinde. Sorgu parametresiyle
+    uydurulabilen bir "iddia", hic iddia olmamasindan kotudur.
+
+    Cevrim ALIS ILE SATISI YER DEGISTIRIR: asagi token'i 0.40'tan
+    SATABILMEK, yukarinin 0.60'tan ALINABILMESI demektir. Sadece ortayi
+    tumlemek, bir satiri kendi icinde tutarsiz birakirdi (orta yukari
+    olceginde, uclar asagi olceginde).
+    """
+    bid, ask = top
+    if side == "up":
+        return bid, ask
+    return 1.0 - ask, 1.0 - bid
 
 
 def create_app(archive, status=None, *,
@@ -403,6 +463,12 @@ def create_app(archive, status=None, *,
             # asarsa fiyat URETILMEZ. Arayuz "kil payi gecmis" bir
             # noktayi ancak esigi gorurse boyle gosterebilir.
             "gap_limit_s": window_s * DEFAULT_MAX_OBSERVED_GAP_RATIO,
+            # `bid`/`ask`/`mid` HANGI OLCEKTE: model P(yukari) uretiyor ve
+            # asagi token'in kotasyonu o eksene `1 - fiyat` ile cevriliyor
+            # (bkz. `_implied_prob_up`). Cevrimin yapildigi yanitta
+            # YAZILI olmasi sart - okuyan, ham defteri gordugunu saniyorsa
+            # ayni sayiyi iki kez sayar.
+            "quote_basis": "token_up" if side == "up" else "1 - token_down",
         }
         if grid_end <= grid_start:
             # Aralik daha strike penceresine bile girmemis. Bos bir seri
@@ -411,7 +477,14 @@ def create_app(archive, status=None, *,
                     "quoted": 0, "model_skipped": {}, "market_skipped": {},
                     "detail": "aralik henuz acilmadi"}
 
-        grid = _grid(grid_start, grid_end, points)
+        # SANIYEDEN SIK ORNEKLEME YOK. Grafik saniye cozunurlugunde
+        # calisiyor ve ayni saniyeye dusen iki nokta orada BIRLESIR; birinin
+        # atlanmis otekinin fiyatlanmis oldugu bir cift, sessizce tek bir
+        # noktaya inerdi. Izgara kisa oldugunda (henuz acilmamis market)
+        # nokta sayisi bu yuzden asagi cekilir - seride gorunmeyen bir
+        # ornek uretmektense az ornek uretmek dogru.
+        span_s = (grid_end - grid_start).total_seconds()
+        grid = _grid(grid_start, grid_end, min(points, int(span_s) + 1))
         try:
             stamps, snapshots, first_book_ts = _book_series(
                 archive, token_id,
@@ -424,102 +497,94 @@ def create_app(archive, status=None, *,
         model_skipped: dict[str, int] = {}
         market_skipped: dict[str, int] = {}
         out: list[dict] = []
-        capture = _ReasonCapture()
-        fv_log = logging.getLogger("polybot.pricing.fair_value")
-        with _REASON_LOCK:
-            previous_level = fv_log.level
-            # Kuresel log ayarindan bagimsiz: kok logger ERROR'a alinmissa
-            # `_skip` kaydi HIC olusmaz ve her atlama tek bir adsiz kovaya
-            # duserdi - gurultuyu kismak icin yazilmis bir satir, sebepleri
-            # yok ederdi.
-            fv_log.setLevel(logging.WARNING)
-            fv_log.addHandler(capture)
+        with _ReasonCapture() as capture:
+            # YAKALAYICI `load_inputs`TAN ONCE TAKILI. O da kendi
+            # sebebini logluyor (`before_open`, `bad_window`) ve donguden
+            # once kosuyor; sonradan takilsaydi sebebin BILINDIGI durumda
+            # butun noktalar adsiz bir "atlandi"ya duserdi.
+            #
+            # TICK'LER TEK SORGUDA. `vol_lookback_s` burada izgara suresi
+            # kadar GENISLETILIYOR: `load_inputs` alt siniri `at`e gore
+            # kurar ve izgaranin ILK noktasinin vol penceresi son noktanin
+            # penceresinden tam o kadar geride baslar. Genisletme yalnizca
+            # SORGUNUN alt sinirini etkiler; hesap asagida gercek
+            # `vol_lookback_s` ile yapilir. (Bakis-ilerisi yok: ust sinir
+            # yine `at`, ve `fair_value_from_inputs` strike disindaki her
+            # dali `t.ts <= at` ile suzuyor.)
             try:
-                # YAKALAYICI `load_inputs`TAN ONCE TAKILI. O da kendi
-                # sebebini logluyor (`before_open`, `bad_window`) ve donguden
-                # once kosuyor; sonradan takilsaydi sebebin BILINDIGI durumda
-                # butun noktalar adsiz bir "atlandi"ya duserdi.
-                #
-                # TICK'LER TEK SORGUDA. `vol_lookback_s` burada izgara suresi
-                # kadar GENISLETILIYOR: `load_inputs` alt siniri `at`e gore
-                # kurar ve izgaranin ILK noktasinin vol penceresi son noktanin
-                # penceresinden tam o kadar geride baslar. Genisletme yalnizca
-                # SORGUNUN alt sinirini etkiler; hesap asagida gercek
-                # `vol_lookback_s` ile yapilir. (Bakis-ilerisi yok: ust sinir
-                # yine `at`, ve `fair_value_from_inputs` strike disindaki her
-                # dali `t.ts <= at` ile suzuyor.)
-                span_s = (grid_end - grid_start).total_seconds()
-                try:
-                    inputs = load_inputs(
-                        archive, market, grid_end, convention,
-                        vol_lookback_s=DEFAULT_VOL_LOOKBACK_S + span_s)
-                except ArchiveUnavailable as exc:
-                    raise HTTPException(503, detail=str(exc)) from exc
-                load_reason = None if inputs is not None else (
-                    capture.take() or _UNNAMED_SKIP)
+                inputs = load_inputs(
+                    archive, market, grid_end, convention,
+                    vol_lookback_s=DEFAULT_VOL_LOOKBACK_S + span_s)
+            except ArchiveUnavailable as exc:
+                raise HTTPException(503, detail=str(exc)) from exc
+            load_reason = None if inputs is not None else (
+                capture.take() or _UNNAMED_SKIP)
 
-                for at in grid:
-                    capture.take()
-                    fair = None
-                    if inputs is not None:
-                        fair = fair_value_from_inputs(
-                            replace(inputs, at=at,
-                                    vol_lookback_s=DEFAULT_VOL_LOOKBACK_S),
-                            vol_model)
-                    if fair is not None:
-                        reason = None
-                    elif inputs is None:
-                        # Girdi HIC toplanamadi: sebep market duzeyinde ve
-                        # her nokta icin ayni. Noktalari adsiz birakmak,
-                        # bilinen tek sebebi silmek olurdu.
-                        reason = load_reason
-                    else:
-                        reason = capture.take() or _UNNAMED_SKIP
-                    top, age_s, book_reason = _top_at(
-                        stamps, snapshots, first_book_ts, at,
-                        DEFAULT_MAX_BOOK_STALENESS_S)
-                    if reason:
-                        model_skipped[reason] = model_skipped.get(reason, 0) + 1
-                    if book_reason:
-                        market_skipped[book_reason] = (
-                            market_skipped.get(book_reason, 0) + 1)
-                    mid = None if top is None else (top[0] + top[1]) / 2.0
-                    out.append({
-                        "ts": _iso(at),
-                        "prob_up": None if fair is None else fair.prob_up,
-                        "model_skipped": reason,
-                        "sigma": None if fair is None else fair.sigma,
-                        "spot": None if fair is None else fair.spot,
-                        "strike": None if fair is None else fair.strike,
-                        "window_progress":
-                            None if fair is None else fair.window_progress,
-                        # KAPSAMA. Pencere acilmadiysa ikisi de None -
-                        # "uygulanamaz", "sifir kapsama" DEGIL: 0 bir
-                        # bosluk mukemmel kapsama gibi okunurdu.
-                        "observed_ticks":
-                            None if fair is None else fair.observed_ticks,
-                        "observed_max_gap_s":
-                            None if fair is None else fair.observed_max_gap_s,
-                        "observed_span_s": (
-                            None if fair is None or fair.observed_ticks is None
-                            else (min(at, market.range_end)
-                                  - (market.range_end
-                                     - timedelta(seconds=window_s))
-                                  ).total_seconds()),
-                        "bid": None if top is None else top[0],
-                        "ask": None if top is None else top[1],
-                        "mid": mid,
-                        "book_age_s": age_s,
-                        "market_skipped": book_reason,
-                        # Fark yalnizca IKISI DE olcuduyse vardir.
-                        # Eksik tarafi son bilinen degerle doldurmak,
-                        # olculmemis bir farki olculmus gibi gosterirdi.
-                        "gap": (None if fair is None or mid is None
-                                else fair.prob_up - mid),
-                    })
-            finally:
-                fv_log.removeHandler(capture)
-                fv_log.setLevel(previous_level)
+            for at in grid:
+                capture.take()
+                fair = None
+                if inputs is not None:
+                    fair = fair_value_from_inputs(
+                        replace(inputs, at=at,
+                                vol_lookback_s=DEFAULT_VOL_LOOKBACK_S),
+                        vol_model)
+                if fair is not None:
+                    reason = None
+                elif inputs is None:
+                    # Girdi HIC toplanamadi: sebep market duzeyinde ve
+                    # her nokta icin ayni. Noktalari adsiz birakmak,
+                    # bilinen tek sebebi silmek olurdu.
+                    reason = load_reason
+                else:
+                    reason = capture.take() or _UNNAMED_SKIP
+                top, age_s, book_reason = _top_at(
+                    stamps, snapshots, first_book_ts, at,
+                    DEFAULT_MAX_BOOK_STALENESS_S)
+                if reason:
+                    model_skipped[reason] = model_skipped.get(reason, 0) + 1
+                if book_reason:
+                    market_skipped[book_reason] = (
+                        market_skipped.get(book_reason, 0) + 1)
+                # MODELIN EKSENINE CEVRILMIS kotasyon. Ham asagi token'i
+                # `prob_up`in yaninda durursa olmayan bir avantaj bildirir.
+                quote = None if top is None else _implied_prob_up(top, side)
+                mid = None if quote is None else (quote[0] + quote[1]) / 2.0
+                out.append({
+                    "ts": _iso(at),
+                    "prob_up": None if fair is None else fair.prob_up,
+                    "model_skipped": reason,
+                    "sigma": None if fair is None else fair.sigma,
+                    "spot": None if fair is None else fair.spot,
+                    "strike": None if fair is None else fair.strike,
+                    "window_progress":
+                        None if fair is None else fair.window_progress,
+                    # KAPSAMA. Pencere acilmadiysa ikisi de None -
+                    # "uygulanamaz", "sifir kapsama" DEGIL: 0 bir
+                    # bosluk mukemmel kapsama gibi okunurdu.
+                    "observed_ticks":
+                        None if fair is None else fair.observed_ticks,
+                    "observed_max_gap_s":
+                        None if fair is None else fair.observed_max_gap_s,
+                    "observed_span_s": (
+                        None if fair is None or fair.observed_ticks is None
+                        else (min(at, market.range_end)
+                              - (market.range_end
+                                 - timedelta(seconds=window_s))
+                              ).total_seconds()),
+                    # Ucu de `quote_basis` olceginde, yani ima edilen
+                    # P(yukari). Biri ham biri cevrilmis olsaydi satir kendi
+                    # icinde tutarsiz olurdu.
+                    "bid": None if quote is None else quote[0],
+                    "ask": None if quote is None else quote[1],
+                    "mid": mid,
+                    "book_age_s": age_s,
+                    "market_skipped": book_reason,
+                    # Fark yalnizca IKISI DE olcuduyse vardir.
+                    # Eksik tarafi son bilinen degerle doldurmak,
+                    # olculmemis bir farki olculmus gibi gosterirdi.
+                    "gap": (None if fair is None or mid is None
+                            else fair.prob_up - mid),
+                })
 
         return {
             **head,
@@ -552,7 +617,7 @@ def create_app(archive, status=None, *,
         """
         config = ResearchConfig()
         try:
-            with _REASON_LOCK:
+            with _CALIBRATION_LOCK:
                 observations = collect_observations(archive, config, convention)
         except ArchiveUnavailable as exc:
             raise HTTPException(503, detail=str(exc)) from exc

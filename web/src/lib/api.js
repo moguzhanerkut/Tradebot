@@ -21,15 +21,28 @@ export function usePoll(path, intervalMs, initial) {
   const initialRef = useRef(initial);
   const pathRef = useRef(path);
   pathRef.current = path;
+  const busy = useRef(null);
 
-  const tick = useCallback(async (signal) => {
+  const tick = useCallback(async (signal, token) => {
     if (!pathRef.current) return;
+    // UCAN ISTEK VARKEN YENISI ACILMAZ. Sunucu tarafinda bir istek
+    // beklerse (ornegin butun arsivi tarayan bir olcum havuzdaki is
+    // parcaciklarini mesgul ederse) sabit aralikli yoklama, cevabini
+    // bekleyen istegin uzerine yenilerini yigar: her biri bir baglanti ve
+    // bir is parcacigi tutar, ve pano kendi kendini bogar. Atlanan tik
+    // bir sonraki aralikta zaten telafi ediliyor.
+    //
+    // Bayrak degil JETON: yol degisince eski istek iptal ediliyor ve onun
+    // gec gelen `finally`si, YENI istegin kilidini acmamali.
+    if (busy.current) return;
+    busy.current = token;
     try {
       setData(await getJSON(pathRef.current, signal));
       setError(null);
     } catch (e) {
       if (e.name !== "AbortError") setError(e);
     } finally {
+      if (busy.current === token) busy.current = null;
       setLoading(false);
     }
   }, []);
@@ -43,9 +56,13 @@ export function usePoll(path, intervalMs, initial) {
     setLoading(Boolean(path));
     if (!path) return undefined;
     const ctl = new AbortController();
-    tick(ctl.signal);
+    // Yeni yol yeni jeton: onceki yolun ucan istegi iptal edildi ve onun
+    // kilidi burada tutulmaz - yoksa konvansiyon degistirildiginde ilk
+    // cekim bir aralik boyunca atlanirdi.
+    busy.current = null;
+    tick(ctl.signal, ctl);
     const id = setInterval(() => {
-      if (!document.hidden) tick(ctl.signal);
+      if (!document.hidden) tick(ctl.signal, ctl);
     }, intervalMs);
     return () => {
       // Ucan istek iptal edilir: geç gelen cevap yeni yolun verisinin

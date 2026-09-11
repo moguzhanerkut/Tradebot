@@ -1,5 +1,6 @@
 import FairValueChart from "./FairValueChart";
 import { usePoll } from "../lib/api";
+import { NOT_APPLICABLE, SKIPPED, coverageShape } from "../lib/coverage";
 import { clock, count, pct, points as pointsFmt, secs } from "../lib/format";
 import { reasonRows, reasonText } from "../lib/reasons";
 
@@ -7,13 +8,6 @@ import { reasonRows, reasonText } from "../lib/reasons";
 // serisininkiyle ayni kadans: daha siki cekmek ayni tick'leri tekrar okur.
 const FAIRVALUE_MS = 5000;
 const SAMPLES = 60;
-
-/** Kapsama yogunlugu: gozlenen tick / gozlenen saniye. RTDS ~1 Hz yayin
- *  yapiyor, yani 1.0 "pencerenin her saniyesi orneklenmis" demektir. */
-function density(p) {
-  if (p.observed_ticks == null || !p.observed_span_s) return null;
-  return Math.min(1, p.observed_ticks / p.observed_span_s);
-}
 
 /**
  * Ornek basina kapsama seridi. UC AYRI HAL, UC AYRI SEKIL:
@@ -35,8 +29,11 @@ function Coverage({ rows, gapLimitS }) {
     <div className="px-4 pb-4">
       <div className="flex items-end gap-px h-6 w-full border-b border-rule">
         {rows.map((p) => {
+          // Ayrimin kendisi `lib/coverage.js`te ve SINANIYOR; burada
+          // yalnizca sekle cevriliyor.
+          const { state, heightPct, wideGap } = coverageShape(p, gapLimitS);
           const t = clock(p.ts);
-          if (p.model_skipped) {
+          if (state === SKIPPED) {
             return (
               <span
                 key={p.ts}
@@ -45,8 +42,7 @@ function Coverage({ rows, gapLimitS }) {
               />
             );
           }
-          const d = density(p);
-          if (d == null) {
+          if (state === NOT_APPLICABLE) {
             return (
               <span
                 key={p.ts}
@@ -55,7 +51,6 @@ function Coverage({ rows, gapLimitS }) {
               />
             );
           }
-          const wide = p.observed_max_gap_s > gapLimitS / 2;
           return (
             <span
               key={p.ts}
@@ -64,8 +59,8 @@ function Coverage({ rows, gapLimitS }) {
                 `${secs(p.observed_span_s)} · en büyük boşluk ` +
                 `${secs(p.observed_max_gap_s)} (eşik ${secs(gapLimitS)})`
               }
-              style={{ height: `${Math.max(14, d * 100)}%` }}
-              className={`flex-1 ${wide ? "bg-warn/70" : "bg-pulse/70"}`}
+              style={{ height: `${heightPct}%` }}
+              className={`flex-1 ${wideGap ? "bg-warn/70" : "bg-pulse/70"}`}
             />
           );
         })}
@@ -238,6 +233,14 @@ export default function FairValue({ market, convention, onConvention }) {
                   ? "strike = açılıştaki TWAP"
                   : "strike = açılıştaki spot"}{" "}
                 · σ yarı ömrü {count(data.vol_halflife_s)} sn
+              </div>
+              {/* Kotasyonun HANGI token'dan okundugu yazili durmali:
+                  yandaki emir defteri "Asagi" secilmisken bu sayinin da
+                  ona ait oldugu sanilirdi. */}
+              <div className="text-faint">
+                {data.quote_basis === "token_up"
+                  ? "kotasyon: yukarı token"
+                  : "kotasyon: aşağı token, 1 − fiyat ile çevrildi"}
               </div>
             </div>
           </div>
