@@ -158,6 +158,9 @@ class Collector:
         # Sink basina ardisik basarisiz arsiv yazimi sayisi (C4).
         self.sink_failures: dict[str, int] = {}
         self.clob_restarts = 0
+        # Abone olunmayan bir token'dan gelen `last_trade_price` sayisi.
+        # Olcumde sifir; sifir kalmazsa varsayim degismis demektir.
+        self.foreign_trades = 0
         # None = guard'a hic bakilmadi; gecis loglari icin.
         self._connection_healthy: bool | None = None
         # Baglanti bozuk diye arka arkaya atlanan kesif turu sayisi.
@@ -345,7 +348,7 @@ class Collector:
         """RTDS tick'ini arsivler (tamponlu, ucuz)."""
         self._write("price", self.archive.write_price, tick)
 
-    def handle_book_message(self, msg) -> None:
+    def handle_book_message(self, msg, tokens=None) -> None:
         """CLOB mesajini isler. ARSIVE DEFTER YAZMAZ.
 
         Bu callback saniyede yuzlerce kez cagriliyor; tek isi bellekteki
@@ -353,11 +356,24 @@ class Collector:
         arsivlenir. Gerceklesen islemler (`last_trade_price`) defteri
         degistirmedigi icin nadirdir ve dogrudan arsivlenir.
 
+        `tokens`: mesajin geldigi baglantinin abone oldugu token kumesi
+        (`clob_ws.stream` veriyor). Sunucu marketin butun girdilerini o
+        marketin HERHANGI bir token'ina abone olan her baglantiya
+        yolluyor, yani UP ve DOWN ayri parcalardaysa ayni girdi iki kez
+        geliyor. Ikinci kopya defteri bozmaz ama iki seyi bozar: isin
+        yarisini bosa harcar ve - onemlisi - `stale_drops` sayacini
+        gercek bir arizayi gizleyecek kadar sisirir.
+
+        CANLILIK olcusu de bu yuzden parcaya bagli: `_token_seen` capraz
+        kopyalarla dolduruldugu surece OLU bir parcanin token'lari, es
+        token'lari baska parcada aktigi icin CANLI gorunur ve
+        `_silent_shards` alarmi hic atesleyemez.
+
         Istisna sizdirmaz: kacan bir istisna soketi kapatir ve o parcaya
         gelen butun mesajlar yeniden baglanma suresince kaybolur.
         """
         try:
-            touched = self.book_store.handle(msg)
+            touched = self.book_store.handle(msg, tokens)
             # Token BASINA canlilik. Tek isaret `max(ts)` olsaydi (arsivdeki
             # son satir) 48 token'in 8'i tamamen sussa bile taze gorunurdu;
             # olu bir parca boylece hem supervizore hem panoya gorunmez olur.
@@ -370,6 +386,24 @@ class Collector:
                 if row is None:
                     log.warning("bozuk last_trade_price atlandi: %s",
                                 msg.get("asset_id"))
+                elif tokens is not None and row[1] not in tokens:
+                    # Bu baglantinin token'i degil. 2026-09-11 olcumunde boyle
+                    # bir sey HIC olmadi (505 trade'in 505'i kendi parcasina
+                    # geldi; capraz yayin yalnizca `price_changes` dizisinde).
+                    # Yine de yazilsaydi ayni islem arsive IKI KEZ girerdi:
+                    # defter guncellemesi tekrara dayaniklidir (mutlak seviye),
+                    # trade satiri degildir. Olcum degil varsayim oldugu icin
+                    # sessiz gecilmez, bagirilir.
+                    self.foreign_trades += 1
+                    if self.foreign_trades == 1 or self.foreign_trades % 100 == 0:
+                        log.warning(
+                            "abone OLUNMAYAN token'dan last_trade_price geldi "
+                            "(token=%s, toplam %d): sunucu artik islemleri de "
+                            "capraz yayinliyor olabilir. Kayit atlandi - o "
+                            "token'in kendi parcasi ayni islemi yazar; yazsaydik "
+                            "arsivde ayni islem iki kez gorunurdu.",
+                            row[1], self.foreign_trades,
+                        )
                 else:
                     # Trade defteri degistirmez, yani `handle` bu token'i
                     # "touched" saymaz; ama mesaj o token'dan GELDI, canlilik

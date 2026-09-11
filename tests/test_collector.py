@@ -220,7 +220,7 @@ async def test_book_callback_never_raises(tmp_path):
     archive = Archive(tmp_path)
     c = Collector(_config(tmp_path), archive)
 
-    def boom(msg):
+    def boom(msg, tokens=None):
         raise RuntimeError("bozuk mesaj")
 
     c.book_store.handle = boom
@@ -291,6 +291,45 @@ def test_last_trade_price_is_archived(tmp_path):
     assert rows == [(LAST_TRADE["asset_id"], 0.999, 10.0, "SELL", 0.0)]
     ts = archive.query("SELECT ts FROM trades")[0][0]
     assert ts.timestamp() == 1789070946.199
+    archive.close()
+
+
+def test_trade_from_an_unsubscribed_token_is_not_archived_twice(tmp_path):
+    """Defter guncellemesi tekrara dayaniklidir (mutlak seviye), trade satiri
+    degildir: iki parca da yazsaydi ayni islem arsive IKI KEZ girerdi."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    token = LAST_TRADE["asset_id"]
+
+    c.handle_book_message(LAST_TRADE, frozenset({"baska_parcanin_tokeni"}))
+
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM trades")[0][0] == 0
+    assert c.foreign_trades == 1          # sessizce degil, sayilarak atlandi
+
+    # Sahibi olan parca ayni islemi bir kez yazar: kayip yok.
+    c.handle_book_message(LAST_TRADE, frozenset({token}))
+    archive.flush()
+    assert archive.query("SELECT count(*) FROM trades")[0][0] == 1
+    archive.close()
+
+
+def test_entries_of_another_shard_do_not_make_its_tokens_look_alive(tmp_path):
+    """Bu, filtresiz halin SESSIZ arizasiydi: olu bir parcanin token'lari, es
+    token'lari baska parcada aktigi icin canli gorunuyordu - `_silent_shards`
+    alarmi hic atesleyemezdi."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({TOKEN_UP, TOKEN_DOWN})
+    up_shard = frozenset({TOKEN_UP})
+
+    c.handle_book_message(BOOK_UP, up_shard)
+    c.handle_book_message(_first('book', TOKEN_DOWN), up_shard)  # capraz kopya
+    c.handle_book_message(PRICE_CHANGE, up_shard)  # icinde DOWN girdisi de var
+
+    assert TOKEN_UP in c._token_seen
+    assert TOKEN_DOWN not in c._token_seen
+    assert c.book_store.book(TOKEN_DOWN) is None
     archive.close()
 
 

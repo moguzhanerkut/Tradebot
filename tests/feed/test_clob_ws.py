@@ -168,6 +168,113 @@ def test_price_change_routes_only_known_tokens_of_a_mixed_message():
     assert store.book(TOKEN_DOWN) is None
 
 
+# --- parca filtresi -----------------------------------------------------
+#
+# Sunucu bir marketin `price_changes` dizisinin TAMAMINI, o marketin HERHANGI
+# bir token'ina abone olan HER baglantiya yolluyor (2026-09-11 canli olcumu:
+# yalnizca UP'a abone tek baglanti 15.229 price_change aldi, 15.229'unda da
+# DOWN girdisi vardi). Bir marketin iki token'i ayri parcalara dustugu icin
+# ayni girdi iki baglantidan iki kez geliyordu.
+
+def test_entries_for_a_token_this_connection_did_not_subscribe_are_ignored():
+    """Baglanti yalnizca KENDI abone oldugu token'lari uygular."""
+    store = BookStore()
+    store.handle(BOOK_UP)
+    store.handle(BOOK_DOWN)
+    before = dict(store.book(TOKEN_DOWN).asks)
+
+    touched = store.handle(PRICE_CHANGE, {TOKEN_UP})
+
+    assert touched == [TOKEN_UP]
+    assert store.book(TOKEN_UP).bids[0.01] == 4435.21
+    # Down defteri hic dokunulmadi: ne veri yazildi ne esik ilerledi.
+    assert store.book(TOKEN_DOWN).asks == before
+    assert store.book(TOKEN_DOWN).last_ts_ms == BOOK_TS_MS
+    assert store.book(TOKEN_DOWN).stale_drops == 0
+
+
+def test_every_entry_for_a_subscribed_token_is_applied():
+    """Filtre SADECE baskasinin token'ini eler; abone olunan her girdi uygulanir."""
+    store = BookStore()
+    store.handle(BOOK_UP)
+    store.handle(BOOK_DOWN)
+
+    touched = store.handle(PRICE_CHANGE, {TOKEN_UP, TOKEN_DOWN})
+
+    assert sorted(touched) == sorted([TOKEN_UP, TOKEN_DOWN])
+    assert store.book(TOKEN_UP).bids[0.01] == 4435.21
+    assert store.book(TOKEN_DOWN).asks[0.99] == 4435.21
+
+
+def test_book_snapshot_for_an_unsubscribed_token_is_ignored():
+    """Snapshot da parcaya aittir; baska parcanin token'i icin defter acilmaz."""
+    store = BookStore()
+
+    assert store.handle(BOOK_DOWN, {TOKEN_UP}) == []
+    assert store.books == {}
+
+
+def test_cross_shard_copies_no_longer_look_like_stale_updates():
+    """Iki parca AYNI mesaji aliyor ve aralarinda sira garantisi yok.
+
+    Filtresiz halde ikinci baglantinin kopyasi, esigi o arada ilerletmis
+    guncellemeye gore geri gitmis gorunuyor ve `stale_drops` sayaciyla
+    bagiriyordu - gercek bir zaman damgasi arizasi bu gurultunun icinde
+    gorunmez olur.
+    """
+    older = {"event_type": "price_change", "timestamp": str(BOOK_TS_MS + 10),
+             "price_changes": [_entry(TOKEN_UP, "0.50", "10", "BUY"),
+                               _entry(TOKEN_DOWN, "0.50", "10", "SELL")]}
+    newer = {"event_type": "price_change", "timestamp": str(BOOK_TS_MS + 20),
+             "price_changes": [_entry(TOKEN_UP, "0.60", "20", "BUY"),
+                               _entry(TOKEN_DOWN, "0.60", "20", "SELL")]}
+
+    def run(filtered: bool) -> BookStore:
+        store = BookStore()
+        store.handle(BOOK_UP)
+        store.handle(BOOK_DOWN)
+        up = {TOKEN_UP} if filtered else None
+        down = {TOKEN_DOWN} if filtered else None
+        # UP baglantisi ikisini de isledi, DOWN baglantisi arkadan geliyor.
+        store.handle(older, up)
+        store.handle(newer, up)
+        store.handle(older, down)
+        store.handle(newer, down)
+        return store
+
+    unfiltered = run(False)
+    assert unfiltered.book(TOKEN_DOWN).stale_drops == 1      # arizanin kendisi
+
+    store = run(True)
+    assert store.book(TOKEN_UP).stale_drops == 0
+    assert store.book(TOKEN_DOWN).stale_drops == 0
+    # Ve hicbir gercek guncelleme kaybolmadi: iki defter de son duruma vardi.
+    assert store.book(TOKEN_UP).bids[0.50] == 10
+    assert store.book(TOKEN_UP).bids[0.60] == 20
+    assert store.book(TOKEN_DOWN).asks[0.50] == 10
+    assert store.book(TOKEN_DOWN).asks[0.60] == 20
+
+
+def test_standalone_store_without_a_shard_applies_everything():
+    """`tokens=None` = filtre yok. BookStore tek basina kullanilabilir kalmali."""
+    store = BookStore()
+    store.handle(BOOK_UP, None)
+    store.handle(BOOK_DOWN, None)
+
+    assert sorted(store.handle(PRICE_CHANGE, None)) == sorted([TOKEN_UP, TOKEN_DOWN])
+
+
+def test_empty_shard_filter_is_not_confused_with_no_filter():
+    """Bos kume "hicbir sey" demek; None "hepsi" demek. Karistirilirsa
+    filtre sessizce kapanir."""
+    store = BookStore()
+    store.handle(BOOK_UP)
+    before = dict(store.book(TOKEN_UP).bids)
+
+    assert store.handle(PRICE_CHANGE, frozenset()) == []
+    assert store.book(TOKEN_UP).bids == before
+
+
 # --- eskilik korumasi ---------------------------------------------------
 
 def test_backwards_timestamp_is_dropped_and_counted():
@@ -391,6 +498,13 @@ class _LogWatcher(logging.Handler):
             self._event.set()
 
 
+def _sink(seen: list):
+    """`on_message(msg, tokens)` imzali, mesaji biriktiren tuketici."""
+    def on_message(msg, tokens):
+        seen.append(msg)
+    return on_message
+
+
 async def _cancel(task):
     task.cancel()
     try:
@@ -404,7 +518,7 @@ async def test_stream_sends_subscription_and_dispatches_messages(monkeypatch):
     _install(monkeypatch, connect)
     seen = []
 
-    await stream(load_config(), [TOKEN_UP], seen.append,
+    await stream(load_config(), [TOKEN_UP], _sink(seen),
                  should_run=lambda: not seen)
 
     assert connect.urls == [load_config().clob_ws_url]
@@ -432,7 +546,7 @@ async def test_stream_shards_tokens_across_concurrent_connections(monkeypatch):
     seen = []
 
     task = asyncio.create_task(
-        stream(load_config(), tokens, seen.append, max_per_conn=8))
+        stream(load_config(), tokens, _sink(seen), max_per_conn=8))
     await asyncio.wait_for(all_connected.wait(), timeout=2)
     await _cancel(task)
 
@@ -443,13 +557,41 @@ async def test_stream_shards_tokens_across_concurrent_connections(monkeypatch):
     assert len(seen) == 3            # her parca kendi mesajini iletti
 
 
+async def test_stream_tells_the_callback_which_tokens_the_connection_subscribed(monkeypatch):
+    """Sunucu marketin butun girdilerini her aboneye yolluyor; "bu mesaj kimin
+    icin" sorusunun cevabi mesajda degil, geldigi BAGLANTIDA. Tuketici bunu
+    bilmezse ayni girdiyi iki parcadan iki kez uygular."""
+    tokens = [f"tok{i}" for i in range(17)]
+    all_connected = asyncio.Event()
+
+    def factory(index):
+        if index == 2:                      # ucuncu ve son parca
+            all_connected.set()
+        return _IdleWS([json.dumps(BOOK_UP)])
+
+    connect = _FakeConnect(factory)
+    _install(monkeypatch, connect)
+    seen: list = []
+
+    task = asyncio.create_task(
+        stream(load_config(), tokens, lambda m, t: seen.append(t),
+               max_per_conn=8))
+    await asyncio.wait_for(all_connected.wait(), timeout=2)
+    await _cancel(task)
+
+    # Her parca KENDI aboneligini bildirdi; birlesimleri butun token kumesi.
+    assert sorted(sorted(s) for s in seen) == [
+        sorted(shard) for shard in clob_ws.shard_tokens(tokens, 8)]
+    assert all(isinstance(s, frozenset) for s in seen)
+
+
 async def test_stream_accepts_a_list_of_messages_in_one_frame(monkeypatch):
     frame = json.dumps([BOOK_UP, PRICE_CHANGE])
     connect = _FakeConnect(lambda n: _FakeWS([frame]))
     _install(monkeypatch, connect)
     seen = []
 
-    await stream(load_config(), [TOKEN_UP], seen.append,
+    await stream(load_config(), [TOKEN_UP], _sink(seen),
                  should_run=lambda: len(seen) < 2)
 
     assert [m["event_type"] for m in seen] == ["book", "price_change"]
@@ -460,7 +602,7 @@ async def test_stream_survives_malformed_frame_without_dropping_connection(monke
     _install(monkeypatch, connect)
     seen = []
 
-    await stream(load_config(), [TOKEN_UP], seen.append,
+    await stream(load_config(), [TOKEN_UP], _sink(seen),
                  should_run=lambda: not seen)
 
     assert len(connect.sockets) == 1        # yeniden baglanmadi
@@ -472,7 +614,7 @@ async def test_stream_reconnects_after_drop(monkeypatch):
     _install(monkeypatch, connect)
     seen = []
 
-    await stream(load_config(), [TOKEN_UP], seen.append,
+    await stream(load_config(), [TOKEN_UP], _sink(seen),
                  should_run=lambda: len(seen) < 2)
 
     assert len(connect.sockets) == 2
@@ -484,7 +626,7 @@ async def test_stream_survives_a_raising_consumer(monkeypatch):
     baglantinin butun mesajlari kaybolurdu."""
     seen = []
 
-    def sink(msg):
+    def sink(msg, tokens):
         seen.append(msg)
         if len(seen) == 1:
             raise RuntimeError("arsivci patladi")
@@ -512,7 +654,7 @@ async def test_backoff_does_not_reset_just_because_data_arrived(monkeypatch):
     delays = _install(monkeypatch, connect)
     seen = []
 
-    await stream(load_config(), [TOKEN_UP], seen.append,
+    await stream(load_config(), [TOKEN_UP], _sink(seen),
                  should_run=lambda: len(delays) < 2)
 
     assert delays == [1.0, 2.0]                       # buyuyor
@@ -527,7 +669,7 @@ async def test_backoff_resets_after_a_connection_that_stayed_up(monkeypatch):
     monkeypatch.setattr(clob_ws, "_STABLE_CONN_S", 0.0)
     seen = []
 
-    await stream(load_config(), [TOKEN_UP], seen.append,
+    await stream(load_config(), [TOKEN_UP], _sink(seen),
                  should_run=lambda: len(delays) < 2)
 
     assert delays == [1.0, 1.0]
@@ -543,7 +685,7 @@ async def test_slow_consumer_close_backs_off_hard_and_names_the_cause(
     seen = []
 
     with caplog.at_level(logging.ERROR, logger="polybot.feed.clob_ws"):
-        await stream(load_config(), [TOKEN_UP], seen.append,
+        await stream(load_config(), [TOKEN_UP], _sink(seen),
                      should_run=lambda: not delays)
 
     assert delays == [30.0]                           # tavana ciktik
@@ -570,7 +712,7 @@ async def test_stream_isolates_a_failed_shard_from_its_siblings(
 
     with caplog.at_level(logging.INFO, logger="polybot.feed.clob_ws"):
         await asyncio.wait_for(
-            stream(load_config(), ["a", "b"], seen.append,
+            stream(load_config(), ["a", "b"], _sink(seen),
                    should_run=should_run, max_per_conn=1), timeout=2)
 
     assert len(seen) == 1                              # kardes parca calisti
@@ -599,7 +741,7 @@ async def test_a_dying_shard_is_logged_while_its_siblings_still_run(monkeypatch)
     _install(monkeypatch, connect)
     seen = []
     task = asyncio.create_task(
-        stream(load_config(), ["a", "b"], seen.append,
+        stream(load_config(), ["a", "b"], _sink(seen),
                should_run=should_run, max_per_conn=1))
     try:
         # Sinirli bekleme: log gecikirse test asar, takilmaz.
@@ -615,7 +757,7 @@ async def test_stream_does_not_connect_without_tokens(monkeypatch):
     connect = _FakeConnect(lambda n: _FakeWS([]))
     _install(monkeypatch, connect)
 
-    await stream(load_config(), [], lambda m: None)
+    await stream(load_config(), [], lambda m, t: None)
 
     assert connect.urls == []
 
@@ -633,7 +775,7 @@ async def test_stream_propagates_cancellation(monkeypatch):
     _install(monkeypatch, connect)
 
     task = asyncio.create_task(
-        stream(load_config(), [TOKEN_UP, "tok2"], lambda m: None, max_per_conn=1))
+        stream(load_config(), [TOKEN_UP, "tok2"], lambda m, t: None, max_per_conn=1))
     await asyncio.wait_for(started.wait(), timeout=2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -657,7 +799,7 @@ async def test_reconnect_resets_the_books_before_subscribing(monkeypatch):
         assert token_ids == [TOKEN_UP]
         sent_at_reset.append(list(connect.sockets[-1].sent))
 
-    await stream(load_config(), [TOKEN_UP], lambda m: None,
+    await stream(load_config(), [TOKEN_UP], lambda m, t: None,
                  should_run=lambda: len(connect.sockets) < 2,
                  on_reset=on_reset)
 
@@ -677,7 +819,7 @@ async def test_a_failing_reset_hook_does_not_drop_the_connection(
         raise RuntimeError("kanca patladi")
 
     with caplog.at_level(logging.ERROR, logger="polybot.feed.clob_ws"):
-        await stream(load_config(), [TOKEN_UP], seen.append,
+        await stream(load_config(), [TOKEN_UP], _sink(seen),
                      should_run=lambda: not seen, on_reset=boom)
 
     assert [m["event_type"] for m in seen] == ["book"], "mesaj yine islenmeli"

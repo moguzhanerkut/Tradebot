@@ -15,6 +15,19 @@ Canli yakalamadan (2026-09-10) cikan ve mimariyi belirleyen olculer:
     token'larinin ortak condition id'sidir. Yani tek mesaj iki farkli
     token'in defterini gunceller.
 
+  - Sunucu bir baglantiya YALNIZCA abone oldugu token'i gondermiyor:
+    marketin butun `price_changes` dizisini, o marketin herhangi bir
+    token'ina abone olan her baglantiya yolluyor (2026-09-11 olcumu:
+    yalnizca UP token'ina abone olan bir baglanti 15.229 `price_change`
+    aldi, 15.229'unun da icinde DOWN girdisi vardi; simetrigi
+    15.107/15.107). Bir marketin iki token id'si sayisal olarak iliskisiz
+    oldugu icin genellikle AYRI parcalara duser, yani ayni girdi iki
+    baglantidan iki kez gelir: 75 saniyelik canli yakalamada 426.610
+    girdinin 181.506'si (%42,5) boyle bir kopyaydi ve 181.346'si
+    (%99,91) kendi parcasinin girdisiyle BIREBIR ayniydi. Bu yuzden her
+    baglanti yalnizca KENDI abone oldugu token'lari uygular
+    (`BookStore.handle(msg, tokens)`).
+
   - Mesajlarda `seq` alani yok. Elimizdeki tek tutarlilik korumasi zaman
     damgasinin geri gitmemesi; geri giden guncelleme uygulanmaz ve
     `stale_drops` sayaci artar.
@@ -215,8 +228,24 @@ class BookStore:
     def book(self, token_id: str) -> OrderBook | None:
         return self.books.get(token_id)
 
-    def handle(self, msg: dict) -> list[str]:
+    def handle(self, msg: dict, tokens=None) -> list[str]:
         """Mesaji isler, mesajin ilgilendirdigi token id'lerini doner.
+
+        `tokens`: mesajin geldigi BAGLANTININ abone oldugu token kumesi.
+        Verilirse yalnizca o token'lar uygulanir; sunucu marketin butun
+        girdilerini her aboneye yolladigi icin (modul docstring'i) ayni
+        girdi baska parcadan ikinci kez geliyor. Ikinci kopya defteri
+        BOZMAZ (`apply_price_change_entry` mutlak seviye yazar, tekrari
+        etkisizdir) ama arada esik ilerlemisse `stale_drops` sayacini
+        patlatir: canlida token basina 25.000'i asan bir sayac, GERCEK bir
+        zaman damgasi arizasini gorunmez kilar.
+
+        `None` = filtre yok, her girdi uygulanir: `BookStore` tek basina da
+        kullanilabilir olmali (testler ve `scripts/verify_live.py` boyle
+        kuruyor). Bos kume ise "hicbir sey" demektir, "hepsi" degil.
+
+        Sicak yol oldugu icin kume ICERIDE kurulmaz; cagiran taraf parca
+        basina bir kez kurup ayni nesneyi gecirir (bkz. `_shard_loop`).
 
         Taninmayan ya da bozuk mesajda hata firlatmaz: tek kotu mesaj
         arsiv dongusunu durdurmamali. Eskilik nedeniyle uygulanmayan bir
@@ -227,9 +256,9 @@ class BookStore:
             return []
         event = msg.get("event_type")
         if event == "book":
-            return self._apply_book(msg)
+            return self._apply_book(msg, tokens)
         if event == "price_change":
-            return self._apply_price_change(msg)
+            return self._apply_price_change(msg, tokens)
         if event == "tick_size_change":
             # Canlida gercekten oluyor (0.01 -> 0.001); defteri degistirmez.
             log.info(
@@ -242,9 +271,14 @@ class BookStore:
             log.debug("bilinmeyen event_type: %s", event)
         return []
 
-    def _apply_book(self, msg: dict) -> list[str]:
+    def _apply_book(self, msg: dict, tokens=None) -> list[str]:
         token_id = msg.get("asset_id")
         if not isinstance(token_id, str) or not token_id:
+            return []
+        if tokens is not None and token_id not in tokens:
+            # Bu baglantinin token'i degil. Sahibi olan parca kendi
+            # snapshot'ini zaten aliyor: 75 saniyelik yakalamada gelen 1.123
+            # snapshot'in HEPSI kendi parcasina geldi, sifiri yabanciya.
             return []
         book = self.books.get(token_id)
         if book is None:
@@ -252,7 +286,7 @@ class BookStore:
         book.apply_snapshot(msg)
         return [token_id]
 
-    def _apply_price_change(self, msg: dict) -> list[str]:
+    def _apply_price_change(self, msg: dict, tokens=None) -> list[str]:
         entries = msg.get("price_changes")
         if not isinstance(entries, list):
             return []
@@ -262,6 +296,12 @@ class BookStore:
             if not isinstance(entry, dict):
                 continue
             token_id = entry.get("asset_id")
+            if tokens is not None and token_id not in tokens:
+                # Baska parcanin token'i: o parca ayni girdiyi kendisi de
+                # aliyor. Burada uygulamak isin yarisini bosa harcar ve
+                # sahibinin esigi bu arada ilerlemisse girdiyi "bayat"
+                # saydirir - olmayan bir ariza.
+                continue
             book = self.books.get(token_id) if isinstance(token_id, str) else None
             if book is None:
                 # Snapshot'i gelmemis token: yanlis defter yazmaktansa yazma.
@@ -313,6 +353,9 @@ async def _shard_loop(config, token_ids, on_message, should_run,
                       on_reset=None) -> None:
     """Tek bir baglantiyi yonetir: abone ol, oku, kopunca geri cekilerek don."""
     subscription = json.dumps(build_subscription(token_ids))
+    # Parca basina TEK kez kurulur: `on_message` saniyede ~900 kez cagriliyor,
+    # her mesajda kume kurmak sicak yolda bos is olurdu.
+    subscribed = frozenset(token_ids)
     backoff = _MIN_BACKOFF_S
     while should_run():
         opened_at = time.monotonic()
@@ -336,7 +379,7 @@ async def _shard_loop(config, token_ids, on_message, should_run,
                     # Bu dongu agir is yapmaz; callback ucuz olmali.
                     for message in _decode(raw):
                         try:
-                            on_message(message)
+                            on_message(message, subscribed)
                         except Exception:
                             # Tuketici arizasi (dolu disk, kapali DB kolu,
                             # bozuk satir) soket arizasi DEGIL. Disaridaki
@@ -394,6 +437,12 @@ async def stream(config, token_ids, on_message, should_run=lambda: True,
     Parcalar eszamanli calisir; tek baglantiya cok token yuklemek sunucunun
     `1013 slow consumer` ile baglantiyi kapatmasina yol aciyor (modul
     docstring'i).
+
+    `on_message(msg, tokens)`: `tokens`, mesajin geldigi baglantinin abone
+    oldugu token'larin dondurulmus kumesi. Tuketici bunu bilmek ZORUNDA:
+    sunucu marketin butun girdilerini her aboneye yolluyor (modul
+    docstring'i), yani "bu mesaj kimin icin" sorusunun cevabi mesajin
+    kendisinde degil, geldigi baglantida.
 
     `on_reset(token_ids)`: bir baglanti (yeniden) kuruldugunda, abonelik
     gonderilmeden ONCE cagrilir. Tuketici o token'larin bellekteki defterini
