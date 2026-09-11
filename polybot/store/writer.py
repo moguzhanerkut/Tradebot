@@ -145,20 +145,42 @@ class Archive:
             )
 
     def write_resolution(self, r: Resolution) -> None:
-        """Market sonucunu kaydeder. Ayni market tekrar gelirse yok sayilir.
+        """Market sonucunu kaydeder. Kayitli satir KORUNUR.
 
-        TAMPONLANMAZ, write_market gibi dogrudan yazar. Iki nedeni var:
-        hacim kucuk (market basina tek satir, 15 dakikada bir avuc) ve tablo
-        market_id uzerinde PRIMARY KEY tasiyor - backfill ayni marketi
-        tekrar gorebildigi icin ON CONFLICT sart. Arrow'lu toplu yazim yolu
-        ON CONFLICT desteklemez; tamponlansaydi ikinci kez gelen bir sonuc
-        butun flush partisini patlatir ve tampon kalici olarak zehirlenirdi.
+        TAMPONLANMAZ, write_market gibi dogrudan yazar. Hacim kucuk (market
+        basina tek satir) ve tablo market_id uzerinde PRIMARY KEY tasiyor;
+        Arrow'lu toplu yazim yolu catisma cozemedigi icin tamponlansaydi
+        ikinci kez gelen bir sonuc butun flush partisini patlatir ve
+        `flush` basarisiz partiyi tampona GERI KOYDUGU icin tampon kalici
+        olarak zehirlenirdi.
+
+        ZATEN KAYITLI BIR MARKET TEKRAR GELIRSE: ayni sonucsa sessizce
+        gecilir (backfill ayni marketi tekrar gormesi normaldir). SONUC
+        FARKLIYSA log.error - iki sonuc ve iki zamanla birlikte.
+        Bu tablo kanit kapisinin olctugu TEK referans: uzerine sessizce
+        yazmak yanlis kalibrasyonu gizler, sessizce yok saymak ise UMA'nin
+        bir marketi tersine yeniden cozdugunu kimseye duyurmaz. Ikisi de
+        kabul edilemez, bu yuzden satir korunur ve INSANA haber verilir.
         """
         with self._lock:
-            self._con.execute(
-                "INSERT INTO resolutions VALUES (?,?,?,?,?) "
-                "ON CONFLICT (market_id) DO NOTHING",
-                [r.market_id, r.slug, r.outcome, r.resolved_at, r.source],
+            stored = self._con.execute(
+                "SELECT outcome, resolved_at FROM resolutions WHERE market_id = ?",
+                [r.market_id],
+            ).fetchone()
+            if stored is None:
+                self._con.execute(
+                    "INSERT INTO resolutions VALUES (?,?,?,?,?)",
+                    [r.market_id, r.slug, r.outcome, r.resolved_at, r.source],
+                )
+                return
+        if stored[0] != r.outcome:
+            log.error(
+                "SONUC DEGISTI, arsivdeki satir KORUNDU: %s (market %s) "
+                "arsivde %r (%s), simdi gelen %r (%s). Kalibrasyonun tek "
+                "referansi bu tablo; hangisinin dogru olduguna insan karar "
+                "vermeli.",
+                r.slug, r.market_id, stored[0], stored[1], r.outcome,
+                r.resolved_at,
             )
 
     def write_price(self, t: PriceTick) -> None:

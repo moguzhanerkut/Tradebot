@@ -9,7 +9,10 @@ toplayici DURUKKEN calisir (DuckDB yazma kolu surec disi ve tekelcidir).
 import argparse
 import asyncio
 import logging
+import sys
+from dataclasses import dataclass
 
+import duckdb
 import httpx
 
 from polybot.core.clock import utc_now
@@ -30,16 +33,36 @@ BATCH_SIZE = 50
 DEFAULT_BACKFILL_DELAY_S = 1800
 
 
+@dataclass(frozen=True)
+class CollectResult:
+    """Bir toplama turunun sonucu.
+
+    `failed_batches` AYRI tasinir cunku tek basina `written` iki BAMBASKA
+    durumu ayni gosterir: "bekleyen market yoktu" ile "her istek patladi".
+    Ornegin tarayici UA'si duserse Cloudflare her parcaya 403 doner ve
+    `written` sifir kalir - sayilmazsa bu tur saglikli gorunur.
+    """
+    written: int
+    failed_batches: int
+
+
 async def collect_resolutions(client, config: Config, archive: Archive,
                               slugs: list[str],
-                              batch_size: int = BATCH_SIZE) -> int:
+                              batch_size: int = BATCH_SIZE) -> CollectResult:
     """Verilen slug'larin sonuclarini Gamma'dan alip arsivler.
 
-    Yazilan sonuc sayisini doner. Henuz cozulmemis ya da belirsiz marketler
-    sessizce atlanir (bkz. `gamma.parse_resolution`). Bir istegin ya da tek
-    bir event'in patlamasi digerlerini dusurmez.
+    Yazilan sonucu VE patlayan parca sayisini doner. Henuz cozulmemis ya da
+    belirsiz marketler sessizce atlanir (bkz. `gamma.parse_resolution`). Bir
+    istegin ya da tek bir event'in patlamasi digerlerini dusurmez - ama
+    sayilir, cunku sifir sonuc tek basina bir ariza isareti degildir.
+
+    DuckDB yazimi BLOKLAR ve burada olay dongusunun icinde yapilir: bu modul
+    tek basina calisan bir giris noktasidir, donguyu paylastigi baska bir is
+    yoktur. Toplayici surecine gomulurse `asyncio.to_thread` gerekir
+    (bkz. `Collector._write`).
     """
     written = 0
+    failed = 0
     for start in range(0, len(slugs), batch_size):
         batch = slugs[start:start + batch_size]
         # limit sart: canli API varsayilani 20 ve fazlasini sessizce kirpiyor.
@@ -53,10 +76,12 @@ async def collect_resolutions(client, config: Config, archive: Archive,
             resp.raise_for_status()
             events = resp.json()
         except Exception:
+            failed += 1
             log.warning("sonuc istegi basarisiz (%d slug)", len(batch),
                         exc_info=True)
             continue
         if not isinstance(events, list):
+            failed += 1
             log.warning("beklenmeyen cevap tipi: %s", type(events))
             continue
         wanted = set(batch)
@@ -76,7 +101,10 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                 log.warning("sonuc yazilamadi: %s", r.slug, exc_info=True)
                 continue
             written += 1
-    return written
+    if failed:
+        log.warning("%d/%d parca basarisiz oldu; bu turda eksik sonuc var",
+                    failed, (len(slugs) + batch_size - 1) // batch_size)
+    return CollectResult(written=written, failed_batches=failed)
 
 
 def _pending_slugs(archive: Archive, older_than_s: int) -> list[str]:
@@ -95,24 +123,34 @@ def _pending_slugs(archive: Archive, older_than_s: int) -> list[str]:
 
 async def backfill(archive: Archive, config: Config,
                    older_than_s: int = DEFAULT_BACKFILL_DELAY_S,
-                   client=None) -> int:
-    """Arsivde sonucu eksik kalan marketleri tamamlar. Yazilan sayiyi doner.
+                   client=None, batch_size: int = BATCH_SIZE) -> CollectResult:
+    """Arsivde sonucu eksik kalan marketleri tamamlar.
+
+    `collect_resolutions`'in sonucunu OLDUGU GIBI gecirir: basarisiz parca
+    sayisi cagirana kadar kaybolmamali.
 
     `client` verilmezse kendi HTTP istemcisini acar; test ve cagiran taraf
     kendi istemcisini gecirebilir.
     """
     slugs = _pending_slugs(archive, older_than_s)
     if not slugs:
-        return 0
+        return CollectResult(written=0, failed_batches=0)
     log.info("sonucu eksik %d market bulundu", len(slugs))
     if client is not None:
-        return await collect_resolutions(client, config, archive, slugs)
+        return await collect_resolutions(client, config, archive, slugs,
+                                         batch_size)
     async with httpx.AsyncClient(timeout=25) as owned:
-        return await collect_resolutions(owned, config, archive, slugs)
+        return await collect_resolutions(owned, config, archive, slugs,
+                                         batch_size)
 
 
 def main() -> None:
-    """`python -m polybot.resolve` - bir backfill turu kosar."""
+    """`python -m polybot.resolve` - bir backfill turu kosar.
+
+    Cikis kodu: basarisiz parca varsa 1. Sessizce 0 ile bitmek, UA
+    regresyonu gibi her istegi dusuren bir arizayi "yapacak is yoktu" diye
+    gosterirdi ve hicbir otomasyon bunu yakalayamazdi.
+    """
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     parser = argparse.ArgumentParser(description="Market sonuclarini arsivler")
@@ -120,12 +158,27 @@ def main() -> None:
                         help="market bitiminden sonra beklenecek saniye")
     args = parser.parse_args()
     config = load_config()
-    archive = Archive(config.data_dir)
     try:
-        written = asyncio.run(backfill(archive, config, args.older_than))
+        archive = Archive(config.data_dir)
+    except duckdb.IOException as exc:
+        # DuckDB yazma kolu surec disi ve TEKELCIDIR. Belgelenmis bir durumu
+        # ham traceback'le cevaplamak, kullaniciyi bozuk bir kurulum aramaya
+        # gonderirdi; oysa yapilacak sey yalnizca toplayiciyi durdurmak.
+        print(f"arsiv acilamadi: {config.data_dir}", file=sys.stderr)
+        print("En olasi neden: TOPLAYICI calisiyor ve yazma kolunu tutuyor "
+              "(DuckDB yazma kolu surec disi ve tekelcidir). Toplayiciyi "
+              "durdurup tekrar deneyin.", file=sys.stderr)
+        print(f"Ayrinti: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    try:
+        result = asyncio.run(backfill(archive, config, args.older_than))
     finally:
         archive.close()
-    print(f"yazilan sonuc: {written}")
+    print(f"yazilan sonuc: {result.written}")
+    if result.failed_batches:
+        print(f"BASARISIZ PARCA: {result.failed_batches} - bu turda eksik "
+              "sonuc var, tekrar kosulmali (ayrinti icin loglara bakin)")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

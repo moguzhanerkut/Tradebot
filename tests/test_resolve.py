@@ -11,10 +11,12 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from polybot.core.config import Config
+import duckdb
+
+from polybot.core.config import BROWSER_UA, Config
 from polybot.core.types import Resolution
 from polybot.feed.gamma import market_from_event, parse_resolution
-from polybot.resolve import backfill, collect_resolutions
+from polybot.resolve import backfill, collect_resolutions, main
 from polybot.store.writer import Archive
 
 FIX = Path(__file__).parent / "fixtures" / "gamma_resolved.json"
@@ -210,6 +212,44 @@ def test_resolution_write_is_idempotent(tmp_path):
     a.close()
 
 
+def test_identical_resolution_written_twice_is_silent(tmp_path, caplog):
+    """Backfill ayni sonucu tekrar gorur; bu normal, gurultu uretmemeli."""
+    a = Archive(tmp_path)
+    a.write_resolution(_resolution())
+    with caplog.at_level(logging.WARNING, logger="polybot.store.writer"):
+        a.write_resolution(_resolution())
+    assert caplog.records == []
+    assert a.query("SELECT count(*) FROM resolutions")[0][0] == 1
+    a.close()
+
+
+def test_changed_outcome_is_logged_loudly(tmp_path, caplog):
+    """UMA bir marketi TERSINE yeniden cozerse arsiv sessizce yanlis kalirdi.
+
+    Bu tablo kanit kapisinin olctugu TEK referans: uzerine sessizce yazmak da,
+    sessizce yok saymak da kabul edilemez. Satir korunur, insan uyarilir.
+    """
+    a = Archive(tmp_path)
+    first = _resolution(outcome="Up")
+    a.write_resolution(first)
+    later = Resolution(
+        market_id=first.market_id, slug=first.slug, outcome="Down",
+        resolved_at=first.resolved_at + timedelta(minutes=5),
+        source=first.source,
+    )
+    with caplog.at_level(logging.ERROR, logger="polybot.store.writer"):
+        a.write_resolution(later)
+
+    assert a.query("SELECT outcome FROM resolutions") == [("Up",)]   # korunur
+    text = caplog.text
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert first.slug in text
+    assert "Up" in text and "Down" in text                # iki sonuc da
+    assert str(first.resolved_at.year) in text            # iki zaman da
+    assert later.resolved_at.strftime("%H:%M") in text
+    a.close()
+
+
 def test_query_df_returns_arrow_table(tmp_path):
     a = Archive(tmp_path)
     a.write_resolution(_resolution())
@@ -243,8 +283,13 @@ class _GammaClient:
         self.fail_on = set(fail_on)
         self.extra = list(extra)
         self.calls = []
+        self.headers_seen = []
 
     async def get(self, url, headers=None, params=None):
+        # Tarayici UA'si OLMADAN Cloudflare 403 doner; bunu sahte istemcide
+        # dogrulamazsak UA'nin dusmesi butun suitten sessizce gecerdi.
+        assert (headers or {}).get("User-Agent") == BROWSER_UA, headers
+        self.headers_seen.append(headers)
         self.calls.append(params)
         slugs = [v for k, v in params if k == "slug"]
         if self.fail_on & set(slugs):
@@ -265,9 +310,10 @@ async def test_collect_writes_every_resolved_market(tmp_path):
     slugs = [e["slug"] for e in _events()]
     client = _GammaClient()
 
-    written = await collect_resolutions(client, _config(), a, slugs)
+    result = await collect_resolutions(client, _config(), a, slugs)
 
-    assert written == len(slugs)
+    assert result.written == len(slugs)
+    assert result.failed_batches == 0
     rows = a.query("SELECT slug, outcome FROM resolutions ORDER BY slug")
     assert len(rows) == len(slugs)
     expected = {
@@ -285,10 +331,10 @@ async def test_collect_skips_unresolved_markets(tmp_path):
     evs[0]["markets"][0]["umaResolutionStatus"] = "proposed"
     client = _GammaClient(evs)
 
-    written = await collect_resolutions(
+    result = await collect_resolutions(
         client, _config(), a, [e["slug"] for e in evs])
 
-    assert written == len(evs) - 1
+    assert result.written == len(evs) - 1
     stored = {r[0] for r in a.query("SELECT slug FROM resolutions")}
     assert evs[0]["slug"] not in stored
     a.close()
@@ -315,10 +361,11 @@ async def test_collect_survives_a_failing_request(tmp_path):
     evs = _events()
     client = _GammaClient(evs, fail_on=[evs[0]["slug"]])
 
-    written = await collect_resolutions(
+    result = await collect_resolutions(
         client, _config(), a, [e["slug"] for e in evs], batch_size=1)
 
-    assert written == len(evs) - 1
+    assert result.written == len(evs) - 1
+    assert result.failed_batches == 1
     stored = {r[0] for r in a.query("SELECT slug FROM resolutions")}
     assert evs[0]["slug"] not in stored
     assert len(stored) == len(evs) - 1
@@ -346,9 +393,9 @@ async def test_collect_ignores_events_it_did_not_ask_for(tmp_path):
     evs = _events()
     client = _GammaClient([evs[0]], extra=[evs[1]])
 
-    written = await collect_resolutions(client, _config(), a, [evs[0]["slug"]])
+    result = await collect_resolutions(client, _config(), a, [evs[0]["slug"]])
 
-    assert written == 1
+    assert result.written == 1
     assert a.query("SELECT slug FROM resolutions") == [(evs[0]["slug"],)]
     a.close()
 
@@ -356,7 +403,8 @@ async def test_collect_ignores_events_it_did_not_ask_for(tmp_path):
 async def test_collect_with_no_slugs_makes_no_request(tmp_path):
     a = Archive(tmp_path)
     client = _GammaClient()
-    assert await collect_resolutions(client, _config(), a, []) == 0
+    result = await collect_resolutions(client, _config(), a, [])
+    assert (result.written, result.failed_batches) == (0, 0)
     assert client.calls == []
     a.close()
 
@@ -385,9 +433,9 @@ async def test_backfill_asks_only_for_markets_without_a_resolution(tmp_path, mon
     _freeze(monkeypatch, latest + timedelta(hours=2))
     client = _GammaClient()
 
-    written = await backfill(a, _config(), client=client)
+    result = await backfill(a, _config(), client=client)
 
-    assert written == len(markets) - 1
+    assert result.written == len(markets) - 1
     assert markets[0].slug not in client.requested()
     assert sorted(client.requested()) == sorted(
         m.slug for m in markets[1:])
@@ -403,8 +451,107 @@ async def test_backfill_waits_for_the_uma_delay(tmp_path, monkeypatch):
     _freeze(monkeypatch, latest + timedelta(seconds=60))
     client = _GammaClient()
 
-    written = await backfill(a, _config(), older_than_s=3600, client=client)
+    result = await backfill(a, _config(), older_than_s=3600, client=client)
 
-    assert written == 0
+    assert (result.written, result.failed_batches) == (0, 0)
     assert client.calls == []
     a.close()
+
+
+async def test_collect_sends_the_browser_user_agent(tmp_path):
+    """UA dusunce Cloudflare 403 doner ve HICBIR sonuc toplanamaz."""
+    a = Archive(tmp_path)
+    client = _GammaClient()
+    await collect_resolutions(client, _config(), a, [_event()["slug"]])
+    assert client.headers_seen == [{"User-Agent": BROWSER_UA}]
+    a.close()
+
+
+async def test_collect_counts_every_failed_batch(tmp_path):
+    """Sifir "bekleyen yoktu" DEMEK DEGIL: her istek patlamis da olabilir.
+
+    UA regresyonunda Cloudflare her parcaya 403 doner; sayilmazsa `main()`
+    "yazilan sonuc: 0" basar ve saglikli gorunur.
+    """
+    a = Archive(tmp_path)
+    evs = _events()
+    slugs = [e["slug"] for e in evs]
+    client = _GammaClient(evs, fail_on=slugs)
+
+    result = await collect_resolutions(client, _config(), a, slugs, batch_size=2)
+
+    assert result.written == 0
+    assert result.failed_batches == 3      # hepsi patladi, sessiz kalmamali
+    a.close()
+
+
+async def test_backfill_passes_failure_count_through(tmp_path, monkeypatch):
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    a.flush()
+    _freeze(monkeypatch, max(m.range_end for m in markets) + timedelta(hours=2))
+    client = _GammaClient(fail_on=[m.slug for m in markets])
+
+    result = await backfill(a, _config(), client=client, batch_size=1)
+
+    assert result.written == 0
+    assert result.failed_batches == len(markets)
+    a.close()
+
+
+# --- main() -------------------------------------------------------------
+
+def _run_main(monkeypatch, tmp_path, argv=("polybot.resolve",)):
+    monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.argv", list(argv))
+    Archive(tmp_path).close()          # arsiv dosyasini yarat
+    main()
+
+
+def test_main_exits_nonzero_when_a_batch_failed(monkeypatch, tmp_path, capsys):
+    """Basarisiz tur sessizce 0 ile bitmemeli; otomasyon bunu yakalayamaz."""
+    import polybot.resolve as resolve
+
+    async def _fake(*a, **kw):
+        return resolve.CollectResult(written=2, failed_batches=3)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("basarisiz parti oldugu halde 0 ile cikildi")
+    out = capsys.readouterr().out
+    assert "2" in out and "3" in out
+
+
+def test_main_exits_zero_on_a_clean_round(monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+
+    async def _fake(*a, **kw):
+        return resolve.CollectResult(written=4, failed_batches=0)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    _run_main(monkeypatch, tmp_path)      # SystemExit ATMAMALI
+    assert "4" in capsys.readouterr().out
+
+
+def test_main_explains_a_locked_archive_instead_of_a_traceback(monkeypatch, tmp_path, capsys):
+    """Toplayici kosarken yazma kolu tekelcidir; README bunu soyluyor, arac da soylemeli."""
+    import polybot.resolve as resolve
+
+    def _locked(*a, **kw):
+        raise duckdb.IOException("Cannot open file: baska bir surec kullaniyor")
+    monkeypatch.setattr(resolve, "Archive", _locked)
+    monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["polybot.resolve"])
+
+    try:
+        main()
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("kilitli arsivde sessizce basarili olundu")
+    err = capsys.readouterr()
+    assert "toplayici" in (err.out + err.err).lower()
