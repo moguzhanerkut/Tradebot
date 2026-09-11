@@ -515,8 +515,12 @@ class Collector:
         karistirirdi.
 
         FAZ 2 OKUYUCUSU ICIN: bir token icin ardisik ornekleme anlarinda satir
-        OLMAMASI "toplanmadi" degil "DEFTER DEGISMEDI" demektir; o araligin
-        gecerli defteri, bosluktan onceki son satirdir.
+        OLMAMASI cogu zaman "toplanmadi" degil "DEFTER DEGISMEDI" demektir; o
+        araligin gecerli defteri, bosluktan onceki son satirdir. AMA TEK
+        ACIKLAMA BU DEGIL: olu bir baglanti parcasi (90 sn'ye kadar) ve her
+        abonelik yenilemesi (`reset_books`, olculen ~10-11 sn, butun
+        token'lar birden) de tipatip ayni bosluga benzer. Uc sebebin tam
+        listesi ve olculen sayilar: polybot/store/schema.py, `books` notu.
 
         Suresi dolmus marketlerin defterleri bellekten dusurulur; olcut
         defterin canli bir markete ait olmasidir. Dusurulmezse donmus defter

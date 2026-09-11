@@ -142,8 +142,28 @@ class _ReasonCapture(logging.Filter):
         # Kuresel log ayarindan bagimsiz: kok logger ERROR'a alinmissa
         # `_skip` kaydi HIC olusmaz ve her atlama tek bir adsiz kovaya
         # duserdi - gurultuyu kismak icin yazilmis bir satir, sebepleri
-        # yok ederdi. Seviye YALNIZCA gerekiyorsa oynaniyor: gereksiz bir
-        # yazma, es zamanli istekler arasinda eski degeri geri koyabilirdi.
+        # yok ederdi. Seviye YALNIZCA gerekiyorsa oynaniyor: iki es
+        # zamanli `_ReasonCapture` arasinda bu kosul dogru davraniyor -
+        # ikincisi etkin seviyeyi zaten WARNING gorup hic dokunmaz, geri
+        # koyma yalnizca birincinin isi olur.
+        #
+        # AMA KAPSAMADIGI BIR HAL VAR, adiyla: `calibration`
+        # (`_observations_for`) ayni logger'i KOSULSUZ set/restore
+        # ediyor. Su sira mumkundur ve seviyeyi dusurur:
+        #   1. kok logger WARNING'in USTUNDE (tek kosul; bu olmadan
+        #      asagidaki `if` zaten calismaz),
+        #   2. bir fairvalue istegi girer  -> _previous_level=NOTSET,
+        #      seviye WARNING,
+        #   3. `calibration` baslar        -> previous_level=WARNING,
+        #      seviye WARNING,
+        #   4. istek CIKAR                 -> seviye NOTSET'e doner,
+        #   5. olcumun kalan marketlerinde `_skip` kaydi hic olusmaz;
+        #      butun sebepler adsiz `no_fair_value` kovasina coker.
+        # Bu `if`i kosulsuz yapmak bunu COZMEZ (4. adim yine ayni yere
+        # doner); cozum, docstring'in isaret ettigi gibi `calibration`in
+        # da `record.thread` suzgecine gecmesidir. Bugun sevk edilen
+        # hicbir giris noktasi 1. kosulu saglamiyor: `proof_gate.main`
+        # ERROR ama API sunmuyor, toplayici INFO, ayrik fabrika WARNING.
         if self._log.getEffectiveLevel() > logging.WARNING:
             self._previous_level = self._log.level
             self._log.setLevel(logging.WARNING)
@@ -253,10 +273,12 @@ def _implied_prob_up(top: tuple[float, float], side: str) -> tuple[float, float]
     projenin olcmek icin var oldugu sayinin yerinde. Sorgu parametresiyle
     uydurulabilen bir "iddia", hic iddia olmamasindan kotudur.
 
-    Cevrim ALIS ILE SATISI YER DEGISTIRIR: asagi token'i 0.40'tan
-    SATABILMEK, yukarinin 0.60'tan ALINABILMESI demektir. Sadece ortayi
-    tumlemek, bir satiri kendi icinde tutarsiz birakirdi (orta yukari
-    olceginde, uclar asagi olceginde).
+    Cevrim ALIS ILE SATISI YER DEGISTIRIR - ve bu yuzden `ask` donusun
+    `bid` ucuna gider: asagi token'ini SATIS'indan (0.40) ALABILMEK,
+    yukariyi 0.60'tan SATABILMEK demektir; yani asaginin ask'i
+    yukarinin bid'idir. Donus `(1 - ask, 1 - bid)` tam olarak budur.
+    Sadece ortayi tumlemek, bir satiri kendi icinde tutarsiz birakirdi
+    (orta yukari olceginde, uclar asagi olceginde).
     """
     bid, ask = top
     if side == "up":

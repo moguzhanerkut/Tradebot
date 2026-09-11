@@ -251,6 +251,16 @@ async def step_clob(config, markets: list, seconds: float) -> dict:
     print("  ... dinleniyor")
 
     store = BookStore()
+    # Uretimdeki gibi PARCA SUZGECI ile uygulanir. Bu betik tek baglanti
+    # acar ve butun token'larina birden abone olur, yani suzgecsiz cagri da
+    # "dogru"dur - ama uretim artik parca basina suzuyor ve asagida basilan
+    # `bayat` (stale_drops) sutunu suzgecsiz olculdugunde uretimdekiyle
+    # KIYASLANAMAZ hale gelir: sunucu marketin butun girdilerini her aboneye
+    # yolladigi icin abone OLUNMAYAN token'larin girdileri de sayaca girer ve
+    # sayaci sisirir (bkz. BookStore.handle). Iki sayinin ayni adla
+    # karsilastirilabilmesi icin suzgec geciliyor. Kume sicak dongunun
+    # disinda bir kez kuruluyor.
+    token_filter = set(tokens)
     events: Counter = Counter()
     frames = 0
     # Bkz. step_rtds: sure soketin ICINDE olculur. CLOB'da fark buyuk -
@@ -279,7 +289,7 @@ async def step_clob(config, markets: list, seconds: float) -> dict:
                 # yeniden yazilmis bir kopyayi degil, calisan kodu olcmeli.
                 for msg in clob_ws._decode(raw):
                     events[msg.get("event_type") or "(event_type yok)"] += 1
-                    store.handle(msg)
+                    store.handle(msg, token_filter)
             elapsed = time.monotonic() - started
     except Exception as exc:
         error = repr(exc)

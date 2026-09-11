@@ -36,8 +36,33 @@ SCHEMA = [
     )
     """,
     # BU TABLOYU SORGULAYACAKLAR ICIN - veri kumesinin en sasirtici ozelligi:
-    # bir token icin ARDISIK iki ornekleme aninda satir olmamasi "toplanmadi"
-    # DEGIL, "defter degismedi" demektir. Toplayici defteri yalnizca icerigi
+    # bir token icin ARDISIK iki ornekleme aninda satir olmamasi UC AYRI
+    # SEYDEN BIRI olabilir ve ARSIVDE UCU DE AYNI GORUNUR:
+    #   (1) defter degismedi (asagidaki kural),
+    #   (2) o token'in BAGLANTI PARCASI olmustu ve sessizlik alarmi henuz
+    #       yeniden abone olmadi. Her baglanti yalnizca kendi token'larini
+    #       isliyor (parca basina suzgec), yani olu bir parca 8 token'i
+    #       birden susturur; yeniden abonelik ancak parcanin TAMAMI
+    #       TOKEN_SILENCE_RESTART_S = 90 saniye sessiz kalinca tetiklenir
+    #       (polybot/collector.py). O 90 saniye arsivde HICBIR iz birakmaz.
+    #   (3) ABONELIK YENILENDI. `_restart_clob` `reset_books` ile butun
+    #       defterleri bellekten siler; yeni snapshot'lar gelene kadar
+    #       `sample_books_once` yazacak hicbir defter bulamaz. Bu (2) gibi
+    #       tek bir parcayi degil, BUTUN token'lari ayni anda susturur.
+    #       2026-09-12 canli kosumunda olculdu: 100,9 dakikada 42 yenileme
+    #       (ortalama ~2,4 dakikada bir; yenileme token kumesi degisince
+    #       olur, sabit araliklarla degil) ve bunlarin 33'u ~10-11
+    #       saniyelik, arsivde tamamen isaretsiz bir bosluk uretti -
+    #       toplam ~346 s, yani kosumun ~%5,7'si. NADIR DEGIL.
+    # Forward-fill eden bir okuyucu ucunu de "defter ayni kaldi" diye
+    # yorumlar; (2) ve (3) halinde bu YANLIS ve okuyucu bunu veriden
+    # anlayamaz. (3) ayrica butun token'lari birlikte vurdugu icin
+    # "kac token canli" gibi enine bir kontrole de yakalanmaz.
+    # Canliligi ayirt etmek gerekiyorsa toplayicinin `feed_status`
+    # sayaclarina ya da gunlugundeki sessizlik/yeniden abone satirlarina
+    # bakilmali; `books` tek basina yetmez.
+    #
+    # (1) icin kural: Toplayici defteri yalnizca icerigi
     # (fiyat/boyut seviyeleri) en son arsivlenen goruntuden farkliysa yazar;
     # bir bosluk boyunca gecerli defter, bosluktan onceki son satirdir.
     # Bu yuzden "her saniye satir olmali" varsayan bir sorgu (ornegin sayim

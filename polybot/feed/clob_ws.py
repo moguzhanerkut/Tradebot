@@ -241,8 +241,10 @@ class BookStore:
         zaman damgasi arizasini gorunmez kilar.
 
         `None` = filtre yok, her girdi uygulanir: `BookStore` tek basina da
-        kullanilabilir olmali (testler ve `scripts/verify_live.py` boyle
-        kuruyor). Bos kume ise "hicbir sey" demektir, "hepsi" degil.
+        kullanilabilir olmali (testler boyle kuruyor). Bos kume ise "hicbir
+        sey" demektir, "hepsi" degil. Uretim yolu ve `scripts/verify_live.py`
+        ikisi de suzgec gecirir - aksi halde iki tarafin `stale_drops`
+        sayaclari ayni adi tasiyip farkli seyi olcerdi.
 
         Sicak yol oldugu icin kume ICERIDE kurulmaz; cagiran taraf parca
         basina bir kez kurup ayni nesneyi gecirir (bkz. `_shard_loop`).
