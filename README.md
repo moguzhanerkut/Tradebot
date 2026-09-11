@@ -91,7 +91,13 @@ Bu arşivi okuyacaklar için iki kritik nokta:
    demektir.** Toplayıcı defteri yalnızca içeriği (fiyat/boyut seviyeleri)
    en son arşivlenen görüntüden farklıysa yazar; bir boşluk boyunca geçerli
    defter, boşluktan önceki son satırdır. Okurken forward-fill gerekir.
-2. **`seq` bizim sayacımız değil**, kaynağın (CLOB) kendi milisaniye zaman
+2. **Ama her boşluk "değişmedi" demek değildir.** Abonelik yenilendiğinde
+   (token kümesi değişince) WebSocket kapanış el sıkışması ~10 saniyelik
+   gerçek bir kör nokta bırakır ve o aralıkta defter gerçekten değişmiş
+   olabilir. Ayırt etmek mümkün: "değişmedi" boşluğu tek token'da olur,
+   yenileme boşluğu tüm token'larda aynı anda. Birlikte susan pencereleri
+   forward-fill etmeyin. Ayrıntı: `docs/LIVE_VERIFICATION.md` §1.2.
+3. **`seq` bizim sayacımız değil**, kaynağın (CLOB) kendi milisaniye zaman
    damgasıdır ve token başına monoton olmayabilir. Sıralama için `ts`
    kullanın.
 

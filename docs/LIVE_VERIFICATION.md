@@ -103,6 +103,19 @@ döngülerin kapalı arşive yazma arızası).
   verir; forward-fill gerekir. Ölçülen etki (`3f36677` sonrası, 150 saniyelik
   bir koşumda): 7.056
   olası örneğin 3.169'u yazıldı, 3.887'si (%55) değişmediği için atlandı.
+- **Her boşluk "değişmedi" demek DEĞİLDİR: abonelik yenilemesi ~10 saniyelik
+  gerçek bir kör nokta bırakır.** Toplayıcı token kümesi değiştiğinde CLOB
+  aboneliğini yeniler; WebSocket kapanış el sıkışması yüzünden bu geçiş
+  sırasında ~10,1 saniye boyunca hiçbir defter örneği alınmaz (§4 açık madde 8).
+  O aralıkta defter gerçekten değişmiş olabilir ve forward-fill **yanlış**
+  defteri yayar. 30 saniyelik bir TWAP penceresine karşı bu, pencerenin üçte
+  birine kadar çıkabilir.
+
+  **Ayırt etmenin yolu var:** "değişmedi" boşluğu tek bir token'da olur,
+  yenileme boşluğu **tüm token'larda aynı anda**. Faz 2 okuyucusu, birden çok
+  token'ın aynı `ts` aralığında birlikte sustuğu pencereleri tespit edip o
+  aralıkları forward-fill etmek yerine **bilinmiyor** saymalıdır.
+
 - **`seq` ile bayat satır ayıklanamaz.** Bu belgenin eski hali "Faz 2
   tüketicisi `ts - seq` farkına bakarak bayat satırları ayıklayabilir"
   diyordu; **bu yöntem her iki yönde de yanlıştır** ve artık geçersizdir:
