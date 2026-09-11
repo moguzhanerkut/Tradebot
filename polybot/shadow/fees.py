@@ -31,8 +31,8 @@ verir. Dogrulanmamis bir alani kullanmak her ucreti sessizce degistirirdi;
 bu yuzden model olculmus kategori oranini kullanir ve alan, anlami
 dogrulanana kadar okunmaz.
 """
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Mapping
 
 from polybot.pricing._guards import require_finite
 
