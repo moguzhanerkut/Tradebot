@@ -233,10 +233,23 @@ def test_walk_forward_failure_is_its_own_failure_code(tmp_path):
     report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
                         shadow_pnl=15.0, walk_forward_ok=False)
     assert report.passed is False
-    assert GateFailure.WALK_FORWARD_FAILED in report.failures
+    # Dilimler KURULDU ve model bir dilimde YENILDI: iki walk-forward
+    # arizasindan ikincisi. Tek bir "walk_forward_failed" kodu, hic
+    # sinanmamis bir modelle sinanip kaybetmis bir modeli ayni
+    # gosterirdi.
+    assert GateFailure.WALK_FORWARD_FOLD_LOST in report.failures
+    assert GateFailure.WALK_FORWARD_NOT_RUN not in report.failures
     assert GateFailure.MODEL_LOST_TO_MARKET not in report.failures
     assert GateFailure.INSUFFICIENT_DATA not in report.failures
     assert any(not f.passed for f in report.walk_forward.folds)
+
+
+def test_unrun_walk_forward_is_not_the_same_code_as_a_lost_fold(tmp_path):
+    """24 markette dilim KURULAMAZ - bu, modelin ornek disinda
+    yenildigi anlamina gelmez."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert GateFailure.WALK_FORWARD_NOT_RUN in report.failures
+    assert GateFailure.WALK_FORWARD_FOLD_LOST not in report.failures
 
 
 def test_no_trades_is_not_the_same_as_zero_pnl(tmp_path):
@@ -288,6 +301,42 @@ def test_low_coverage_blocks_a_pass(tmp_path):
     assert report.excluded_total > 0
 
 
+def test_shadow_skips_block_a_pass_they_do_not_just_get_printed(tmp_path):
+    """Marketlerin cogu simule EDILEMEMISKEN kalanin PnL'i kanit degildir.
+
+    `ShadowResult.skipped` zaten sayiyordu; sayilmasi yetmez, KARARA
+    girmesi gerekir - yoksa 600 marketin 500'u defter kararmasindan
+    atlanmisken kalan 100'un kari "ucret ve slippage sonrasi pozitif"
+    diye raporlanir ve veri eksikligi kendini kanit olarak gosterir.
+    Gozlem tarafinin LOW_COVERAGE sartinin shadow tarafindaki ikizi.
+    """
+    plans = _plans(600, 0.18, 0.20, 15.0, True)
+    archive = build_archive(tmp_path, plans)
+    # Marketlerin yarisinin defteri karartiliyor: gozlem uretilebilsin
+    # diye KARAR ANINDAKI goruntu duruyor, sonrasi siliniyor - yani
+    # shadow motoru kuyrugu yeniden kuramiyor, kalibrasyon etkilenmiyor.
+    archive.query(
+        "DELETE FROM books WHERE CAST(substr(token_id, 3) AS INT) % 2 = 0 "
+        "AND ts > (SELECT min(ts) FROM books b2 WHERE b2.token_id = books.token_id)")
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(600) + timedelta(seconds=60))))
+    finally:
+        archive.close()
+    assert report.sample_size == 600, dict(report.excluded)
+    assert report.shadow_coverage is not None
+    assert report.shadow_coverage < 1.0
+    assert GateFailure.LOW_SHADOW_COVERAGE in report.failures
+    assert report.passed is False
+
+
+def test_full_shadow_coverage_leaves_no_shadow_coverage_failure(tmp_path):
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.shadow_coverage == pytest.approx(1.0)
+    assert GateFailure.LOW_SHADOW_COVERAGE not in report.failures
+
+
 # ----------------------------------------------------------------- kotasyon
 
 def test_quote_never_crosses_the_book():
@@ -324,6 +373,47 @@ def test_empty_archive_reports_zero_and_still_refuses(tmp_path):
     assert report.coverage is None
     assert GateFailure.LOW_COVERAGE not in report.failures
     assert report.describe()
+
+
+def test_loosened_thresholds_are_stamped_on_the_report(tmp_path):
+    """Esikler gevsetilmisse rapor bunu BASLIKTA soyler.
+
+    Kutuphane yolundan `required_markets=1, min_coverage=0.01,
+    folds=1, min_train=1, min_test=1` veren bir cagiran 8 marketle
+    "GECTI" ve cikis kodu 0 alabilir. Hicbir knob CLI'dan erisilebilir
+    degil, ama cikis koduna bakan bir CI adimi basariyi gorur. `[ORNEK
+    ICI]` damgasinin ayni deyimi: gevsetilmis her esik ADIYLA basilir.
+    """
+    archive = build_archive(tmp_path, _plans(8, 0.25, 0.25, None, True))
+    config = GateConfig(
+        required_markets=1, min_coverage=0.01,
+        research=ResearchConfig(
+            now=last_range_end(8) + timedelta(seconds=60),
+            folds=1, min_train=1, min_test=1),
+    )
+    try:
+        report = run_proof_gate(archive, config)
+    finally:
+        archive.close()
+    stamped = dict(report.non_default_thresholds)
+    assert "required_markets" in stamped
+    assert "min_coverage" in stamped
+    assert "folds" in stamped
+    assert "min_train" in stamped
+    assert "min_test" in stamped
+    head = report.describe().splitlines()[:3]
+    assert any("VARSAYILAN DISI ESIKLER" in line for line in head), head
+    assert any("required_markets" in line for line in head), head
+
+
+def test_default_thresholds_leave_no_stamp(tmp_path):
+    """Damga yalnizca gercekten gevsetildiginde basilmali; her raporda
+    gorunseydi okuyan onu gormemeyi ogrenirdi."""
+    report = _gate_with(tmp_path, n=24)
+    assert "required_markets" not in report.non_default_thresholds
+    assert "min_coverage" not in report.non_default_thresholds
+    assert "folds" not in report.non_default_thresholds
+    assert "VARSAYILAN DISI ESIKLER" not in report.describe()
 
 
 def test_zero_required_markets_is_rejected_not_treated_as_enough():

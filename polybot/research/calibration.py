@@ -171,7 +171,10 @@ class ExcludeReason(StrEnum):
     BAD_BOOK_PRICE = "bad_book_price"        # 0-1 disi ya da capraz defter
 
 
-@dataclass(frozen=True)
+# `_fair_value_reason` icin; bkz. oradaki cakisma korumasi.
+_EXCLUDE_VALUES = frozenset(str(r) for r in ExcludeReason)
+
+
 class FilterReason(StrEnum):
     """Bir satirin ADAY BILE OLMAMA sebepleri - `ExcludeReason` DEGIL.
 
@@ -180,6 +183,18 @@ class FilterReason(StrEnum):
     sorusu disindadir. Ayni kovaya atilsalardi `sample_size + dusen =
     tamamlanmis` esitligi bozulur ve "kapsama" orani sessizce yanlis
     cikardi - ustelik her zaman IYI yonde, cunku payda sisirilirdi.
+
+    BURAYA `@dataclass` KOYMAYIN. Bir kez konuldu (bir yama, alttaki
+    `Observation`in dekoratorunu bu sinifa kaydirdi) ve sonucu tam olarak
+    bu sinifin onlemek icin var oldugu seydi: dataclass BOS bir alan
+    demetinden `__eq__`/`__hash__` uretir, yani IKI UYE AYNI ANAHTAR olur
+    ve `filtered` sozlugu iki sayimi tek satirda toplar. Ustelik `str`
+    kendi `__ne__`'sini getirdigi icin ayni iki uye icin `a == b` de
+    `a != b` de True donuyordu - yani tutarsizlik, esitligi hangi yonden
+    sorduguna gore gizleniyordu. Canli arsivde (5 dakikalik marketler VE
+    bitmemis bir 15 dakikalik market) rapor tek satir basti ve okuyan
+    insan o sayiyi saf `wrong_horizon` sandi. Hicbir sey hata vermedi:
+    toplamlar dogru kaldi, yalnizca AYRIM kayboldu.
     """
     NOT_ENDED = "not_ended"            # aralik henuz bitmemis
     WRONG_HORIZON = "wrong_horizon"    # bu kapinin ufku disinda
@@ -307,6 +322,15 @@ class ResearchConfig:
             raise ValueError("en az bir strike konvansiyonu gerekli")
         if not self.vol_halflives_s:
             raise ValueError("en az bir vol yari omru gerekli")
+        # TEKRAR EDEN ADAY SESSIZCE KAYBOLUR: `per_candidate` sozluk
+        # anahtari olarak `Candidate` kullaniyor, yani ayni (konvansiyon,
+        # yari omur) cifti ikinci kez verildiginde izgara sessizce
+        # kuculur ve "6 aday denendi" raporu yanlis olur.
+        if len(set(self.conventions)) != len(self.conventions):
+            raise ValueError(f"konvansiyon tekrar ediyor: {self.conventions}")
+        if len(set(self.vol_halflives_s)) != len(self.vol_halflives_s):
+            raise ValueError(
+                f"vol yari omru tekrar ediyor: {self.vol_halflives_s}")
         for halflife in self.vol_halflives_s:
             if not math.isfinite(halflife) or halflife <= 0.0:
                 raise ValueError(f"vol yari omru pozitif olmali: {halflife}")
@@ -623,8 +647,8 @@ def observations_for(
                 vol_model,
             )
             if fair is None:
-                reason = capture.take() or ExcludeReason.NO_FAIR_VALUE
-                _count(excluded, str(reason))
+                reason = _fair_value_reason(capture.take())
+                _count(excluded, reason)
                 continue
             bid, ask = data.book_top[market.market_id]
             vol_floor = at - timedelta(seconds=config.vol_lookback_s)
@@ -662,6 +686,32 @@ def observations_for(
         filtered=data.filtered,
         markets_seen=data.markets_seen,
     )
+
+
+def _fair_value_reason(captured: str | None) -> str:
+    """`fair_value`'nun sebep etiketini SAYILABILIR bir anahtara cevirir.
+
+    CAKISMA KORUMASI. `fair_value._skip`in etiketleri (`zero_sigma`,
+    `sparse_window`, ...) ile buradaki `ExcludeReason` degerleri AYRI
+    sozluklerden gelir ama AYNI sayacta bulusur. Bugun cakismiyorlar;
+    ama `fair_value` bir gun `no_book` adinda bir etiket eklerse iki
+    BAMBASKA sebep (o modulun dali ve bizim defter okumamiz) tek satirda
+    toplanir, toplamlar dogru kalir ve AYRIM sessizce kaybolur - bu
+    projenin imza defekti. Cakisma olursa etiket isaretlenir: ayni
+    satirda iki sey durmaktansa cirkin ama ayirt edilebilir bir ad
+    dursun.
+    """
+    if captured is None:
+        return str(ExcludeReason.NO_FAIR_VALUE)
+    if captured in _EXCLUDE_VALUES:
+        log.error(
+            "fair_value sebep etiketi %r bu modulun kendi sebebiyle "
+            "CAKISIYOR; %r olarak sayiliyor. Iki ayri ariza tek satirda "
+            "toplanmasin diye ad degistirildi - dogru cozum etiketlerden "
+            "birini yeniden adlandirmaktir.",
+            captured, f"fair_value:{captured}")
+        return f"fair_value:{captured}"
+    return captured
 
 
 def collect_observations(
@@ -710,6 +760,19 @@ class WalkForwardFold:
         return self.model_brier < self.market_brier
 
 
+class WalkForwardFailure(StrEnum):
+    """Walk-forward'in IKI ayri arizasi.
+
+    "Dilim kurulamadi" (veri yetersiz, model hakkinda HICBIR SEY
+    bilmiyoruz) ile "bir dilimde model piyasaya yenildi" (model hakkinda
+    kotu bir sey BILIYORUZ) ayni sey degil; tek bir koda cokerlerse
+    cagiran ikisini ayirt edemez ve "walk-forward tutmadi" cumlesi
+    ikisini de karsilar.
+    """
+    NOT_RUN = "walk_forward_not_run"
+    FOLD_LOST = "walk_forward_fold_lost"
+
+
 @dataclass(frozen=True)
 class WalkForwardResult:
     """Walk-forward'in tam muhasebesi.
@@ -721,15 +784,20 @@ class WalkForwardResult:
     """
 
     folds: tuple[WalkForwardFold, ...]
-    reasons: tuple[str, ...]
+    # (kod, metin) ciftleri - kod makine icin, metin insan icin.
+    failures: tuple[tuple[str, str], ...]
     observations: int
     candidates: tuple[Candidate, ...]
     common_markets: int
     dropped_for_comparability: int
 
     @property
+    def reasons(self) -> tuple[str, ...]:
+        return tuple(text for _, text in self.failures)
+
+    @property
     def passed(self) -> bool:
-        return not self.reasons
+        return not self.failures
 
     @property
     def selected(self) -> Candidate | None:
@@ -775,16 +843,19 @@ def walk_forward_from_data(
         by_candidate[c] = rows
 
     n = len(common)
-    reasons: list[str] = []
+    failures: list[tuple[str, str]] = []
     folds: list[WalkForwardFold] = []
     blocks = config.folds + 1
     block = n // blocks if blocks else 0
     if block < max(1, config.min_test) or block * blocks < config.min_train + config.min_test:
-        reasons.append(
-            f"walk-forward kurulamadi: {n} gozlem, {config.folds} dilim icin "
+        failures.append((
+            str(WalkForwardFailure.NOT_RUN),
+            f"walk-forward KURULAMADI: {n} gozlem, {config.folds} dilim icin "
             f"en az {config.min_train + config.min_test} gozlem gerekiyor "
-            f"(dilim basina >= {config.min_test} test)"
-        )
+            f"(dilim basina >= {config.min_test} test). Bu, modelin ornek "
+            f"disinda tutmadigi anlamina GELMEZ - hic sinanmadigi anlamina "
+            f"gelir."
+        ))
     else:
         for i in range(config.folds):
             train_end_idx = block * (i + 1)
@@ -820,25 +891,28 @@ def walk_forward_from_data(
                 market_brier=_brier_of(test, "market"),
             ))
         if not folds:
-            reasons.append(
-                f"walk-forward kurulamadi: {n} gozlemden tek bir gecerli "
+            failures.append((
+                str(WalkForwardFailure.NOT_RUN),
+                f"walk-forward KURULAMADI: {n} gozlemden tek bir gecerli "
                 f"dilim cikmadi (min_train={config.min_train}, "
-                f"min_test={config.min_test})"
-            )
+                f"min_test={config.min_test}). Model ornek disinda hic "
+                f"SINANMADI."
+            ))
         failed = [f for f in folds if not f.passed]
         if failed:
-            reasons.append(
-                "walk-forward TUTMADI: "
+            failures.append((
+                str(WalkForwardFailure.FOLD_LOST),
+                f"walk-forward TUTMADI ({len(folds)} dilim, {n} gozlem): "
                 + ", ".join(
                     f"dilim {f.index} ({f.chosen.label()}) model "
                     f"{f.model_brier:.4f} >= piyasa {f.market_brier:.4f}"
                     for f in failed
                 )
-            )
+            ))
 
     return WalkForwardResult(
         folds=tuple(folds),
-        reasons=tuple(reasons),
+        failures=tuple(failures),
         observations=n,
         candidates=candidates,
         common_markets=len(common),

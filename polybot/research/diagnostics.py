@@ -61,6 +61,49 @@ STRIKE_DIFFERENCE_TOL = 1e-9
 # kucuk buyukluk mertebesidir; altinda "kazanan" ilan etmek zar atmaktir.
 MIN_DIFFERING_MARKETS = 30
 
+# Karar 3'un HUKUM VERME esikleri. Karar 1 ayni dosyada 30 marketin
+# altinda kazanan ilan etmiyor; Karar 3'un daha gevsek olmasi icin bir
+# sebep yok - ustelik onun iki ayri yetersizligi var ve ikisi de tek
+# basina hukmu gecersiz kilar:
+#
+#   MIN_DENSITY_OBSERVATIONS - sira korelasyonunun isareti. 8 noktada
+#       rho=-0.41'in p degeri ~0.3'tur, yani yazi-tura.
+#   MIN_DENSITY_RANGE        - yogunlugun EN BUYUK/EN KUCUK orani.
+#       `SIGMA_SPREAD_TOL = 1.05` dokuz katlik bir aralikta kalibre
+#       edildi. %0.4'luk bir aralikta "kovalar arasi 2.7x" dort adet
+#       iki-noktali ortancanin orani demektir. Ham-tick GARCH sigma'si
+#       ~1/sqrt(yogunluk) ile olcekleniyor, yani 2x aralik ancak
+#       ~1.41x'lik bir sapma uretir - toleransin ayirt edebilecegi EN
+#       KUCUK aralik budur. Altinda hukum veri degil kurgu olur.
+MIN_DENSITY_OBSERVATIONS = 30
+MIN_DENSITY_RANGE = 2.0
+
+# Karar 2'nin GUVEN VEREN hukmu icin en az market sayisi. Karar 1 ve 3
+# ile ayni buyukluk ve ayni gerekce.
+#
+# ASIMETRIK, BILEREK: esik yalnizca "ihmal edilebilir" ve "sinirda"
+# hukumlerini baglar, "ANLAMLI"yi DEGIL. Bir tek gercek yon degisimi,
+# yaklasimin bir marketi ters cevirebildiginin KANITIDIR ve az ornekle
+# de gecerlidir; "hicbirinde degismedi" ise ancak yeterince bakildiysa
+# bir seydir. Yani esik, yalnizca sessizlestiren yonu kesiyor.
+MIN_APPROXIMATION_MARKETS = 30
+
+# Iki tanimin farkinin KAYAN NOKTA GURULTUSU sayildigi goreli esik.
+#
+# OLCULEREK BULUNDU, varsayilarak degil. Kapanis penceresindeki butun
+# tick'ler AYNI fiyattayken `mean(p)` tam o fiyattir ama
+# `exp(mean(ln p))` bir-iki ULP asagida/yukarida cikar. Strike de ayni
+# fiyat oldugundan `(V >= K)` iki tanim icin FARKLI sonuc verir ve olcum
+# 31/31 "yon degisti" raporlar - Jensen'la hicbir ilgisi olmayan, tamamen
+# IEEE-754 kaynakli bir alarm. Bu tam da aradigimiz sekil: tek bir sayi
+# (flips) iki ayri soruyu cevapliyordu - "yaklasim yonu degistirdi mi" ve
+# "iki hesap son bitte ayrildi mi".
+#
+# 1e-12, cift duyarlikli bir sayinin birkac ULP'sinin (2^-52 ~ 2.2e-16)
+# uzerinde ve gercek bir Jensen farkinin (olculen ortanca ~1e-8) dort kat
+# altinda: ikisini karistirmayan tek buyukluk mertebesi.
+LOG_PRICE_NOISE_TOL = 1e-12
+
 # Ham (duzensiz) tick'lerle GARCH capraz kontrolu icin parametreler.
 # Duragan (alpha+beta<1) ve kripto icin tipik; amac dogru bir sigma
 # uretmek DEGIL, YANLIS KULLANIMIN sapma yonunu olcmek - bu yuzden
@@ -140,6 +183,31 @@ def _brier(rows: Sequence[Observation], which: str) -> float | None:
     return sum((getter(o) - o.outcome) ** 2 for o in rows) / len(rows)
 
 
+def strikes_differ(values: Sequence[float]) -> bool:
+    """Iki (ya da daha cok) strike GERCEKTEN farkli mi?
+
+    TEK TANIM, TEK SABIT. Bu soru iki yerde soruluyor - kapi raporunun
+    "konvansiyonlarin GERCEKTEN ayristigi market" satiri ve Karar 1'in
+    alt kumesi - ve bir zamanlar iki FARKLI toleransla soruluyordu
+    (1e-12 ve 1e-9). BTC fiyatlarinda aradaki bin kat, ayni raporun bir
+    yerde "8", baska yerde "0" basmasina yetiyordu. Ayni soru iki cevap
+    veriyorsa en az biri yanlistir ve okuyan hangisi olduguna karar
+    veremez.
+    """
+    if len(values) < 2:
+        return False
+    base = max(abs(v) for v in values) or 1.0
+    return (max(values) - min(values)) / base > STRIKE_DIFFERENCE_TOL
+
+
+def relative_strike_gap(values: Sequence[float]) -> float:
+    """`strikes_differ`in olctugu goreli fark - raporlanmak icin."""
+    if len(values) < 2:
+        return 0.0
+    base = max(abs(v) for v in values) or 1.0
+    return (max(values) - min(values)) / base
+
+
 def compare_conventions(
     data: ResearchData, config: ResearchConfig
 ) -> ConventionComparison:
@@ -166,10 +234,9 @@ def compare_conventions(
     max_gap: float | None = None
     for market_id in common:
         strikes = [by_market[market_id][c].strike for c in conventions]
-        base = max(abs(s) for s in strikes) or 1.0
-        gap = (max(strikes) - min(strikes)) / base
+        gap = relative_strike_gap(strikes)
         max_gap = gap if max_gap is None else max(max_gap, gap)
-        if gap > STRIKE_DIFFERENCE_TOL:
+        if strikes_differ(strikes):
             differing.append(market_id)
     differing_set = set(differing)
 
@@ -248,6 +315,10 @@ class LogPriceApproximation:
     max_abs_rel_diff: float | None
     median_abs_moneyness: float | None
     flips: int
+    # Iki tanimin farki kayan nokta gurultusu mertebesinde kalan market
+    # sayisi. `flips`e KARISMAZ: "yaklasim yonu degistirdi" ile "iki
+    # hesap son bitte ayrildi" ayni sey degil.
+    numerically_tied: int
     verdict: str
 
     def describe(self) -> str:
@@ -271,6 +342,8 @@ class LogPriceApproximation:
             + ("yok" if self.median_abs_moneyness is None
                else f"{self.median_abs_moneyness:.3e}"),
             f"  KAPANIS YONU DEGISEN market: {self.flips}",
+            f"  iki tanim kayan nokta gurultusu kadar ayrilan market: "
+            f"{self.numerically_tied} (yon degisimi SAYILMAZ)",
             f"  SONUC: {self.verdict}",
         ]
         return "\n".join(lines)
@@ -290,8 +363,8 @@ def log_price_approximation(
     convention = convention or config.conventions[0]
     if not data.markets:
         return LogPriceApproximation(
-            0, 0, MappingProxyType({}), None, None, None, None, 0,
-            "olculemedi: tamamlanmis market yok")
+            0, 0, MappingProxyType({}), None, None, None, None, 0, 0,
+            "OLCULEMEDI: tamamlanmis market yok (n=0)")
 
     # Alt sinir ACILIS penceresini de kapsamali: strike oradan cikiyor.
     # Yalnizca kapanis penceresiyle sinirlansaydi, en eski market her
@@ -312,6 +385,7 @@ def log_price_approximation(
     moneyness: list[float] = []
     tick_counts: list[int] = []
     flips = 0
+    numerically_tied = 0
     for market in data.markets:
         window_s = float(market.twap_window_s or 0)
         symbols = symbols_for([market.asset])
@@ -337,41 +411,70 @@ def log_price_approximation(
 
         v_price = sum(prices) / len(prices)                      # Chainlink
         v_log = math.exp(sum(math.log(p) for p in prices) / len(prices))
+        gap = abs(v_log - v_price) / strike
         rel_diffs.append(abs(v_log / v_price - 1.0))
         moneyness.append(abs(v_price / strike - 1.0))
         tick_counts.append(len(window))
-        if (v_price >= strike) != (v_log >= strike):
+        if gap <= LOG_PRICE_NOISE_TOL:
+            # Bkz. LOG_PRICE_NOISE_TOL. Bu markette iki tanim IEEE-754
+            # icin AYNI sayidir; strike tam aralarina duserse "yon
+            # degisti" demek Jensen'a bir sey yuklemek olurdu.
+            numerically_tied += 1
+        elif (v_price >= strike) != (v_log >= strike):
             flips += 1
 
     measured = len(rel_diffs)
     if measured == 0:
         verdict = ("OLCULEMEDI: hicbir marketin kapanis penceresinde iki "
-                   "tanimi ayirmaya yetecek tick yok")
+                   f"tanimi ayirmaya yetecek tick yok (n=0 / "
+                   f"{len(data.markets)} market)")
         return LogPriceApproximation(
             len(data.markets), 0, MappingProxyType(skipped), None, None,
-            None, None, 0, verdict)
+            None, None, 0, numerically_tied, verdict)
 
     median_rel = _median(rel_diffs)
     median_money = _median(moneyness)
     max_rel = max(rel_diffs)
+    # HUKUM KENDI KAYDINI TASIR (Karar 3 ile ayni kural): olculen market
+    # sayisi ve kiyas olcegi metnin ICINDE durur, yoksa "ihmal
+    # edilebilir" cumlesi kac markete bakildigini kaybederek seyahat
+    # eder.
+    context = (
+        f"n={measured}, ortanca |V/K-1|="
+        + ("olculemedi" if median_money <= 0.0 else f"{median_money:.3e}")
+        + (f", {numerically_tied} markette iki tanim sayisal olarak ayni"
+           if numerically_tied else "")
+    )
     if flips > 0:
         verdict = (
             f"ANLAMLI: {flips} / {measured} markette iki tanim kapanis "
-            "yonunu FARKLI veriyor. Jensen duzeltmesi ihmal edilemez."
+            f"yonunu FARKLI veriyor. Jensen duzeltmesi ihmal edilemez. "
+            f"[{context}]"
+        )
+    elif measured < MIN_APPROXIMATION_MARKETS:
+        # Bkz. MIN_APPROXIMATION_MARKETS: "hicbirinde degismedi" ancak
+        # yeterince bakildiysa bir seydir.
+        verdict = (
+            f"OLCULEMEDI: yon degisimi gorulmedi ama ornek yetersiz "
+            f"({measured} < {MIN_APPROXIMATION_MARKETS} market) - "
+            f"yaklasimin IHMAL EDILEBILIR oldugunu soylemeye yetmez. "
+            f"[{context}]"
         )
     elif median_money > 0.0 and median_rel / median_money > 0.05:
         verdict = (
-            f"SINIRDA: yon hicbir markette degismedi ama yaklasim hatasi "
-            f"kapanis mesafesinin %{100 * median_rel / median_money:.1f}'i "
-            "kadar; ornek buyudukce yon degistiren market beklenmeli."
+            f"SINIRDA: {measured} marketin hicbirinde yon degismedi ama "
+            f"yaklasim hatasi kapanis mesafesinin "
+            f"%{100 * median_rel / median_money:.1f}'i kadar; ornek "
+            f"buyudukce yon degistiren market beklenmeli. [{context}]"
         )
     else:
         verdict = (
             f"IHMAL EDILEBILIR: {measured} markette yon HIC degismedi ve "
             f"hata, kapanisin strike'a uzakliginin "
-            f"%{100 * median_rel / median_money:.2f}'i kadar."
+            f"%{100 * median_rel / median_money:.2f}'i kadar. [{context}]"
             if median_money > 0.0 else
-            f"IHMAL EDILEBILIR: {measured} markette yon HIC degismedi."
+            f"IHMAL EDILEBILIR: {measured} markette yon HIC degismedi "
+            f"(kapanis strike'a TAM esit, kiyas olcegi yok). [{context}]"
         )
     return LogPriceApproximation(
         markets=len(data.markets),
@@ -382,6 +485,7 @@ def log_price_approximation(
         max_abs_rel_diff=max_rel,
         median_abs_moneyness=median_money,
         flips=flips,
+        numerically_tied=numerically_tied,
         verdict=verdict,
     )
 
@@ -414,6 +518,9 @@ class SigmaDensityReport:
     spearman_garch_raw: float | None
     sigma_spread_ewma: float | None
     sigma_spread_garch_raw: float | None
+    min_density: float | None
+    max_density: float | None
+    density_range: float | None
     buckets: tuple[DensityBucket, ...]
     garch_failures: int
     verdict: str
@@ -430,6 +537,12 @@ class SigmaDensityReport:
                else f"{self.spearman_garch_raw:+.3f}")
             + (f" ({self.garch_failures} pencerede hesaplanamadi)"
                if self.garch_failures else ""),
+            "  yogunluk araligi: "
+            + ("olculemedi" if self.density_range is None
+               else f"{self.min_density:.4g}..{self.max_density:.4g} tick/s "
+                    f"({self.density_range:.2f}x; hukum icin >= "
+                    f"{MIN_DENSITY_RANGE:.2f}x ve >= "
+                    f"{MIN_DENSITY_OBSERVATIONS} gozlem)"),
             "  kova ortancalarinin orani (en buyuk/en kucuk): EWMA="
             + ("yok" if self.sigma_spread_ewma is None
                else f"{self.sigma_spread_ewma:.4f}x")
@@ -537,8 +650,9 @@ def sigma_vs_density(
     n = len(densities)
     if n == 0:
         return SigmaDensityReport(
-            0, None, None, None, None, (), failures,
-            "OLCULEMEDI: tek bir gozlemin bile vol penceresi olculebilir degil")
+            0, None, None, None, None, None, None, None, (), failures,
+            "OLCULEMEDI: tek bir gozlemin bile vol penceresi olculebilir "
+            "degil (n=0)")
 
     paired = [(d, g) for d, g in zip(densities, sig_garch, strict=True)
               if g is not None]
@@ -566,13 +680,48 @@ def sigma_vs_density(
     spread_ewma = _spread([b.median_sigma_ewma for b in report_buckets])
     spread_garch = _spread([b.median_sigma_garch_raw for b in report_buckets])
 
+    lo_density, hi_density = min(densities), max(densities)
+    density_range = hi_density / lo_density if lo_density > 0.0 else None
+
+    # HUKUM KENDI KAYDINI TASIR. Bir hukum cumlesi alintilanabilir bir
+    # nesnedir ve alintilandigi yerde yaninda tablo olmaz; ornek
+    # buyuklugu ve yogunluk araligi metnin ICINDE durmali, yoksa
+    # "DIKKAT: EWMA sigma'si da yogunlukla iliskili" cumlesi 8 gozlemden
+    # ve %0.4'luk bir araliktan geldigini kaybederek seyahat eder.
+    # Canli kosumda tam bu oldu.
+    context = (f"n={n}, yogunluk {lo_density:.4g}..{hi_density:.4g} tick/s"
+               + ("" if density_range is None
+                  else f" ({density_range:.2f}x aralik)"))
+
     # BUYUKLUK, SIRALAMADAN AYRI SORULUR. Bkz. SIGMA_SPREAD_TOL.
     ewma_matters = spread_ewma is not None and spread_ewma > SIGMA_SPREAD_TOL
     garch_matters = spread_garch is not None and spread_garch > SIGMA_SPREAD_TOL
 
-    if rho_ewma is None:
-        verdict = ("OLCULEMEDI: yogunluk ya da sigma sabit; sira "
-                   "korelasyonu tanimsiz")
+    # YETERLILIK ONCE. Karar 1 ile ayni desen: esigin altinda HUKUM
+    # VERILMEZ. Iki yetersizlik AYRI AYRI adlandirilir; tek bir
+    # "yetersiz" ikisini de gosterirdi ve okuyan hangisini duzeltmesi
+    # gerektigini bilemezdi ("daha cok market topla" ile "akis hizi
+    # gercekten degisen bir donem bul" ayni is degil).
+    shortfalls = []
+    if n < MIN_DENSITY_OBSERVATIONS:
+        shortfalls.append(
+            f"gozlem sayisi yetersiz ({n} < {MIN_DENSITY_OBSERVATIONS})")
+    if density_range is None or density_range < MIN_DENSITY_RANGE:
+        shortfalls.append(
+            "yogunluk araligi cok dar ("
+            + ("olculemedi" if density_range is None
+               else f"{density_range:.2f}x < {MIN_DENSITY_RANGE:.2f}x")
+            + ")")
+
+    if shortfalls:
+        verdict = (
+            "OLCULEMEDI: " + " ve ".join(shortfalls)
+            + f" - {context}. Bu veride sigma ile yogunluk arasinda ne "
+            "iliski KURULABILIR ne de YOKLUGU gosterilebilir."
+        )
+    elif rho_ewma is None:
+        verdict = (f"OLCULEMEDI: yogunluk ya da sigma sabit; sira "
+                   f"korelasyonu tanimsiz - {context}")
     elif (rho_garch is not None and rho_garch < -0.3 and garch_matters
             and not (ewma_matters and rho_ewma < -0.3)):
         verdict = (
@@ -582,15 +731,17 @@ def sigma_vs_density(
             f"model daha emin gorunuyor. Desteklenen `EwmaVolModel` ayni "
             f"veride yalnizca "
             + ("olculemeyen" if spread_ewma is None else f"{spread_ewma:.4f}x")
-            + f" sapiyor (rho={rho_ewma:+.3f}), yani pratikte bagimsiz."
+            + f" sapiyor (rho={rho_ewma:+.3f}), yani pratikte bagimsiz. "
+            + f"[{context}]"
         )
     elif ewma_matters and abs(rho_ewma) >= 0.3:
         verdict = (
             f"DIKKAT: desteklenen EWMA sigma'si da yogunlukla iliskili "
             f"(rho={rho_ewma:+.3f}, kovalar arasi {spread_ewma:.2f}x). "
-            f"Isaret negatifse R1 sapmasi EWMA'da da var demektir; "
-            f"pozitifse mikroyapi gurultu tabani (EwmaVolModel "
-            f"docstring'i, 'KALAN SINIR') su yuze cikti."
+            f"Isaret negatifse R1 sapmasi EWMA'da da OLABILIR, pozitifse "
+            f"mikroyapi gurultu tabani (EwmaVolModel docstring'i, 'KALAN "
+            f"SINIR') su yuze cikmis OLABILIR - bu olcum hangisi oldugunu "
+            f"SOYLEMEZ, yalnizca bakilmasi gerektigini soyler. [{context}]"
         )
     else:
         verdict = (
@@ -600,7 +751,7 @@ def sigma_vs_density(
             + ("" if rho_garch is None else
                f"; ham-tick GARCH rho={rho_garch:+.3f}"
                + ("" if spread_garch is None else f", {spread_garch:.2f}x"))
-            + f". {n} gozlem."
+            + f". [{context}]"
         )
     return SigmaDensityReport(
         observations=n,
@@ -608,6 +759,9 @@ def sigma_vs_density(
         spearman_garch_raw=rho_garch,
         sigma_spread_ewma=spread_ewma,
         sigma_spread_garch_raw=spread_garch,
+        min_density=lo_density,
+        max_density=hi_density,
+        density_range=density_range,
         buckets=tuple(report_buckets),
         garch_failures=failures,
         verdict=verdict,

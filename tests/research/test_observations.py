@@ -15,6 +15,7 @@ from polybot.research.calibration import (
     ExcludeReason,
     FilterReason,
     ResearchConfig,
+    WalkForwardFailure,
     load_research_data,
     observations_for,
     walk_forward_from_data,
@@ -133,6 +134,42 @@ def test_unfinished_market_is_not_counted_as_a_completed_one(tmp_path):
     assert obs.excluded == {}
 
 
+def test_two_filter_reasons_survive_in_one_archive(tmp_path):
+    """AYNI ARSIVDE hem bekleyen hem baska-ufuk market varken IKI SATIR.
+
+    Bu tam olarak canli arsivin hali: 5 dakikalik marketler VE henuz
+    bitmemis bir 15 dakikalik market. Iki sebep tek anahtara cokerse
+    rapor tek bir satir basar ve okuyan insan o sayiyi saf
+    `wrong_horizon` sanir. Sayimlarin toplami dogru kaldigi icin hicbir
+    sey hata vermez - projenin imza defekti: iki kategori birlesir ve
+    insanin okudugu surum daha SAKIN olan olur.
+    """
+    archive = build_archive(tmp_path, _plans(6))
+    archive.query(
+        "UPDATE markets SET horizon_s = 300 "
+        "WHERE slug IN ('btc-updown-15m-00000', 'btc-updown-15m-00001')")
+    try:
+        # Saat oyle ayarlandi ki son iki market henuz bitmemis olsun.
+        obs = _observe(archive, _config(6, now=last_range_end(4)
+                                        + timedelta(seconds=1)))
+    finally:
+        archive.close()
+    assert FilterReason.NOT_ENDED != FilterReason.WRONG_HORIZON
+    assert dict(obs.filtered) == {
+        FilterReason.WRONG_HORIZON: 2,
+        FilterReason.NOT_ENDED: 2,
+    }
+    assert obs.markets_seen == 2
+    assert len(obs.observations) == 2
+
+
+def test_filter_and_exclude_reasons_never_share_a_key(tmp_path):
+    """Iki enum'un degerleri de cakismamali: ikisi ayni sozlukte
+    bulusmasa da ayni RAPORDA yan yana basiliyor."""
+    values = {str(r) for r in FilterReason} & {str(r) for r in ExcludeReason}
+    assert values == set()
+
+
 def test_non_15m_market_is_excluded_with_its_own_reason(tmp_path):
     archive = build_archive(tmp_path, _plans(3))
     archive.query(
@@ -209,7 +246,12 @@ def test_walk_forward_refuses_to_run_on_too_little_data(tmp_path):
         archive.close()
     assert result.passed is False
     assert result.folds == ()
-    assert any("walk-forward kurulamadi" in r for r in result.reasons)
+    codes = [code for code, _ in result.failures]
+    # "SINANMADI" ile "YENILDI" ayri kodlar: birincisi model hakkinda
+    # hicbir sey bilmedigimizi, ikincisi kotu bir sey bildigimizi soyler.
+    assert codes == [WalkForwardFailure.NOT_RUN]
+    assert any("KURULAMADI" in r for r in result.reasons)
+    assert any("hic SINANMADI" in r or "GELMEZ" in r for r in result.reasons)
 
 
 def test_walk_forward_folds_are_time_ordered_and_do_not_overlap(tmp_path):

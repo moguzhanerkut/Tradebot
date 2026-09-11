@@ -34,7 +34,7 @@ import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -57,6 +57,7 @@ from polybot.research.diagnostics import (
     compare_conventions,
     log_price_approximation,
     sigma_vs_density,
+    strikes_differ,
 )
 from polybot.shadow.engine import MakerOrder, ShadowEngine, ShadowResult
 from polybot.store.writer import Archive
@@ -86,11 +87,19 @@ class GateFailure(StrEnum):
     """`passed=False`in SEBEBI - dordu birden ayri ayri sayilir."""
     INSUFFICIENT_DATA = "insufficient_data"
     LOW_COVERAGE = "low_coverage"
+    # Gozlem tarafinin degil SIMULASYON tarafinin kapsamasi. Ayri kod:
+    # "market fiyatlanamadi" ile "market simule edilemedi" farkli
+    # arizalar ve farkli insanlarin isi.
+    LOW_SHADOW_COVERAGE = "low_shadow_coverage"
     NO_SCORE = "no_score"
     MODEL_LOST_TO_MARKET = "model_lost_to_market"
     SHADOW_NO_TRADES = "shadow_no_trades"
     SHADOW_PNL_NOT_POSITIVE = "shadow_pnl_not_positive"
-    WALK_FORWARD_FAILED = "walk_forward_failed"
+    # IKI AYRI WALK-FORWARD ARIZASI (bkz. `WalkForwardFailure`): model
+    # ornek disinda SINANMADI ile model ornek disinda YENILDI ayni sey
+    # degil. `walk_forward_failed` ikisini de karsilardi.
+    WALK_FORWARD_NOT_RUN = "walk_forward_not_run"
+    WALK_FORWARD_FOLD_LOST = "walk_forward_fold_lost"
     CONVENTION_DISAGREEMENT = "convention_disagreement"
 
 
@@ -248,6 +257,7 @@ class ProofGateReport:
     vol_halflife_s: float
     convention_selected_out_of_sample: bool
     per_convention: Mapping[str, tuple[float | None, float | None]]
+    per_convention_n: Mapping[str, int]
     conventions_differ_on: int
 
     shadow_pnl: float | None
@@ -259,10 +269,16 @@ class ProofGateReport:
     shadow_adverse_bps: float | None
     shadow_skipped: Mapping[str, int]
     shadow_markets_without_orders: int
+    shadow_markets_requested: int
+    shadow_markets_simulated: int
+    shadow_coverage: float | None
 
     walk_forward: WalkForwardResult
     reliability: tuple[ReliabilityBin, ...]
     observations: tuple[Observation, ...]
+    # Modul sabitlerinden FARKLI her esik: ad -> "deger (varsayilan: X)".
+    # Bos degilse rapor basligina damga basilir.
+    non_default_thresholds: Mapping[str, str]
     elapsed_s: float
     book_queries: int
 
@@ -273,8 +289,18 @@ class ProofGateReport:
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
         head = "GECTI" if self.passed else "GECMEDI"
-        lines = [
-            f"=== KANIT KAPISI: {head} ===",
+        lines = [f"=== KANIT KAPISI: {head} ==="]
+        if self.non_default_thresholds:
+            # DAMGA BASLIKTA. `[ORNEK ICI]` ile ayni deyim: gevsetilmis
+            # bir esikle alinan "GECTI", varsayilan esiklerle alinan
+            # "GECTI" gibi OKUNMAMALI. En sakin okuma bile (ilk uc satir)
+            # bunu gormeli.
+            lines.append(
+                "[VARSAYILAN DISI ESIKLER: "
+                + ", ".join(f"{k}={v}" for k, v in
+                            sorted(self.non_default_thresholds.items()))
+                + "]")
+        lines += [
             f"ornek buyuklugu : {self.sample_size} / {self.required_markets} market",
             f"tamamlanmis     : {self.markets_completed} market"
             + (f", kapsama {self.coverage:.1%}" if self.coverage is not None
@@ -297,9 +323,13 @@ class ProofGateReport:
 
         model = "yok" if self.model_brier is None else f"{self.model_brier:.5f}"
         market = "yok" if self.market_brier is None else f"{self.market_brier:.5f}"
+        # Her Brier satiri KENDI n'ini tasir: bu satirlar rapordan
+        # kopariliip tek basina alintilanan satirlardir ve 24 marketlik
+        # bir Brier farki ile 600 marketlik bir Brier farki ayni
+        # cumleye benzer.
         lines += [
-            f"Brier model     : {model}",
-            f"Brier piyasa    : {market}",
+            f"Brier model     : {model}  (n={self.sample_size})",
+            f"Brier piyasa    : {market}  (n={self.sample_size})",
             f"konvansiyon     : {self.convention} (hl={self.vol_halflife_s:g}s)"
             + ("" if self.convention_selected_out_of_sample
                else "  [ORNEK ICI - walk-forward secemedi]"),
@@ -308,7 +338,7 @@ class ProofGateReport:
         ]
         for name, (m_brier, k_brier) in sorted(self.per_convention.items()):
             lines.append(
-                f"    {name:<14} model="
+                f"    {name:<14} n={self.per_convention_n[name]:<6} model="
                 + ("yok" if m_brier is None else f"{m_brier:.5f}")
                 + "  piyasa="
                 + ("yok" if k_brier is None else f"{k_brier:.5f}")
@@ -316,7 +346,11 @@ class ProofGateReport:
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [
-            f"shadow PnL      : {pnl}   [status={self.shadow_status}]",
+            f"shadow PnL      : {pnl}   [status={self.shadow_status}]"
+            + (f"  (simule {self.shadow_markets_simulated}/"
+               f"{self.shadow_markets_requested} market"
+               + ("" if self.shadow_coverage is None
+                  else f", kapsama {self.shadow_coverage:.1%}") + ")"),
             f"    brut={self.shadow_gross_pnl:+.4f} ucret={self.shadow_fees:.4f} "
             f"rebate={self.shadow_rebates:.4f}",
             "    dolum orani="
@@ -367,6 +401,42 @@ class ProofGateReport:
         return "\n".join(lines)
 
 
+def _non_default_thresholds(config: GateConfig) -> dict[str, str]:
+    """Modul varsayilanindan SAPAN her esigi adiyla dondurur.
+
+    NEDEN GEREKLI: butun esikler parametredir (dogru), ama gevsetilmis
+    esiklerle alinan bir "GECTI" ve sifir cikis kodu, varsayilan
+    esiklerle alinanla AYNI gorunurdu. Cikis koduna bakan bir CI adimi
+    ikisini ayirt edemezdi. Hicbir knob CLI'dan erisilebilir degil - yani
+    bu kutuphane yanlis kullanimi, canli bir acik degil - ama "iki durum
+    tek goruntuye cokuyor ve insanin okudugu surum daha SAKIN olan"
+    seklinin ta kendisi.
+
+    Karsilastirma dataclass ALAN VARSAYILANLARINA gore yapilir, elle
+    tutulan bir listeye gore degil: yeni bir esik eklendiginde burayi
+    guncellemeyi unutmak, o esigi sessizce damgasiz birakirdi.
+    """
+    stamped: dict[str, str] = {}
+
+    def walk(obj, skip: frozenset[str]) -> None:
+        for field_info in fields(obj):
+            if field_info.name in skip:
+                continue
+            default = field_info.default
+            if default is MISSING:
+                continue
+            value = getattr(obj, field_info.name)
+            if value != default:
+                stamped[field_info.name] = f"{value!r} (varsayilan: {default!r})"
+
+    # `research` ic config; `now` bir esik degil, testlerin duvar saatini
+    # sabitleme knob'u - damgalanirsa damga her testte gorunur ve okuyan
+    # onu gormemeyi ogrenir.
+    walk(config, frozenset({"research"}))
+    walk(config.research, frozenset({"now"}))
+    return stamped
+
+
 def _conventions_differ_on(
     by_convention: Mapping[str, ObservationSet]
 ) -> int:
@@ -389,7 +459,10 @@ def _conventions_differ_on(
     for values in strikes.values():
         if len(values) < len(sets):
             continue
-        if max(values) - min(values) > 1e-12 * max(1.0, abs(values[0])):
+        # TEK TANIM. Bu satir bir zamanlar kendi toleransini (1e-12)
+        # tasiyordu ve Karar 1 baskasini (1e-9); ayni rapor ayni soruya
+        # iki farkli sayi veriyordu.
+        if strikes_differ(values):
             differ += 1
     return differ
 
@@ -475,6 +548,28 @@ def run_proof_gate(
              f"Brier: model {model_brier:.5f} piyasayi "
              f"{market_brier:.5f} YENEMEDI")
 
+    # --- Ek sart: SIMULASYON kapsamasi. Gozlem kapsamasinin
+    # (LOW_COVERAGE) shadow tarafindaki ikizi ve AYNI sebeple var:
+    # 500 marketin 400'u defter kararmasindan atlanmisken kalan 100'un
+    # PnL'i "ucret ve slippage sonrasi pozitif" diye raporlanirsa, veri
+    # eksikligi yine kendini KANIT olarak gosterir. `ShadowResult`
+    # atlamalari zaten sayiyor; sayilmasi yetmez, KARARA girmesi
+    # gerekir.
+    #
+    # EMIRSIZ MARKETLER PAYDADAN DUSULMEZ AMA ATLAMA SAYILMAZ: kenar
+    # gormedigi icin kotasyon vermemek bir KARARDIR, veri eksigi degil.
+    shadow_coverage = (
+        None if shadow.markets_requested == 0
+        else 1.0 - shadow.skipped_total / shadow.markets_requested)
+    if shadow_coverage is not None and shadow_coverage < config.min_coverage:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(
+            shadow.skipped.items(), key=lambda kv: (-kv[1], kv[0])))
+        fail(GateFailure.LOW_SHADOW_COVERAGE,
+             f"SHADOW KAPSAMASI DUSUK: istenen {shadow.markets_requested} "
+             f"marketin {shadow.skipped_total}'i simule EDILEMEDI "
+             f"({shadow_coverage:.1%} < {config.min_coverage:.0%}); "
+             f"atlamalar: {detail or 'yok'}")
+
     # --- Sart 3: ucret ve rebate sonrasi PnL pozitif
     if shadow.pnl is None:
         fail(GateFailure.SHADOW_NO_TRADES,
@@ -485,9 +580,10 @@ def run_proof_gate(
              f"shadow PnL ucret ve rebate sonrasi pozitif DEGIL: "
              f"{shadow.pnl:+.4f}")
 
-    # --- Sart 4: walk-forward
-    for text in wf.reasons:
-        failures.append(str(GateFailure.WALK_FORWARD_FAILED))
+    # --- Sart 4: walk-forward. Kodu KAYNAKTAN gelir; burada tek bir
+    # koda indirgenseydi "sinanmadi" ile "yenildi" ayni gorunurdu.
+    for code, text in wf.failures:
+        failures.append(code)
         reasons.append(text)
 
     # --- Ek sart: konvansiyonlar sart 1 uzerinde ANLASMALI
@@ -527,6 +623,9 @@ def run_proof_gate(
             name: (s.model_brier(), s.market_brier())
             for name, s in by_convention.items()
         }),
+        per_convention_n=MappingProxyType({
+            name: len(s.observations) for name, s in by_convention.items()
+        }),
         conventions_differ_on=differ_on,
         shadow_pnl=shadow.pnl,
         shadow_status=shadow.status.value,
@@ -537,9 +636,13 @@ def run_proof_gate(
         shadow_adverse_bps=shadow.adverse_selection_bps,
         shadow_skipped=shadow.skipped,
         shadow_markets_without_orders=shadow.markets_without_orders,
+        shadow_markets_requested=shadow.markets_requested,
+        shadow_markets_simulated=shadow.markets_simulated,
+        shadow_coverage=shadow_coverage,
         walk_forward=wf,
         reliability=tuple(curve),
         observations=observations,
+        non_default_thresholds=_non_default_thresholds(config),
         elapsed_s=time.perf_counter() - started,
         book_queries=data.book_queries,
     )
