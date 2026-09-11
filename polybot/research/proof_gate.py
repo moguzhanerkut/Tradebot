@@ -1,0 +1,600 @@
+"""Kanit kapisi: bu model hic para riskine deger mi?
+
+Spec Bolum 8'in DORT sarti burada kodlanir:
+
+  1. Modelin Brier skoru PIYASA FIYATININ Brier skorunu yenmeli
+  2. En az 500 tamamlanmis 15 dakikalik market
+  3. Ucret ve slippage sonrasi shadow PnL pozitif
+  4. Walk-forward'da tutmali - egitim penceresinin DISINDA da
+
+BU MODULUN EN ONEMLI DAVRANISI GECIRMEMEKTIR. Arsivde bugun birkac
+saatlik veri var; durust cikti "GECMEDI - YETERSIZ VERI: N / 500"dir.
+"Elimizdeki 24 marketle iyi gorunuyor" DEMEZ. Kendi projesini pohpohlayan
+bir kapi, hic kapi olmamasindan kotudur: ondan sonraki adim gercek para.
+
+DORT AYRI "GECMEDI" DORT AYRI SEBEP DONDURUR. `passed=False` tek basina
+"veri yetersiz" ile "model piyasaya yenildi" ile "maliyetten sonra
+zarar" ile "walk-forward tutmadi" arasindaki farki silerdi; ve bu proje
+boyunca ON BIR kez bulunan defektin sekli tam olarak budur - beklenmedik
+bir sebeple saglanan bir sart sistemi SESSIZLESTIRIR.
+
+DUSEN MARKETLER SAYILIR VE RAPORLANIR. Bir kapinin uretebilecegi en kotu
+cikti, sessizce atilmis marketlerin uzerinde duran bir `passed=True`'dur:
+veri eksikligi o zaman kendini KANIT olarak gosterir. Bu yuzden burada
+BESINCI bir sart var (spec'te yok, bilerek eklendi): tamamlanmis
+marketlerin `min_coverage`'indan azi gozleme donusuyorsa kapi GECMEZ ve
+dusen her market sebebiyle yazilir.
+
+`python -m polybot.research.proof_gate` arsive karsi kosar ve raporu
+basar.
+"""
+import argparse
+import logging
+import math
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from types import MappingProxyType
+
+from polybot.core.types import Market
+from polybot.research.calibration import (
+    Candidate,
+    Observation,
+    ObservationSet,
+    ReliabilityBin,
+    ResearchConfig,
+    ResearchData,
+    WalkForwardResult,
+    load_research_data,
+    observations_for,
+    reliability_curve,
+    walk_forward_from_data,
+)
+from polybot.research.diagnostics import (
+    compare_conventions,
+    log_price_approximation,
+    sigma_vs_density,
+)
+from polybot.shadow.engine import MakerOrder, ShadowEngine, ShadowResult
+from polybot.store.writer import Archive
+
+log = logging.getLogger(__name__)
+
+# Spec Bolum 8, sart 2. Sayinin kendisi pazarlik konusu DEGIL: 500
+# tamamlanmis 15 dakikalik market, model ile piyasa arasindaki 0.02'lik
+# bir Brier farkinin gurultuden ayirt edilebilmesi icin gereken buyukluk.
+REQUIRED_MARKETS = 500
+
+# Kotasyon politikasi. Marj, modelin kendi fiyatindan ne kadar geride
+# durdugumuz: sifir marjla "adil" fiyattan kotasyon vermek, model
+# haklıyken bile beklenen kari sifirlar ve her hatada zarar ettirir.
+DEFAULT_QUOTE_MARGIN = 0.02
+DEFAULT_QUOTE_SIZE = 10.0
+# CLOB fiyat adimi (0.001 $). Kotasyon izgaraya OTURTULUR; izgara disi bir
+# fiyat gercekte kabul edilmez ve simulasyonda dolan bir emir gercekte hic
+# var olmazdi.
+PRICE_TICK = 0.001
+
+# Tamamlanmis marketlerin en az bu orani gozleme donusmeli.
+DEFAULT_MIN_COVERAGE = 0.80
+
+
+class GateFailure(StrEnum):
+    """`passed=False`in SEBEBI - dordu birden ayri ayri sayilir."""
+    INSUFFICIENT_DATA = "insufficient_data"
+    LOW_COVERAGE = "low_coverage"
+    NO_SCORE = "no_score"
+    MODEL_LOST_TO_MARKET = "model_lost_to_market"
+    SHADOW_NO_TRADES = "shadow_no_trades"
+    SHADOW_PNL_NOT_POSITIVE = "shadow_pnl_not_positive"
+    WALK_FORWARD_FAILED = "walk_forward_failed"
+    CONVENTION_DISAGREEMENT = "convention_disagreement"
+
+
+@dataclass(frozen=True)
+class GateConfig:
+    """Kapinin knob'lari. Hicbir esik koda gomulu degil."""
+    research: ResearchConfig = field(default_factory=ResearchConfig)
+    required_markets: int = REQUIRED_MARKETS
+    min_coverage: float = DEFAULT_MIN_COVERAGE
+    quote_margin: float = DEFAULT_QUOTE_MARGIN
+    quote_size: float = DEFAULT_QUOTE_SIZE
+    price_tick: float = PRICE_TICK
+    category: str = "crypto"
+
+    def __post_init__(self) -> None:
+        """Bozuk esik SESSIZCE gecmez.
+
+        En tehlikelisi `required_markets=0`: kapi o zaman sifir gozlemle
+        de "yeterli veri" der ve ilk sart bir kosula degil bir yazim
+        hatasina baglanir.
+        """
+        if self.required_markets < 1:
+            raise ValueError(
+                f"required_markets en az 1 olmali: {self.required_markets}")
+        if not 0.0 < self.min_coverage <= 1.0:
+            raise ValueError(
+                f"min_coverage 0 ile 1 arasinda olmali: {self.min_coverage}")
+        for name in ("quote_margin", "quote_size", "price_tick"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} pozitif ve sonlu olmali: {value}")
+        if self.quote_margin >= 0.5:
+            # Marj 0.5'i asarsa hicbir olasilik kotasyon uretemez ve
+            # "kenar yok" ile "marj yanlis ayarlanmis" ayni gorunurdu.
+            raise ValueError(f"quote_margin 0.5'ten kucuk olmali: "
+                             f"{self.quote_margin}")
+
+
+def _floor_tick(value: float, tick: float) -> float:
+    """Fiyati izgaraya ASAGI yuvarlar (alis tarafi icin kotumser yon)."""
+    return round(math.floor(value / tick + 1e-9) * tick, 9)
+
+
+def _ceil_tick(value: float, tick: float) -> float:
+    """Fiyati izgaraya YUKARI yuvarlar (satis tarafi icin kotumser yon)."""
+    return round(math.ceil(value / tick - 1e-9) * tick, 9)
+
+
+@dataclass(frozen=True)
+class Quote:
+    side: str
+    price: float
+    size: float
+
+
+def quote_for(
+    prob: float, bid: float, ask: float, *,
+    margin: float, tick: float, size: float,
+) -> Quote | None:
+    """Modelin olasiligindan ve defter ustunden tek bir maker kotasyonu.
+
+    KURAL, IKI YONDE DE AYNI: modelin fiyatindan `margin` kadar GERIDE
+    dur, defteri gec ama ASLA carpma, ve yalnizca defteri IYILESTIREBILIYORSAN
+    kotasyon ver.
+
+      alis  : p = floor(min(prob - margin, ask - tick)); p > bid ise koy
+      satis : p = ceil (max(prob + margin, bid + tick)); p < ask ise koy
+
+    Defteri iyilestirmeyen (mevcut seviyeye katilan) bir kotasyon
+    kuyrugun arkasina girer ve bu simulatorde dolma sansi seviyedeki tum
+    hacim tukenmesine baglidir. Onu da kotasyon saymak, gercekte olmayan
+    bir dolum olasiligini modele sokardi.
+
+    Iki taraf da uymuyorsa `None` - "kenar yok" bir karardir, sifir
+    boyutlu bir emir DEGIL.
+    """
+    if not (math.isfinite(prob) and math.isfinite(bid) and math.isfinite(ask)):
+        raise ValueError(f"kotasyon girdisi sonlu olmali: {prob=} {bid=} {ask=}")
+    if not 0.0 <= prob <= 1.0:
+        raise ValueError(f"prob 0 ile 1 arasinda olmali: {prob}")
+    if not 0.0 < bid < ask < 1.0:
+        raise ValueError(f"defter ustu bozuk: {bid=} {ask=}")
+
+    buy = _floor_tick(min(prob - margin, ask - tick), tick)
+    if buy > bid and tick <= buy < prob:
+        return Quote("buy", buy, size)
+    sell = _ceil_tick(max(prob + margin, bid + tick), tick)
+    if sell < ask and prob < sell <= 1.0 - tick:
+        return Quote("sell", sell, size)
+    return None
+
+
+@dataclass(frozen=True)
+class QuoteStrategy:
+    """Onceden hesaplanmis kotasyonlari sunan strateji.
+
+    Kotasyonlar BURADA hesaplanmaz: `Strategy.orders_for` arsive erisemez
+    ve erismemeli. Gozlemler zaten modelin olasiligini ve defter ustunu
+    tasiyor; kapi onlardan emirleri kurar, motor yalnizca doldurur.
+    """
+    orders: Mapping[str, tuple[MakerOrder, ...]]
+
+    def orders_for(self, market: Market) -> Sequence[MakerOrder]:
+        return self.orders.get(market.market_id, ())
+
+
+def build_orders(
+    observations: Sequence[Observation], config: GateConfig
+) -> dict[str, tuple[MakerOrder, ...]]:
+    """Gozlemlerden maker emirleri. Kenar yoksa emir YOK."""
+    orders: dict[str, tuple[MakerOrder, ...]] = {}
+    for obs in observations:
+        quote = quote_for(
+            obs.model_prob, obs.book_bid, obs.book_ask,
+            margin=config.quote_margin, tick=config.price_tick,
+            size=config.quote_size,
+        )
+        if quote is None:
+            continue
+        orders[obs.market_id] = (MakerOrder(
+            market_id=obs.market_id,
+            token_id=obs.token_up,
+            side=quote.side,
+            price=quote.price,
+            size=quote.size,
+            placed_at=obs.decided_at,
+        ),)
+    return orders
+
+
+@dataclass(frozen=True)
+class ProofGateReport:
+    """Kapinin tam ciktisi. Sayilar AYRI SORULARI cevaplar.
+
+    `reasons` bostur ANCAK VE ANCAK `passed` True'dur. Her sebep
+    `failures` icinde makine-okunur bir kodla da durur: bir cagiranin
+    "hangi sart dustu" sorusunu string arayarak cevaplamasi, sebep metni
+    degistiginde sessizce bozulurdu.
+    """
+
+    passed: bool
+    sample_size: int
+    reasons: tuple[str, ...]
+    failures: tuple[str, ...]
+
+    required_markets: int
+    markets_completed: int
+    excluded: Mapping[str, int]
+    filtered: Mapping[str, int]
+    coverage: float | None
+
+    model_brier: float | None
+    market_brier: float | None
+    convention: str
+    vol_halflife_s: float
+    convention_selected_out_of_sample: bool
+    per_convention: Mapping[str, tuple[float | None, float | None]]
+    conventions_differ_on: int
+
+    shadow_pnl: float | None
+    shadow_status: str
+    shadow_gross_pnl: float
+    shadow_fees: float
+    shadow_rebates: float
+    shadow_fill_rate: float | None
+    shadow_adverse_bps: float | None
+    shadow_skipped: Mapping[str, int]
+    shadow_markets_without_orders: int
+
+    walk_forward: WalkForwardResult
+    reliability: tuple[ReliabilityBin, ...]
+    observations: tuple[Observation, ...]
+    elapsed_s: float
+    book_queries: int
+
+    @property
+    def excluded_total(self) -> int:
+        return sum(self.excluded.values())
+
+    def describe(self) -> str:
+        """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
+        head = "GECTI" if self.passed else "GECMEDI"
+        lines = [
+            f"=== KANIT KAPISI: {head} ===",
+            f"ornek buyuklugu : {self.sample_size} / {self.required_markets} market",
+            f"tamamlanmis     : {self.markets_completed} market"
+            + (f", kapsama {self.coverage:.1%}" if self.coverage is not None
+               else ", kapsama olculemedi"),
+        ]
+        if self.excluded:
+            lines.append("dusen marketler (sebep -> adet):")
+            for reason, count in sorted(self.excluded.items(),
+                                        key=lambda kv: (-kv[1], kv[0])):
+                lines.append(f"    {reason:<24} {count}")
+        else:
+            lines.append("dusen market yok")
+        if self.filtered:
+            # AYRI SAYAC: bunlar eksik veri DEGIL, kapinin sorusu disinda
+            # kalan satirlar. Ustteki kovaya karissalardi kapsama orani
+            # her zaman IYI yonde yanilirdi.
+            lines.append("kapinin sorusu disinda kalanlar (aday olmayan):")
+            for reason, count in sorted(self.filtered.items()):
+                lines.append(f"    {reason:<24} {count}")
+
+        model = "yok" if self.model_brier is None else f"{self.model_brier:.5f}"
+        market = "yok" if self.market_brier is None else f"{self.market_brier:.5f}"
+        lines += [
+            f"Brier model     : {model}",
+            f"Brier piyasa    : {market}",
+            f"konvansiyon     : {self.convention} (hl={self.vol_halflife_s:g}s)"
+            + ("" if self.convention_selected_out_of_sample
+               else "  [ORNEK ICI - walk-forward secemedi]"),
+            f"konvansiyonlarin GERCEKTEN ayristigi market: "
+            f"{self.conventions_differ_on}",
+        ]
+        for name, (m_brier, k_brier) in sorted(self.per_convention.items()):
+            lines.append(
+                f"    {name:<14} model="
+                + ("yok" if m_brier is None else f"{m_brier:.5f}")
+                + "  piyasa="
+                + ("yok" if k_brier is None else f"{k_brier:.5f}")
+            )
+
+        pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
+        lines += [
+            f"shadow PnL      : {pnl}   [status={self.shadow_status}]",
+            f"    brut={self.shadow_gross_pnl:+.4f} ucret={self.shadow_fees:.4f} "
+            f"rebate={self.shadow_rebates:.4f}",
+            "    dolum orani="
+            + ("yok" if self.shadow_fill_rate is None
+               else f"{self.shadow_fill_rate:.3f}")
+            + "  ters secim="
+            + ("olculemedi" if self.shadow_adverse_bps is None
+               else f"{self.shadow_adverse_bps:+.1f} bps"),
+            f"    emirsiz market={self.shadow_markets_without_orders}",
+        ]
+        if self.shadow_skipped:
+            lines.append("    shadow atlamalari: " + ", ".join(
+                f"{k}={v}" for k, v in sorted(self.shadow_skipped.items())))
+
+        wf = self.walk_forward
+        lines.append(
+            f"walk-forward    : {len(wf.folds)} dilim / {wf.observations} gozlem"
+            f" (karsilastirilabilirlik icin dusen: "
+            f"{wf.dropped_for_comparability})"
+        )
+        for fold in wf.folds:
+            mark = "gecti" if fold.passed else "KALDI"
+            lines.append(
+                f"    dilim {fold.index}: egitim {fold.train_size} -> test "
+                f"{fold.test_size}, secilen {fold.chosen.label()}, "
+                f"model {fold.model_brier:.5f} vs piyasa "
+                f"{fold.market_brier:.5f} [{mark}]"
+            )
+
+        lines.append("guvenilirlik egrisi (kova -> adet, gozlenen oran):")
+        for i, b in enumerate(self.reliability):
+            # "veri yok" ile 0.000 AYRI: ikincisi "bu araliktaki her
+            # tahmin yanlis cikti" demektir, birincisi "bu aralikta hic
+            # tahmin yok". Ayni hucrede ayni sayiyla gosterilselerdi
+            # modelin hic girmedigi bolge mukemmel kalibre gorunurdu.
+            rate = "veri yok" if b.observed_rate is None else f"{b.observed_rate:.3f}"
+            close = "]" if i == len(self.reliability) - 1 else ")"
+            lines.append(
+                f"    [{b.lower:.1f}, {b.upper:.1f}{close}  n={b.count:<6} {rate}")
+
+        if self.reasons:
+            lines.append("SEBEPLER:")
+            lines.extend(f"  - {r}" for r in self.reasons)
+        else:
+            lines.append("dort sartin dordu de saglandi.")
+        lines.append(
+            f"(sure {self.elapsed_s:.2f}s, defter sorgusu {self.book_queries})")
+        return "\n".join(lines)
+
+
+def _conventions_differ_on(
+    by_convention: Mapping[str, ObservationSet]
+) -> int:
+    """Iki konvansiyonun GERCEKTEN farkli strike urettigi market sayisi.
+
+    Bu sayi olmadan konvansiyon karsilastirmasi anlamsizdir: 60 saniyelik
+    pencerede tek tick varsa uretilen "TWAP" spot ile SAYISAL OLARAK
+    AYNIDIR ve iki konvansiyon ayni Brier'i verir. O durumda "ikisi de
+    ayni derecede iyi" degil, "veri ayrimi yapacak kadar yogun degil"
+    dogru cumledir.
+    """
+    sets = list(by_convention.values())
+    if len(sets) < 2:
+        return 0
+    strikes: dict[str, list[float]] = {}
+    for obs_set in sets:
+        for obs in obs_set.observations:
+            strikes.setdefault(obs.market_id, []).append(obs.strike)
+    differ = 0
+    for values in strikes.values():
+        if len(values) < len(sets):
+            continue
+        if max(values) - min(values) > 1e-12 * max(1.0, abs(values[0])):
+            differ += 1
+    return differ
+
+
+def run_proof_gate(
+    archive: Archive, config: GateConfig | None = None,
+    *, data: ResearchData | None = None,
+) -> ProofGateReport:
+    """Dort sarti olcer ve GECIP GECMEDIGINI sebepleriyle doner.
+
+    `data` verilirse arsiv TEKRAR okunmaz; teshisler ayni okumayi
+    paylasabilsin diye var (bkz. `main`). Verilmezse burada okunur.
+    """
+    config = config or GateConfig()
+    started = time.perf_counter()
+    rc = config.research
+
+    if data is None:
+        data = load_research_data(archive, rc)
+    wf = walk_forward_from_data(data, rc)
+    selected = wf.selected
+    out_of_sample = selected is not None
+    if selected is None:
+        # Walk-forward aday SECEMEDI (dilim kurulamadi). Izgaranin ilk
+        # adayiyla olculur ve bu ACIKCA raporlanir: ornek ici bir secim,
+        # ornek disi bir secim gibi gorunmemeli.
+        selected = rc.candidates()[0]
+
+    by_convention = {
+        conv.value: observations_for(
+            data, Candidate(conv, selected.vol_halflife_s), rc)
+        for conv in rc.conventions
+    }
+    obs_set = by_convention[selected.convention.value]
+    observations = obs_set.observations
+    sample_size = len(observations)
+
+    model_brier = obs_set.model_brier()
+    market_brier = obs_set.market_brier()
+    curve = (reliability_curve([o.model_prob for o in observations],
+                               [o.outcome for o in observations], bins=10)
+             if observations else ())
+
+    orders = build_orders(observations, config)
+    engine = ShadowEngine(archive, category=config.category)
+    shadow: ShadowResult = engine.replay(
+        QuoteStrategy(MappingProxyType(dict(orders))),
+        [o.market_id for o in observations],
+    )
+
+    reasons: list[str] = []
+    failures: list[str] = []
+
+    def fail(code: GateFailure, text: str) -> None:
+        failures.append(str(code))
+        reasons.append(text)
+
+    # --- Sart 2: ornek buyuklugu. ILK sirada, cunku digerlerinin hepsi
+    # bu sayinin uzerinde durur: 24 marketlik bir Brier farki gurultudur
+    # ve "model piyasayi yendi" diye okunmamalidir.
+    if sample_size < config.required_markets:
+        fail(GateFailure.INSUFFICIENT_DATA,
+             f"GECMEDI - YETERSIZ VERI: {sample_size} / "
+             f"{config.required_markets} market")
+
+    # --- Ek sart: dusen marketler. Sessizce atilmis marketlerin uzerinde
+    # duran bir "gecti", bu kapinin uretebilecegi en kotu ciktidir.
+    coverage = obs_set.coverage
+    if coverage is not None and coverage < config.min_coverage:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(
+            obs_set.excluded.items(), key=lambda kv: (-kv[1], kv[0])))
+        fail(GateFailure.LOW_COVERAGE,
+             f"KAPSAMA DUSUK: tamamlanmis {obs_set.markets_seen} marketin "
+             f"yalnizca {sample_size}'i olculebildi ({coverage:.1%} < "
+             f"{config.min_coverage:.0%}); dusenler: {detail or 'yok'}")
+
+    # --- Sart 1: model piyasayi yenmeli
+    if model_brier is None or market_brier is None:
+        fail(GateFailure.NO_SCORE,
+             "Brier skoru hesaplanamadi: tek bir gozlem bile uretilemedi")
+    elif not model_brier < market_brier:
+        fail(GateFailure.MODEL_LOST_TO_MARKET,
+             f"Brier: model {model_brier:.5f} piyasayi "
+             f"{market_brier:.5f} YENEMEDI")
+
+    # --- Sart 3: ucret ve rebate sonrasi PnL pozitif
+    if shadow.pnl is None:
+        fail(GateFailure.SHADOW_NO_TRADES,
+             f"shadow PnL yok: hicbir emir dolmadi "
+             f"(status={shadow.status.value}, emir={shadow.orders_placed})")
+    elif shadow.pnl <= 0.0:
+        fail(GateFailure.SHADOW_PNL_NOT_POSITIVE,
+             f"shadow PnL ucret ve rebate sonrasi pozitif DEGIL: "
+             f"{shadow.pnl:+.4f}")
+
+    # --- Sart 4: walk-forward
+    for text in wf.reasons:
+        failures.append(str(GateFailure.WALK_FORWARD_FAILED))
+        reasons.append(text)
+
+    # --- Ek sart: konvansiyonlar sart 1 uzerinde ANLASMALI
+    differ_on = _conventions_differ_on(by_convention)
+    verdicts = {}
+    for name, other in by_convention.items():
+        m_brier, k_brier = other.model_brier(), other.market_brier()
+        verdicts[name] = (
+            None if m_brier is None or k_brier is None else m_brier < k_brier)
+    decided = {v for v in verdicts.values() if v is not None}
+    if differ_on > 0 and len(decided) > 1:
+        # Iki okuma AYRISIYOR ve sart 1 hakkinda ZIT sey soyluyor. Hangi
+        # strike konvansiyonunun gercek oldugu hala acik demektir; acik
+        # bir soru uzerinde "gecti" demek, tahmini kanit yerine koymaktir.
+        fail(GateFailure.CONVENTION_DISAGREEMENT,
+             "strike konvansiyonlari sart 1'de ANLASMIYOR: "
+             + ", ".join(f"{k}={'yener' if v else 'yenemez'}"
+                         for k, v in sorted(verdicts.items()) if v is not None)
+             + f" ({differ_on} markette strike gercekten farkli)")
+
+    return ProofGateReport(
+        passed=not reasons,
+        sample_size=sample_size,
+        reasons=tuple(reasons),
+        failures=tuple(failures),
+        required_markets=config.required_markets,
+        markets_completed=obs_set.markets_seen,
+        excluded=obs_set.excluded,
+        filtered=obs_set.filtered,
+        coverage=coverage,
+        model_brier=model_brier,
+        market_brier=market_brier,
+        convention=selected.convention.value,
+        vol_halflife_s=selected.vol_halflife_s,
+        convention_selected_out_of_sample=out_of_sample,
+        per_convention=MappingProxyType({
+            name: (s.model_brier(), s.market_brier())
+            for name, s in by_convention.items()
+        }),
+        conventions_differ_on=differ_on,
+        shadow_pnl=shadow.pnl,
+        shadow_status=shadow.status.value,
+        shadow_gross_pnl=shadow.gross_pnl,
+        shadow_fees=shadow.fees_paid,
+        shadow_rebates=shadow.rebates,
+        shadow_fill_rate=shadow.fill_rate,
+        shadow_adverse_bps=shadow.adverse_selection_bps,
+        shadow_skipped=shadow.skipped,
+        shadow_markets_without_orders=shadow.markets_without_orders,
+        walk_forward=wf,
+        reliability=tuple(curve),
+        observations=observations,
+        elapsed_s=time.perf_counter() - started,
+        book_queries=data.book_queries,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """`python -m polybot.research.proof_gate`.
+
+    Arsivi SALT-OKUNUR acar: kapinin isi olcmek, yazmak degil. Yazma kolu
+    toplayicinindir ve o kol baskasindayken bu surec hic acamaz - o
+    durumda sessizce bos bir arsiv uydurmak yerine hata verir.
+    """
+    parser = argparse.ArgumentParser(
+        description="Kanit kapisi: dort sarti arsive karsi olcer.")
+    parser.add_argument("--data-dir", default="data", type=Path)
+    parser.add_argument("--required-markets", default=REQUIRED_MARKETS, type=int)
+    parser.add_argument("--no-diagnostics", action="store_true",
+                        help="uc karar olcumunu atla (yalnizca kapi raporu)")
+    args = parser.parse_args(argv)
+
+    # Windows konsolu cp1254/cp437 olabilir; rapor Turkce ve sayilarla
+    # dolu, bir UnicodeEncodeError yuzunden hic basilmamasindansa
+    # degistirilmis karakterle basilsin.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    logging.basicConfig(level=logging.ERROR)
+    config = GateConfig(required_markets=args.required_markets)
+    archive = Archive(args.data_dir, read_only=True)
+    try:
+        data = load_research_data(archive, config.research)
+        report = run_proof_gate(archive, config, data=data)
+        print(report.describe())
+        if not args.no_diagnostics:
+            # UC KARAR. Kapinin gecip gecmemesinden BAGIMSIZ basilir:
+            # "yetersiz veri" cikan bir kosumda bile hangi sorularin hala
+            # acik oldugu gorunmeli - kapanan bir kapi, acik sorulari
+            # gizlemek icin bir sebep degil.
+            print()
+            print(compare_conventions(data, config.research).describe())
+            print()
+            print(log_price_approximation(
+                archive, data, config.research).describe())
+            print()
+            print(sigma_vs_density(
+                data, report.observations, config.research).describe())
+    finally:
+        archive.close()
+    # Gecmeyen kapi SIFIR DISI doner: bir CI adimi "kapi gecti mi" sorusunu
+    # ciktiyi ayristirarak degil cikis koduyla cevaplayabilmeli.
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

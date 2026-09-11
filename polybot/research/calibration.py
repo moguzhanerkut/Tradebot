@@ -1,0 +1,854 @@
+"""Olasilik tahminlerinin olculmesi: Brier, guvenilirlik egrisi, walk-forward.
+
+BU MODUL TEK BASINA BIR SAYI URETMEZ, KARSILASTIRMA URETIR. Modelin Brier
+skoru tek basina anlamsizdir: 0.18 iyi mi kotu mu, ancak AYNI marketlerde
+piyasa fiyatinin Brier skoru yaninda gorulunce belli olur. Bu yuzden her
+gozlem ikisini birden tasir (`Observation.model_prob`, `.market_prob`) ve
+biri uretilemediginde gozlem HIC uretilmez - modelin fiyatladigi ama
+piyasanin fiyatlanamadigi bir alt kume, kiyasi sessizce modelin lehine
+carpitirdi.
+
+ATLANAN MARKET SAYILIR. `collect_observations` her marketi ya bir gozleme
+cevirir ya da bir SEBEPLE dusurur; sebepler `ObservationSet.excluded`
+icinde sayilir. Dusen marketler gorunmezse "500 marketin 480'i uygun"
+ile "500 marketin 480'i veri eksikligiyle atildi" ayni raporu uretirdi.
+"""
+import bisect
+import logging
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from types import MappingProxyType
+
+from polybot.core.clock import utc_now
+from polybot.core.types import Market, PriceTick
+from polybot.feed.rtds import symbols_for
+from polybot.pricing.conventions import StrikeConvention
+from polybot.pricing.fair_value import FairValueInputs, fair_value_from_inputs
+from polybot.pricing.vol import EwmaVolModel
+from polybot.store.writer import Archive
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReliabilityBin:
+    """Guvenilirlik egrisinin tek bir olasilik araligi.
+
+    `mean_prob` ve `observed_rate` KOVA BOSKEN None'dir, 0.0 DEGIL.
+    0.0 "bu aralikta hic Up cikmadi" demektir - yani olculmus bir sonuc;
+    bos kova ise "bu aralikta hic tahmin yok", yani olculmemis. Ikisini
+    ayni sayiyla gostermek, modelin hic girmedigi bolgeyi mukemmel
+    kalibre edilmis gibi gosterirdi.
+    """
+
+    lower: float
+    upper: float
+    count: int
+    mean_prob: float | None
+    observed_rate: float | None
+
+
+def _validate_pairs(
+    probs: Sequence[float], outcomes: Sequence[int]
+) -> list[tuple[float, int]]:
+    """Olasilik/sonuc ciftlerini dogrular.
+
+    BOZUK GIRDI SESSIZCE GECMEZ. NaN bir olasilik her karsilastirmada
+    False doner: aralik kontrolunu gecer, skoru NaN yapar ve `NaN <
+    market_brier` de False oldugu icin kanit kapisi "model piyasayi
+    yenemedi" der. Dogru sebep degil - ve yanlis sebep, sebepsizlikten
+    daha kotudur.
+    """
+    if len(probs) != len(outcomes):
+        raise ValueError(
+            f"olasilik ve sonuc sayisi esit olmali: {len(probs)} != {len(outcomes)}"
+        )
+    if not probs:
+        raise ValueError("bos girdi uzerinde skor hesaplanamaz")
+    pairs: list[tuple[float, int]] = []
+    for i, (p, y) in enumerate(zip(probs, outcomes, strict=True)):
+        value = float(p)
+        if not math.isfinite(value):
+            raise ValueError(f"probs[{i}] sonlu olmali: {p!r}")
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"probs[{i}] 0 ile 1 arasinda olmali: {p!r}")
+        # `y not in (0, 1)` bool ve 1.0'i da kabul eder (True == 1).
+        if y not in (0, 1):
+            raise ValueError(f"outcomes[{i}] 0 ya da 1 olmali: {y!r}")
+        pairs.append((value, int(y)))
+    return pairs
+
+
+def brier_score(probs: Sequence[float], outcomes: Sequence[int]) -> float:
+    """Ortalama kare hata: (1/N) * sum (p_i - y_i)^2.
+
+    0 mukemmel, 1 tam ters, 0.25 her seye 0.5 demek. Bos girdide
+    ValueError - sifir donmek "mukemmel tahmin" demek olurdu ve bir kanit
+    kapisinda bu, veri yoklugunu en iyi haber gibi gosterirdi.
+    """
+    pairs = _validate_pairs(probs, outcomes)
+    return sum((p - y) ** 2 for p, y in pairs) / len(pairs)
+
+
+def reliability_curve(
+    probs: Sequence[float], outcomes: Sequence[int], bins: int = 10
+) -> list[ReliabilityBin]:
+    """Olasiligi esit genislikte kovalara ayirip gozlenen orani olcer.
+
+    BOS KOVALAR DA DONER. Modelin hic tahmin uretmedigi bolge, egriyi
+    okuyan icin en degerli bilgidir: orada model hakkinda HICBIR SEY
+    bilmiyoruz. Kovayi listeden dusurmek o bilgiyi silerdi ve egri
+    "her yerde iyi" gorunurdu.
+
+    Kovalar [lower, upper) yarim aciktir; SON kova 1.0'i ICERIR - yoksa
+    kesin (1.0) tahminler egriden sessizce duserdi.
+    """
+    if bins < 1:
+        raise ValueError(f"kova sayisi en az 1 olmali: {bins}")
+    pairs = _validate_pairs(probs, outcomes)
+
+    width = 1.0 / bins
+    sums = [0.0] * bins
+    hits = [0] * bins
+    counts = [0] * bins
+    for p, y in pairs:
+        # min(): p == 1.0 icin index bins olurdu; son kova kapalidir.
+        idx = min(int(p / width), bins - 1)
+        sums[idx] += p
+        hits[idx] += y
+        counts[idx] += 1
+
+    curve: list[ReliabilityBin] = []
+    for i in range(bins):
+        n = counts[i]
+        curve.append(ReliabilityBin(
+            lower=i * width,
+            # Son kovanin ust ucu TAM 1.0: i*width aritmetigi 0.9999...
+            # verebilir ve "1.0 hangi kovada" sorusu kayan noktaya kalirdi.
+            upper=1.0 if i == bins - 1 else (i + 1) * width,
+            count=n,
+            mean_prob=None if n == 0 else sums[i] / n,
+            observed_rate=None if n == 0 else hits[i] / n,
+        ))
+    return curve
+
+
+# =====================================================================
+#  Arsivden gozleme: hangi marketler olculebilir, hangileri NEDEN degil
+# =====================================================================
+
+DEFAULT_HORIZON_S = 900
+DEFAULT_DECISION_LEAD_S = 30.0
+DEFAULT_VOL_HALFLIFE_S = 60.0
+DEFAULT_VOL_LOOKBACK_S = 600.0
+DEFAULT_MAX_BOOK_STALENESS_S = 30.0
+DEFAULT_FOLDS = 4
+DEFAULT_MIN_TRAIN = 100
+DEFAULT_MIN_TEST = 50
+
+
+class ExcludeReason(StrEnum):
+    """Bir marketin gozleme DONUSMEME sebepleri.
+
+    HER SEBEP AYRI SAYILIR. Tek bir "atlandi" sayaci, "sonuc gelmemis"
+    ile "defter bayat" ile "sigma sifir" arasindaki farki silerdi; ucu
+    de bambaska isler (birincisi sonuc toplayicinin, ikincisi
+    toplayicinin, ucuncusu feed'in sorunu).
+
+    `FAIR_VALUE_*` sebepleri `polybot.pricing.fair_value`'nun kendi
+    `reason=` etiketlerinden gelir; bkz. `_FairValueReasons`.
+    """
+    DUPLICATE_MARKET_ID = "duplicate_market_id"
+    NO_RESOLUTION = "no_resolution"          # sonuc arsivde yok
+    BAD_OUTCOME = "bad_outcome"              # "Up"/"Down" disi deger
+    NO_FAIR_VALUE = "no_fair_value"          # sebebi okunamadi (asagiya bkz.)
+    NO_BOOK = "no_book"                      # token icin hic defter satiri yok
+    STALE_BOOK = "stale_book"                # en yeni goruntu esikten eski
+    ONE_SIDED_BOOK = "one_sided_book"        # alis ya da satis tarafi bos
+    BAD_BOOK_PRICE = "bad_book_price"        # 0-1 disi ya da capraz defter
+
+
+@dataclass(frozen=True)
+class FilterReason(StrEnum):
+    """Bir satirin ADAY BILE OLMAMA sebepleri - `ExcludeReason` DEGIL.
+
+    IKI SAYAC, IKI AYRI SORU. "Henuz bitmemis market" ya da "15dk olmayan
+    market" eksik veri DEGILDIR; biri beklemektedir, oteki bu kapinin
+    sorusu disindadir. Ayni kovaya atilsalardi `sample_size + dusen =
+    tamamlanmis` esitligi bozulur ve "kapsama" orani sessizce yanlis
+    cikardi - ustelik her zaman IYI yonde, cunku payda sisirilirdi.
+    """
+    NOT_ENDED = "not_ended"            # aralik henuz bitmemis
+    WRONG_HORIZON = "wrong_horizon"    # bu kapinin ufku disinda
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Tek bir marketin tek bir karar anindaki olculebilir hali.
+
+    MODEL VE PIYASA AYNI SATIRDA. Biri uretilemediyse satir HIC uretilmez:
+    modelin fiyatlayabildigi ama piyasanin okunamadigi marketlerden olusan
+    bir alt kume, kiyasi sessizce modelin lehine carpitirdi.
+
+    `vol_ticks` ve `vol_span_s` DENETIM icindir (Gorev 5'in R1'i): sigma'nin
+    besleme yogunlugundan kirlenip kirlenmedigi ancak sigma ile tick
+    yogunlugu YAN YANA durursa gorulebilir.
+    """
+
+    market_id: str
+    slug: str
+    token_up: str
+    range_start: datetime
+    range_end: datetime
+    decided_at: datetime
+    outcome: int                 # 1 = Up, 0 = Down
+    model_prob: float
+    market_prob: float
+    convention: str
+    sigma: float
+    spot: float
+    strike: float
+    book_bid: float
+    book_ask: float
+    vol_ticks: int
+    vol_span_s: float
+
+
+@dataclass(frozen=True)
+class ObservationSet:
+    """Gozlemler + NEDEN dusen marketlerin sayimi.
+
+    `excluded` her zaman raporlanir. Bir kanit kapisinin uretebilecegi en
+    kotu "gecti", sessizce atilmis marketlerin uzerinde duranidir.
+    """
+
+    observations: tuple[Observation, ...]
+    excluded: Mapping[str, int]
+    filtered: Mapping[str, int]
+    markets_seen: int
+
+    @property
+    def excluded_total(self) -> int:
+        return sum(self.excluded.values())
+
+    @property
+    def coverage(self) -> float | None:
+        """Tamamlanmis marketlerin kaci gozleme donustu. Payda 0 ise None."""
+        if self.markets_seen <= 0:
+            return None
+        return len(self.observations) / self.markets_seen
+
+    def model_brier(self) -> float | None:
+        if not self.observations:
+            return None
+        return brier_score([o.model_prob for o in self.observations],
+                           [o.outcome for o in self.observations])
+
+    def market_brier(self) -> float | None:
+        if not self.observations:
+            return None
+        return brier_score([o.market_prob for o in self.observations],
+                           [o.outcome for o in self.observations])
+
+
+@dataclass(frozen=True)
+class ResearchConfig:
+    """Kalibrasyonun TUM knob'lari - hicbiri koda gomulu degil.
+
+    KARAR ANI. Her market tek bir anda fiyatlanir: TWAP penceresi
+    ACILMADAN `decision_lead_s` saniye once. Neden orasi:
+      - Sonuc hala gercekten belirsiz (pencere acilmamis, Var > 0).
+      - Bir maker kotasyonunun hala dolma sansi var.
+      - "Market basina tek gozlem" kurali sayesinde `sample_size` ile
+        "500 tamamlanmis market" ayni seyi sayar. Market basina birden
+        cok an alinsaydi 500 gozlem 40 marketten gelebilirdi ve sartin
+        anlami sessizce degisirdi.
+
+    `conventions` ve `vol_halflives_s` ADAY IZGARASIDIR; walk-forward
+    hangisinin kullanilacagini EGITIM penceresinde secer. Tam ornek
+    uzerinde secmek, secimin kendisini bir in-sample uydurmaya cevirirdi.
+
+    `now` yalnizca test icindir: "tamamlanmis market" tanimi duvar saatine
+    baglidir ve testin bunu sabitlemesi gerekir.
+    """
+
+    horizon_s: int = DEFAULT_HORIZON_S
+    decision_lead_s: float = DEFAULT_DECISION_LEAD_S
+    vol_halflife_s: float = DEFAULT_VOL_HALFLIFE_S
+    vol_lookback_s: float = DEFAULT_VOL_LOOKBACK_S
+    max_book_staleness_s: float = DEFAULT_MAX_BOOK_STALENESS_S
+    conventions: tuple[StrikeConvention, ...] = (
+        StrikeConvention.SPOT_AT_OPEN, StrikeConvention.TWAP_AT_OPEN)
+    vol_halflives_s: tuple[float, ...] = (30.0, 60.0, 120.0)
+    folds: int = DEFAULT_FOLDS
+    min_train: int = DEFAULT_MIN_TRAIN
+    min_test: int = DEFAULT_MIN_TEST
+    now: datetime | None = None
+
+    def __post_init__(self) -> None:
+        """Bozuk knob KOD hatasidir - veri eksigi degil, yani ValueError.
+
+        Ornegin negatif bir `decision_lead_s`, karar anini `range_end`in
+        OTESINE iter: fiyatlama pencereyi kapali gorur, varyans sifira
+        duser ve model her markette KESIN bir 0/1 uretir. Sessizce
+        "mukemmel model" cikardi.
+        """
+        if self.horizon_s <= 0:
+            raise ValueError(f"horizon_s pozitif olmali: {self.horizon_s}")
+        for name in ("decision_lead_s", "vol_halflife_s", "vol_lookback_s",
+                     "max_book_staleness_s"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} pozitif ve sonlu olmali: {value}")
+        if not self.conventions:
+            raise ValueError("en az bir strike konvansiyonu gerekli")
+        if not self.vol_halflives_s:
+            raise ValueError("en az bir vol yari omru gerekli")
+        for halflife in self.vol_halflives_s:
+            if not math.isfinite(halflife) or halflife <= 0.0:
+                raise ValueError(f"vol yari omru pozitif olmali: {halflife}")
+        if self.folds < 1:
+            raise ValueError(f"folds en az 1 olmali: {self.folds}")
+        if self.min_train < 1 or self.min_test < 1:
+            raise ValueError(
+                f"min_train/min_test en az 1 olmali: "
+                f"{self.min_train}/{self.min_test}")
+        if self.now is not None and (
+                self.now.tzinfo is None
+                or self.now.tzinfo.utcoffset(self.now) is None):
+            raise ValueError("now timezone-aware olmali")
+
+    def candidates(self) -> tuple["Candidate", ...]:
+        return tuple(
+            Candidate(convention=c, vol_halflife_s=h)
+            for c in self.conventions for h in self.vol_halflives_s
+        )
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """Walk-forward'in EGITIMDE sectigi model secenegi."""
+    convention: StrikeConvention
+    vol_halflife_s: float
+
+    def label(self) -> str:
+        return f"{self.convention.value}/hl={self.vol_halflife_s:g}s"
+
+
+class _FairValueReasons(logging.Handler):
+    """`fair_value`'nun `reason=` etiketini YAKALAR.
+
+    `compute_fair_value` uydurma fiyat uretmek yerine `None` doner ve
+    sebebini WARNING olarak loglar. Kanit kapisinin "her dusen marketi
+    SEBEBIYLE say" kurali icin o sebep gerekli; tek bir
+    `no_fair_value` kovasi, "sigma sifir" (donmus feed) ile "strike yok"
+    (eksik tarih) arasindaki farki silerdi.
+
+    BAGIMLILIK UZAK VE BILEREK TEST EDILIYOR: `_skip` mesaji
+    "fair value uretilmedi [reason=%s ..." bicimindedir ve sebep ilk
+    args'tir. Bicim degisirse buradaki yakalama sessizce bosa duserdi -
+    bu yuzden `tests/research/test_calibration.py` sebebin GERCEKTEN
+    yakalandigini sinar.
+    """
+
+    _PREFIX = "fair value uretilmedi"
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.reason: str | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not str(record.msg).startswith(self._PREFIX):
+            return
+        if record.args:
+            self.reason = str(record.args[0])
+
+    def take(self) -> str | None:
+        reason, self.reason = self.reason, None
+        return reason
+
+
+@dataclass(frozen=True)
+class ResearchData:
+    """Arsivden BIR KEZ okunan her sey.
+
+    Aday izgarasi (konvansiyon x yari omur) ayni marketleri tekrar tekrar
+    fiyatlar; her aday icin DuckDB'ye donmek ayni satirlari onlarca kez
+    okumak olurdu. Okuma burada biter, hesap `observations_for`'da baslar.
+    """
+
+    markets: tuple[Market, ...]
+    outcomes: Mapping[str, int]
+    decisions: Mapping[str, datetime]
+    ticks: Mapping[str, tuple[PriceTick, ...]]
+    book_top: Mapping[str, tuple[float, float]]
+    excluded: Mapping[str, int]
+    filtered: Mapping[str, int]
+    markets_seen: int
+    book_queries: int = 0
+
+
+def _count(counter: dict[str, int], reason: str) -> None:
+    counter[reason] = counter.get(reason, 0) + 1
+
+
+_MARKETS_SQL = (
+    "SELECT market_id, slug, asset, horizon_s, range_start, range_end, "
+    "twap_window_s, token_up, token_down, twap_lookback_s, resolution_source "
+    "FROM markets ORDER BY range_end, slug"
+)
+
+
+def _book_top(
+    archive: Archive, token_id: str, at: datetime, max_staleness_s: float
+) -> tuple[tuple[float, float] | None, str | None, int]:
+    """`at` anindaki en iyi alis/satis; yoksa (None, sebep, sorgu sayisi).
+
+    IKI AYRI SORU, IKI AYRI SEBEP. "Bu token icin hic defter satiri yok"
+    (toplayici o token'i hic gormedi) ile "en yeni goruntu cok eski"
+    (akis oldu) bambaska arizalardir. Tek bir alt sinirli sorgu ikisini de
+    bos donerdi; bu yuzden bos donerse sinirsiz bir `max(ts)` sorgusu
+    ayrimi yapar - ve YALNIZCA o zaman kosar, saglikli yolda maliyeti yok.
+    """
+    floor = at - timedelta(seconds=max_staleness_s)
+    rows = archive.query_params(
+        "SELECT ts, side, price, size FROM books "
+        "WHERE token_id = ? AND ts >= ? AND ts <= ? ORDER BY ts DESC",
+        [token_id, floor, at],
+    )
+    queries = 1
+    if not rows:
+        queries += 1
+        newest = archive.query_params(
+            "SELECT max(ts) FROM books WHERE token_id = ? AND ts <= ?",
+            [token_id, at],
+        )
+        exists = bool(newest) and newest[0][0] is not None
+        return None, (ExcludeReason.STALE_BOOK if exists
+                      else ExcludeReason.NO_BOOK), queries
+
+    snapshot_ts = rows[0][0]
+    bids = [float(p) for ts, side, p, size in rows
+            if ts == snapshot_ts and side == "bid" and float(size) > 0.0]
+    asks = [float(p) for ts, side, p, size in rows
+            if ts == snapshot_ts and side == "ask" and float(size) > 0.0]
+    if not bids or not asks:
+        # TEK TARAFLI DEFTERDE ORTA FIYAT YOK. Var olan tarafi orta fiyat
+        # saymak, spread'i sifir varsaymak olurdu - piyasanin en bilgisiz
+        # oldugu anda en kesin fiyati uretirdi.
+        return None, ExcludeReason.ONE_SIDED_BOOK, queries
+    bid, ask = max(bids), min(asks)
+    if not (0.0 < bid < 1.0 and 0.0 < ask < 1.0) or ask <= bid:
+        return None, ExcludeReason.BAD_BOOK_PRICE, queries
+    return (bid, ask), None, queries
+
+
+def load_research_data(
+    archive: Archive, config: "ResearchConfig | None" = None
+) -> ResearchData:
+    """Arsivden tamamlanmis marketleri, tick'leri ve defter ustlerini okur.
+
+    Her dusen market bir SEBEPLE sayilir; hicbiri sessizce kaybolmaz.
+    """
+    config = config or ResearchConfig()
+    now = config.now or utc_now()
+    excluded: dict[str, int] = {}
+    filtered: dict[str, int] = {}
+
+    rows = archive.query(_MARKETS_SQL)
+    resolutions = {
+        market_id: outcome for market_id, outcome
+        in archive.query("SELECT market_id, outcome FROM resolutions")
+    }
+
+    seen_ids: dict[str, int] = {}
+    for row in rows:
+        seen_ids[row[0]] = seen_ids.get(row[0], 0) + 1
+
+    markets: list[Market] = []
+    outcomes: dict[str, int] = {}
+    decisions: dict[str, datetime] = {}
+    markets_seen = 0
+    for row in rows:
+        market = Market(
+            market_id=row[0], slug=row[1], asset=row[2], horizon_s=row[3],
+            range_start=row[4], range_end=row[5], twap_window_s=row[6],
+            token_up=row[7], token_down=row[8], twap_lookback_s=row[9],
+            resolution_source=row[10] or "",
+        )
+        if market.horizon_s != config.horizon_s:
+            _count(filtered, FilterReason.WRONG_HORIZON)
+            continue
+        if market.range_end > now:
+            # HENUZ BITMEMIS market "tamamlanmis" sayilmaz; sayilsaydi
+            # sonucu olmadigi icin zaten dusecek ve "sonuc yok" diye
+            # raporlanacakti - yani bekleyen market, eksik veri gibi
+            # gorunurdu.
+            _count(filtered, FilterReason.NOT_ENDED)
+            continue
+        markets_seen += 1
+        if seen_ids.get(market.market_id, 0) > 1:
+            # Ayni market_id iki slug altinda: hangi araligin dogru
+            # oldugunu SECMEK, yanlis secilirse butun fiyatlari bozar.
+            _count(excluded, ExcludeReason.DUPLICATE_MARKET_ID)
+            continue
+        outcome = resolutions.get(market.market_id)
+        if outcome is None:
+            _count(excluded, ExcludeReason.NO_RESOLUTION)
+            continue
+        if outcome not in ("Up", "Down"):
+            # "Up degilse Down'dur" yazmak, taninmayan bir degeri sessizce
+            # bir bahse cevirirdi.
+            _count(excluded, ExcludeReason.BAD_OUTCOME)
+            continue
+        window_s = market.twap_window_s or 0
+        decided_at = market.range_end - timedelta(
+            seconds=float(window_s) + config.decision_lead_s)
+        markets.append(market)
+        outcomes[market.market_id] = 1 if outcome == "Up" else 0
+        decisions[market.market_id] = decided_at
+
+    ticks = _load_ticks(archive, markets, decisions, config)
+
+    book_top: dict[str, tuple[float, float]] = {}
+    book_queries = 0
+    kept: list[Market] = []
+    for market in markets:
+        top, reason, queries = _book_top(
+            archive, market.token_up, decisions[market.market_id],
+            config.max_book_staleness_s)
+        book_queries += queries
+        if top is None:
+            _count(excluded, str(reason))
+            continue
+        book_top[market.market_id] = top
+        kept.append(market)
+
+    return ResearchData(
+        markets=tuple(kept),
+        outcomes=MappingProxyType(dict(outcomes)),
+        decisions=MappingProxyType(dict(decisions)),
+        ticks=MappingProxyType(dict(ticks)),
+        book_top=MappingProxyType(dict(book_top)),
+        excluded=MappingProxyType(dict(excluded)),
+        filtered=MappingProxyType(dict(filtered)),
+        markets_seen=markets_seen,
+        book_queries=book_queries,
+    )
+
+
+def _load_ticks(
+    archive: Archive,
+    markets: Sequence[Market],
+    decisions: Mapping[str, datetime],
+    config: ResearchConfig,
+) -> dict[str, tuple[PriceTick, ...]]:
+    """Gereken TUM fiyat tick'lerini sembol basina TEK sorguda okur."""
+    if not markets:
+        return {}
+    symbols: set[str] = set()
+    for market in markets:
+        symbols.update(symbols_for([market.asset]))
+    if not symbols:
+        return {}
+    # Alt sinir: en erken strike penceresi ile en erken vol penceresinin
+    # oncesi. Ust sinir: en gec karar ani. `at`'ten SONRAKI hicbir tick
+    # okunmaz - bir tanesi bile sizarsa bu bakis-ilerisi hatasidir ve
+    # backtest'i sessizce iyilestirir.
+    lo = min(min(m.range_start - timedelta(seconds=float(m.twap_window_s or 0))
+                 for m in markets),
+             min(decisions[m.market_id] for m in markets)
+             - timedelta(seconds=config.vol_lookback_s))
+    hi = max(decisions[m.market_id] for m in markets)
+    out: dict[str, tuple[PriceTick, ...]] = {}
+    for symbol in sorted(symbols):
+        rows = archive.query_params(
+            "SELECT ts, source, symbol, price FROM prices "
+            "WHERE symbol = ? AND ts >= ? AND ts <= ? ORDER BY ts",
+            [symbol, lo, hi],
+        )
+        out[symbol] = tuple(PriceTick(ts, src, sym, price)
+                            for ts, src, sym, price in rows)
+    return out
+
+
+def ticks_between(
+    ticks: Sequence[PriceTick], lo: datetime, hi: datetime
+) -> tuple[PriceTick, ...]:
+    """[lo, hi] araligindaki tick'ler. Girdi ts'e gore SIRALI olmali."""
+    stamps = [t.ts for t in ticks]
+    start = bisect.bisect_left(stamps, lo)
+    end = bisect.bisect_right(stamps, hi)
+    return tuple(ticks[start:end])
+
+
+def observations_for(
+    data: ResearchData, candidate: Candidate, config: ResearchConfig
+) -> ObservationSet:
+    """Bir aday icin gozlemleri uretir. ARSIVE DOKUNMAZ."""
+    vol_model = EwmaVolModel(halflife_s=candidate.vol_halflife_s)
+    capture = _FairValueReasons()
+    fv_log = logging.getLogger("polybot.pricing.fair_value")
+    fv_log.addHandler(capture)
+    excluded = dict(data.excluded)
+    observations: list[Observation] = []
+    # KURESEL LOG AYARINDAN BAGIMSIZ. `_skip` WARNING uretir; kok
+    # logger ERROR'a alinmissa (bkz. `proof_gate.main`) kayit HIC
+    # olusmaz ve her atlama tek bir `no_fair_value` kovasina duserdi -
+    # gurultuyu kismak icin yazilmis bir satir, sebepleri yok ederdi.
+    # `propagate` de kapatiliyor: sebepler burada SAYILIP toplu
+    # raporlaniyor, ayrica market basina bir satir basmasi gerekmiyor.
+    previous_level = fv_log.level
+    previous_propagate = fv_log.propagate
+    fv_log.setLevel(logging.WARNING)
+    fv_log.propagate = False
+    try:
+        for market in data.markets:
+            at = data.decisions[market.market_id]
+            symbols = symbols_for([market.asset])
+            ticks = data.ticks.get(symbols[0], ()) if symbols else ()
+            window_s = float(market.twap_window_s or 0)
+            lo = min(market.range_start - timedelta(seconds=window_s),
+                     at - timedelta(seconds=config.vol_lookback_s))
+            slice_ = ticks_between(ticks, lo, at)
+            capture.take()
+            fair = fair_value_from_inputs(
+                FairValueInputs(
+                    market=market, at=at, convention=candidate.convention,
+                    ticks=slice_, vol_lookback_s=config.vol_lookback_s,
+                ),
+                vol_model,
+            )
+            if fair is None:
+                reason = capture.take() or ExcludeReason.NO_FAIR_VALUE
+                _count(excluded, str(reason))
+                continue
+            bid, ask = data.book_top[market.market_id]
+            vol_floor = at - timedelta(seconds=config.vol_lookback_s)
+            vol_ticks = ticks_between(slice_, vol_floor, at)
+            span = ((vol_ticks[-1].ts - vol_ticks[0].ts).total_seconds()
+                    if len(vol_ticks) >= 2 else 0.0)
+            observations.append(Observation(
+                market_id=market.market_id,
+                slug=market.slug,
+                token_up=market.token_up,
+                range_start=market.range_start,
+                range_end=market.range_end,
+                decided_at=at,
+                outcome=data.outcomes[market.market_id],
+                model_prob=fair.prob_up,
+                market_prob=(bid + ask) / 2.0,
+                convention=candidate.convention.value,
+                sigma=fair.sigma,
+                spot=fair.spot,
+                strike=fair.strike,
+                book_bid=bid,
+                book_ask=ask,
+                vol_ticks=len(vol_ticks),
+                vol_span_s=span,
+            ))
+    finally:
+        fv_log.removeHandler(capture)
+        fv_log.setLevel(previous_level)
+        fv_log.propagate = previous_propagate
+
+    observations.sort(key=lambda o: (o.decided_at, o.market_id))
+    return ObservationSet(
+        observations=tuple(observations),
+        excluded=MappingProxyType(excluded),
+        filtered=data.filtered,
+        markets_seen=data.markets_seen,
+    )
+
+
+def collect_observations(
+    archive: Archive, config: ResearchConfig | None = None,
+    convention: StrikeConvention | None = None,
+) -> ObservationSet:
+    """Tek bir konvansiyon icin gozlemler.
+
+    `convention` verilmezse config'in ILK adayindan gelir; `conventions`
+    zaten bir ADAY LISTESIDIR, tek dogru cevap degil - yani "varsayilan
+    konvansiyon" diye bir sey yok, yalnizca "hangi adayi sordun" var.
+    """
+    config = config or ResearchConfig()
+    data = load_research_data(archive, config)
+    chosen = convention or config.conventions[0]
+    return observations_for(
+        data, Candidate(chosen, config.vol_halflife_s), config)
+
+
+# =====================================================================
+#  Walk-forward: secimin kendisi de ORNEK DISINDA sinanir
+# =====================================================================
+
+@dataclass(frozen=True)
+class WalkForwardFold:
+    """Tek bir egitim/test dilimi.
+
+    `chosen` YALNIZCA egitim penceresine bakarak secilir; test penceresi
+    secime hicbir sey katmaz. Aday secimi tam ornek uzerinde yapilsaydi
+    "walk-forward" adi kalir, anlami giderdi: hangi konvansiyonun daha iyi
+    oldugunu gelecege bakarak secmek de bir in-sample uydurmadir.
+    """
+
+    index: int
+    train_size: int
+    test_size: int
+    train_end: datetime
+    chosen: Candidate
+    train_model_brier: float
+    train_market_brier: float
+    model_brier: float
+    market_brier: float
+
+    @property
+    def passed(self) -> bool:
+        return self.model_brier < self.market_brier
+
+
+@dataclass(frozen=True)
+class WalkForwardResult:
+    """Walk-forward'in tam muhasebesi.
+
+    `passed` UC AYRI SEBEPLE False olabilir ve ucu de `reasons`'ta
+    ayri ayri durur: dilim kurulamadi (veri yetersiz), bir dilimde model
+    piyasaya yenildi, adaylar farkli marketleri fiyatladi. Tek bir False
+    ucunu de "tutmadi" diye gosterirdi.
+    """
+
+    folds: tuple[WalkForwardFold, ...]
+    reasons: tuple[str, ...]
+    observations: int
+    candidates: tuple[Candidate, ...]
+    common_markets: int
+    dropped_for_comparability: int
+
+    @property
+    def passed(self) -> bool:
+        return not self.reasons
+
+    @property
+    def selected(self) -> Candidate | None:
+        """Son (en cok veriye sahip) dilimin egitimde sectigi aday."""
+        return self.folds[-1].chosen if self.folds else None
+
+
+def _brier_of(observations: Sequence[Observation], which: str) -> float:
+    getter = (lambda o: o.model_prob) if which == "model" else (
+        lambda o: o.market_prob)
+    return brier_score([getter(o) for o in observations],
+                       [o.outcome for o in observations])
+
+
+def walk_forward_from_data(
+    data: ResearchData, config: ResearchConfig
+) -> WalkForwardResult:
+    """Adaylari egitimde secip ORNEK DISINDA olcer.
+
+    ADAYLAR AYNI MARKETLERDE KARSILASTIRILIR. Bir aday digerinin
+    fiyatlayamadigi marketleri fiyatlayabilir (ornegin TWAP strike'i
+    kapsama esigine takilir, spot strike takilmaz). Kesisim disi
+    marketler DUSURULUR ve `dropped_for_comparability` ile SAYILIR -
+    yoksa bir aday, yalnizca kolay marketleri fiyatlayarak kazanirdi.
+    """
+    candidates = config.candidates()
+    if not candidates:
+        raise ValueError("aday izgarasi bos olamaz")
+    per_candidate = {
+        c: observations_for(data, c, config) for c in candidates
+    }
+    id_sets = [
+        {o.market_id for o in per_candidate[c].observations} for c in candidates
+    ]
+    common = set.intersection(*id_sets) if id_sets else set()
+    union = set().union(*id_sets) if id_sets else set()
+    dropped = len(union - common)
+
+    by_candidate: dict[Candidate, list[Observation]] = {}
+    for c in candidates:
+        rows = [o for o in per_candidate[c].observations if o.market_id in common]
+        rows.sort(key=lambda o: (o.decided_at, o.market_id))
+        by_candidate[c] = rows
+
+    n = len(common)
+    reasons: list[str] = []
+    folds: list[WalkForwardFold] = []
+    blocks = config.folds + 1
+    block = n // blocks if blocks else 0
+    if block < max(1, config.min_test) or block * blocks < config.min_train + config.min_test:
+        reasons.append(
+            f"walk-forward kurulamadi: {n} gozlem, {config.folds} dilim icin "
+            f"en az {config.min_train + config.min_test} gozlem gerekiyor "
+            f"(dilim basina >= {config.min_test} test)"
+        )
+    else:
+        for i in range(config.folds):
+            train_end_idx = block * (i + 1)
+            test_end_idx = block * (i + 2) if i + 2 < blocks else n
+            if train_end_idx < config.min_train:
+                continue
+            test_size = test_end_idx - train_end_idx
+            if test_size < config.min_test:
+                continue
+            scored = []
+            for order, c in enumerate(candidates):
+                rows = by_candidate[c]
+                train = rows[:train_end_idx]
+                scored.append((_brier_of(train, "model"), order, c))
+            # BERABERLIK DETERMINISTIK COZULUR: esit egitim skorunda
+            # izgaradaki ILK aday kazanir. Rastgele ya da sozluk sirasina
+            # birakilsaydi ayni arsiv iki kosumda iki farkli konvansiyon
+            # secebilir ve "hangisi gercek" sorusu sessizce kosuma
+            # baglanirdi.
+            train_brier, _, chosen = min(scored)
+            rows = by_candidate[chosen]
+            train = rows[:train_end_idx]
+            test = rows[train_end_idx:test_end_idx]
+            folds.append(WalkForwardFold(
+                index=i,
+                train_size=len(train),
+                test_size=len(test),
+                train_end=train[-1].decided_at,
+                chosen=chosen,
+                train_model_brier=train_brier,
+                train_market_brier=_brier_of(train, "market"),
+                model_brier=_brier_of(test, "model"),
+                market_brier=_brier_of(test, "market"),
+            ))
+        if not folds:
+            reasons.append(
+                f"walk-forward kurulamadi: {n} gozlemden tek bir gecerli "
+                f"dilim cikmadi (min_train={config.min_train}, "
+                f"min_test={config.min_test})"
+            )
+        failed = [f for f in folds if not f.passed]
+        if failed:
+            reasons.append(
+                "walk-forward TUTMADI: "
+                + ", ".join(
+                    f"dilim {f.index} ({f.chosen.label()}) model "
+                    f"{f.model_brier:.4f} >= piyasa {f.market_brier:.4f}"
+                    for f in failed
+                )
+            )
+
+    return WalkForwardResult(
+        folds=tuple(folds),
+        reasons=tuple(reasons),
+        observations=n,
+        candidates=candidates,
+        common_markets=len(common),
+        dropped_for_comparability=dropped,
+    )
+
+
+def walk_forward(
+    archive: Archive, config: ResearchConfig | None = None
+) -> WalkForwardResult:
+    """Arsivden okur ve walk-forward uygular."""
+    config = config or ResearchConfig()
+    return walk_forward_from_data(load_research_data(archive, config), config)

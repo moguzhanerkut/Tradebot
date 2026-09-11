@@ -1,0 +1,246 @@
+"""Arsivden gozleme giden yolun sozlesmesi.
+
+Kanit kapisinin en tehlikeli arizasi burada dogar: bir market SESSIZCE
+dusurulurse, geriye kalanlar "kanit" gibi gorunur. Bu dosya her dusen
+marketin bir SEBEPLE sayildigini ve farkli arizalarin FARKLI sebepler
+uretmesini sinar.
+"""
+from datetime import timedelta
+
+import pytest
+
+from polybot.pricing.conventions import StrikeConvention
+from polybot.research.calibration import (
+    Candidate,
+    ExcludeReason,
+    FilterReason,
+    ResearchConfig,
+    load_research_data,
+    observations_for,
+    walk_forward_from_data,
+)
+from tests.research.synthetic import (
+    MarketPlan,
+    build_archive,
+    decision_at,
+    market_for,
+    last_range_end,
+)
+
+
+def _config(n, **kwargs) -> ResearchConfig:
+    kwargs.setdefault("now", last_range_end(n) + timedelta(seconds=60))
+    return ResearchConfig(**kwargs)
+
+
+def _plans(n):
+    return [MarketPlan("coin", "Up" if i % 2 == 0 else "Down", 0.5)
+            for i in range(n)]
+
+
+def _observe(archive, config, convention=StrikeConvention.TWAP_AT_OPEN):
+    data = load_research_data(archive, config)
+    return observations_for(
+        data, Candidate(convention, config.vol_halflife_s), config)
+
+
+# ------------------------------------------ dusen market SEBEBIYLE sayilir
+
+def test_healthy_archive_loses_no_market(tmp_path):
+    archive = build_archive(tmp_path, _plans(6))
+    try:
+        obs = _observe(archive, _config(6))
+    finally:
+        archive.close()
+    assert len(obs.observations) == 6
+    assert dict(obs.excluded) == {}
+    assert obs.coverage == pytest.approx(1.0)
+
+
+def test_fair_value_skip_reason_is_carried_through_not_bucketed(tmp_path):
+    """`zero_sigma` "veri yok" diye degil KENDI adiyla raporlanir.
+
+    Donmus bir feed (taze zaman damgalariyla, yani bayatlik kontrolunun
+    goremeyecegi bicimde) sigma'yi tam 0 yapar. `fair_value` bunu ayri bir
+    dal olarak kesiyor; kapinin da onu ayri gormesi gerekir, cunku sebebi
+    eksik veri DEGIL bozuk veridir ve insanin yapacagi is farklidir.
+    """
+    archive = build_archive(tmp_path, _plans(4))
+    archive.query("UPDATE prices SET price = 65536.0")
+    try:
+        obs = _observe(archive, _config(4))
+    finally:
+        archive.close()
+    assert obs.observations == ()
+    assert obs.excluded["zero_sigma"] == 4
+    assert ExcludeReason.NO_FAIR_VALUE not in obs.excluded
+
+
+def test_no_book_and_stale_book_are_different_reasons(tmp_path):
+    """Ikisi de "defter okunamadi"dir ama biri toplayicinin hic gormedigi
+    bir token, oteki susmus bir akistir. Tek sebebe indirgenselerdi
+    insanin bakacagi yer belirsizlesirdi."""
+    archive = build_archive(tmp_path, _plans(4))
+    gone = market_for(1)
+    silent = market_for(2)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ?", [gone.token_up])
+    # Susan akis: karar anindan 30 sn oncesine kadar hicbir goruntu yok,
+    # ama ONCESINDE var - yani token biliniyor, defteri bayat.
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ? AND ts <= ?",
+        [silent.token_up, decision_at(silent)])
+    archive.query_params(
+        "INSERT INTO books VALUES (?,?,?,?,?,?)",
+        [decision_at(silent) - timedelta(seconds=120), silent.token_up,
+         "bid", 0.495, 100.0, 1])
+    try:
+        obs = _observe(archive, _config(4))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.NO_BOOK] == 1
+    assert obs.excluded[ExcludeReason.STALE_BOOK] == 1
+    assert len(obs.observations) == 2
+
+
+def test_one_sided_book_is_not_priced_as_a_zero_spread(tmp_path):
+    archive = build_archive(tmp_path, _plans(3))
+    lonely = market_for(0)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ? AND side = 'ask'",
+        [lonely.token_up])
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1
+    assert len(obs.observations) == 2
+
+
+def test_unfinished_market_is_not_counted_as_a_completed_one(tmp_path):
+    """Bitmemis market "sonucu yok" diye raporlanmaz - o, beklemektedir."""
+    archive = build_archive(tmp_path, _plans(4))
+    try:
+        # Saati geriye al: son iki market henuz bitmemis sayilir.
+        config = _config(4, now=last_range_end(2) + timedelta(seconds=1))
+        obs = _observe(archive, config)
+    finally:
+        archive.close()
+    assert obs.markets_seen == 2
+    # AYRI SAYAC: bekleyen market "eksik veri" kovasina girmez, yoksa
+    # kapsama orani her zaman IYI yonde yanilirdi.
+    assert obs.filtered[FilterReason.NOT_ENDED] == 2
+    assert obs.excluded == {}
+
+
+def test_non_15m_market_is_excluded_with_its_own_reason(tmp_path):
+    archive = build_archive(tmp_path, _plans(3))
+    archive.query(
+        "UPDATE markets SET horizon_s = 300 WHERE slug = 'btc-updown-15m-00000'")
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.filtered[FilterReason.WRONG_HORIZON] == 1
+    assert obs.excluded == {}
+    assert obs.markets_seen == 2
+
+
+# ------------------------------------------------------ bakis-ilerisi yok
+
+def test_no_tick_after_the_decision_moment_reaches_the_model(tmp_path):
+    """Karar anindan SONRAKI bir tick sigma'ya ya da spot'a sizarsa
+    backtest sessizce iyilesir. Yuklenen tick'lerin ust siniri en gec
+    karar anidir."""
+    archive = build_archive(tmp_path, _plans(3))
+    try:
+        config = _config(3)
+        data = load_research_data(archive, config)
+    finally:
+        archive.close()
+    latest_decision = max(data.decisions.values())
+    for ticks in data.ticks.values():
+        assert all(t.ts <= latest_decision for t in ticks)
+
+
+# ------------------------------------------------------------ walk-forward
+
+def test_reason_capture_survives_a_quieted_root_logger(tmp_path, caplog):
+    """Kok logger ERROR'a alinmisken de sebepler SAYILIR.
+
+    `proof_gate.main` gurultuyu kismak icin tam bunu yapiyor. Yakalama
+    kuresel seviyeye baglansaydi, sessizlestirmek icin yazilmis bir satir
+    butun atlama sebeplerini tek bir kovaya indirirdi - "sistem suphede
+    daha gurultulu olur" kuralinin tersi.
+    """
+    import logging
+
+    archive = build_archive(tmp_path, _plans(3))
+    archive.query("UPDATE prices SET price = 65536.0")
+    root = logging.getLogger()
+    previous = root.level
+    root.setLevel(logging.CRITICAL)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        root.setLevel(previous)
+        archive.close()
+    assert obs.excluded["zero_sigma"] == 3
+
+
+def test_broken_config_raises_rather_than_pricing_the_future(tmp_path):
+    """Negatif bir karar gecikmesi, karar anini `range_end`in otesine
+    iter: pencere kapali gorunur, varyans sifira duser ve model her
+    markette KESIN 0/1 uretir - yani "mukemmel model"."""
+    with pytest.raises(ValueError):
+        ResearchConfig(decision_lead_s=-30.0)
+    with pytest.raises(ValueError):
+        ResearchConfig(conventions=())
+    with pytest.raises(ValueError):
+        ResearchConfig(folds=0)
+
+
+def test_walk_forward_refuses_to_run_on_too_little_data(tmp_path):
+    archive = build_archive(tmp_path, _plans(8))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, _config(8)), _config(8))
+    finally:
+        archive.close()
+    assert result.passed is False
+    assert result.folds == ()
+    assert any("walk-forward kurulamadi" in r for r in result.reasons)
+
+
+def test_walk_forward_folds_are_time_ordered_and_do_not_overlap(tmp_path):
+    config = _config(30, folds=2, min_train=5, min_test=5)
+    archive = build_archive(tmp_path, _plans(30))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+    assert len(result.folds) == 2
+    first, second = result.folds
+    assert first.train_size < second.train_size
+    assert first.train_end < second.train_end
+    assert all(f.test_size >= config.min_test for f in result.folds)
+
+
+def test_walk_forward_picks_a_candidate_deterministically(tmp_path):
+    """Ayni arsiv iki kosumda AYNI konvansiyonu secmeli.
+
+    Beraberlik sozluk sirasina ya da rastgeleye birakilsaydi, "hangi
+    strike konvansiyonu gercek" sorusunun cevabi sessizce kosuma
+    baglanirdi.
+    """
+    config = _config(30, folds=2, min_train=5, min_test=5)
+    archive = build_archive(tmp_path, _plans(30))
+    try:
+        data = load_research_data(archive, config)
+        first = walk_forward_from_data(data, config)
+        second = walk_forward_from_data(data, config)
+    finally:
+        archive.close()
+    assert first.selected == second.selected
+    assert first.selected is not None

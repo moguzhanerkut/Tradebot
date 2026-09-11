@@ -1,0 +1,364 @@
+"""Kanit kapisinin sozlesmesi.
+
+Bu dosyanin isi TEK BIR SORUYU cevaplamak: kapi, gecmemesi gereken yerde
+geciyor mu? Yerine gectigi eski sistem bir backtest egrisine bakip canliya
+cikmisti; buradaki dort sart tam olarak bunun tekrarlanmamasi icin var.
+
+  1. Model Brier'i PIYASANIN Brier'ini yenmeli
+  2. En az 500 tamamlanmis 15 dakikalik market
+  3. Ucret ve rebate sonrasi shadow PnL pozitif
+  4. Walk-forward'da tutmali
+
+BEKLENEN DEGERLER TESTIN ICINDE TURETILIR. `_gate_with` istenen Brier ve
+PnL degerlerine ULASAN bir arsiv INSA eder (bkz. `synthetic.py`) ve kapiyi
+calistirdiktan sonra insanin gercekten tuttugunu DOGRULAR. Hicbir sayi
+bir kosumun ciktisindan okunmamistir.
+"""
+import math
+
+import pytest
+
+from polybot.research.calibration import ResearchConfig
+from polybot.research.proof_gate import (
+    DEFAULT_QUOTE_SIZE,
+    GateConfig,
+    GateFailure,
+    main,
+    quote_for,
+    run_proof_gate,
+)
+from polybot.shadow.fees import FEE_RATES, MAKER_REBATE_RATES, maker_rebate, taker_fee
+from tests.research.synthetic import (
+    HALF_SPREAD,
+    MarketPlan,
+    build_archive,
+    last_range_end,
+)
+from datetime import timedelta
+
+# mid=0.500 defterinde (alis 0.495 / satis 0.505) strateji satis tarafini
+# 0.001 iyilestirerek 0.504'e alis koyar. Burada BAGIMSIZ olarak yazildi:
+# kural degisirse islem bizim seviyemizde basilmaz, dolum olmaz ve
+# `_gate_with`in PnL dogrulamasi patlar - sessizce degil, GURULTULU.
+QUOTE_PRICE = 0.504
+TRADED_MARKETS = 4
+MID_TRADED = 0.5
+_FEE_RATE = FEE_RATES["crypto"]
+_REBATE_RATE = MAKER_REBATE_RATES["crypto"]
+
+
+def _unit_pnl(win: bool) -> float:
+    """Tek hisselik bir maker alisinin net PnL'i (ucret + rebate dahil)."""
+    payout = 1.0 if win else 0.0
+    rebate = maker_rebate(
+        taker_fee(1.0, QUOTE_PRICE, _FEE_RATE), _REBATE_RATE)
+    return (payout - QUOTE_PRICE) + rebate
+
+
+def _interleave(groups):
+    """Gruplari zamana ESIT DAGITIR.
+
+    Walk-forward dilimleri zaman sirasina gore kesiliyor; kinds arka
+    arkaya yazilsaydi bir dilim tamamen "model hep hakli", oteki tamamen
+    "model hep 0.5" olur ve fixture, kapi yerine kendi siralamasini
+    sinardi.
+    """
+    keyed = []
+    for order, group in enumerate(groups):
+        count = len(group)
+        for j, item in enumerate(group):
+            keyed.append(((j + 0.5) / count, order, item))
+    keyed.sort(key=lambda kv: (kv[0], kv[1]))
+    return [item for _, _, item in keyed]
+
+
+def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok):
+    """Istenen olculere ULASAN market planlari.
+
+    Model tarafi uc turden olusur ve her turun Brier katkisi TAM bilinir:
+        "dogru"  -> prob 1.0/0.0, sonuc ayni yonde   -> 0.00
+        "coin"   -> prob 0.5                          -> 0.25
+        "yanlis" -> prob 1.0, sonuc ters              -> 1.00
+    Piyasa tarafi da iki turden: orta fiyat 0.5 (katki 0.25) ya da
+    sonuctan `d` uzakta (katki d^2). Sayimlar hedeften COZULUR - sonradan
+    duzeltilmez.
+    """
+    traded = 0 if shadow_pnl is None else TRADED_MARKETS
+    if traded > n:
+        raise ValueError(f"n={n} islem yazilacak kadar buyuk degil")
+    win = bool(shadow_pnl and shadow_pnl > 0)
+    shares = 0.0
+    if traded:
+        shares = shadow_pnl / (traded * _unit_pnl(win))
+        if not 0.0 < shares <= DEFAULT_QUOTE_SIZE:
+            raise ValueError(
+                f"istenen PnL {shadow_pnl} tek kotasyona sigmiyor: "
+                f"{shares} hisse > {DEFAULT_QUOTE_SIZE}")
+    # Zarar eden islemler, modelin EMIN OLUP YANILDIGI marketlerdir.
+    wrong = 0 if win else traded
+
+    coin_exact = (model_brier * n - wrong) / 0.25
+    coin = int(round(coin_exact))
+    if abs(coin - coin_exact) > 1e-9:
+        raise ValueError(
+            f"model_brier={model_brier} n={n} icin tam sayim cikmiyor "
+            f"({coin_exact})")
+    right = n - traded - coin
+    if right < 0:
+        raise ValueError(f"model_brier={model_brier} n={n} icin ulasilamaz")
+
+    if traded == n:
+        d = 0.5
+    else:
+        d2 = (market_brier * n - 0.25 * traded) / (n - traded)
+        if not 0.0 < d2 <= 0.25:
+            raise ValueError(
+                f"market_brier={market_brier} n={n} icin ulasilamaz ({d2})")
+        d = math.sqrt(d2)
+    if not HALF_SPREAD < d <= 0.5:
+        raise ValueError(f"defter ustu 0-1 disina tasiyor: d={d}")
+
+    def mid_for(outcome: str) -> float:
+        return 1.0 - d if outcome == "Up" else d
+
+    traded_plans = [
+        MarketPlan("up", "Up" if win else "Down", MID_TRADED,
+                   shares, QUOTE_PRICE)
+        for _ in range(traded)
+    ]
+    right_plans = []
+    for i in range(right):
+        if i % 2 == 0:
+            right_plans.append(MarketPlan("up", "Up", mid_for("Up")))
+        else:
+            right_plans.append(MarketPlan("down", "Down", mid_for("Down")))
+    coin_plans = []
+    for i in range(coin):
+        outcome = "Up" if i % 2 == 0 else "Down"
+        coin_plans.append(MarketPlan("coin", outcome, mid_for(outcome)))
+
+    groups = [g for g in (right_plans, traded_plans, coin_plans) if g]
+    if walk_forward_ok:
+        return _interleave(groups)
+    # "coin" marketleri SONA yiginlir: son dilim tamamen 0.25'lik
+    # tahminlerden olusur ve model orada piyasaya yenilir.
+    return right_plans + traded_plans + coin_plans
+
+
+def _gate_with(tmp_path, *, n, model_brier=None, market_brier=None,
+               shadow_pnl=None, walk_forward_ok=True):
+    """Istenen olculere ULASAN sentetik bir arsiv kurar ve kapiyi kosar.
+
+    Donmeden once INSANIN TUTTUGUNU dogrular: olculen Brier ve PnL
+    istenenle eslesmiyorsa fixture'in kendisi patlar. Boylece bir test
+    "kapi yanlis karar verdi" mi yoksa "fixture istedigi girdiyi
+    kuramadi" mi ayirt edilebilir.
+    """
+    model_brier = 0.25 if model_brier is None else model_brier
+    market_brier = 0.25 if market_brier is None else market_brier
+    plans = _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok)
+    assert len(plans) == n
+
+    archive = build_archive(tmp_path, plans)
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(n) + timedelta(seconds=60))))
+    finally:
+        archive.close()
+
+    assert report.sample_size == n, (
+        f"fixture {n} market kurdu ama kapi {report.sample_size} olctu; "
+        f"dusenler: {dict(report.excluded)}")
+    assert report.model_brier == pytest.approx(model_brier, abs=1e-9)
+    assert report.market_brier == pytest.approx(market_brier, abs=1e-9)
+    if shadow_pnl is not None:
+        assert report.shadow_pnl == pytest.approx(shadow_pnl, abs=1e-9)
+    return report
+
+
+def _gate_with_n_markets(tmp_path, *, n):
+    return _gate_with(tmp_path, n=n)
+
+
+# --------------------------------------------------------- brief'in testleri
+
+def test_gate_fails_loudly_with_insufficient_data(tmp_path):
+    """24 market ile "iyi gorunuyor" DEMEZ."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert report.passed is False
+    assert report.sample_size == 24
+    assert "500" in report.reasons[0]
+
+
+def test_gate_fails_when_model_loses_to_market(tmp_path):
+    report = _gate_with(tmp_path, n=600, model_brier=0.24, market_brier=0.20)
+    assert report.passed is False
+    assert any("Brier" in r for r in report.reasons)
+
+
+def test_gate_fails_on_negative_shadow_pnl(tmp_path):
+    report = _gate_with(tmp_path, n=600, model_brier=0.18,
+                        market_brier=0.20, shadow_pnl=-12.0)
+    assert report.passed is False
+
+
+def test_gate_passes_only_when_all_four_conditions_hold(tmp_path):
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0, walk_forward_ok=True)
+    assert report.passed is True
+    assert report.reasons == ()
+
+
+# ------------------------------- dort "gecmedi" birbirinden AYIRT EDILEBILIR
+
+def test_insufficient_data_is_its_own_failure_code(tmp_path):
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert GateFailure.INSUFFICIENT_DATA in report.failures
+
+
+def test_losing_to_the_market_is_its_own_failure_code(tmp_path):
+    report = _gate_with(tmp_path, n=600, model_brier=0.24, market_brier=0.20)
+    assert GateFailure.MODEL_LOST_TO_MARKET in report.failures
+    assert GateFailure.INSUFFICIENT_DATA not in report.failures
+
+
+def test_negative_pnl_is_its_own_failure_code(tmp_path):
+    report = _gate_with(tmp_path, n=600, model_brier=0.18,
+                        market_brier=0.20, shadow_pnl=-12.0)
+    assert GateFailure.SHADOW_PNL_NOT_POSITIVE in report.failures
+
+
+def test_walk_forward_failure_is_its_own_failure_code(tmp_path):
+    """Model TOPLAMDA piyasayi yener ama SON dilimde yenilir."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0, walk_forward_ok=False)
+    assert report.passed is False
+    assert GateFailure.WALK_FORWARD_FAILED in report.failures
+    assert GateFailure.MODEL_LOST_TO_MARKET not in report.failures
+    assert GateFailure.INSUFFICIENT_DATA not in report.failures
+    assert any(not f.passed for f in report.walk_forward.folds)
+
+
+def test_no_trades_is_not_the_same_as_zero_pnl(tmp_path):
+    """Hicbir emrin dolmadigi kosum, "islem oldu sifirda kapandi"
+    DEGILDIR ve ayri kodla raporlanir."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20)
+    assert report.shadow_pnl is None
+    assert GateFailure.SHADOW_NO_TRADES in report.failures
+    assert GateFailure.SHADOW_PNL_NOT_POSITIVE not in report.failures
+
+
+# ---------------------------------------- dusen marketler SAYILIR, gizlenmez
+
+def test_every_completed_market_is_either_measured_or_counted(tmp_path):
+    report = _gate_with(tmp_path, n=24)
+    assert report.sample_size + report.excluded_total == report.markets_completed
+
+
+def test_missing_resolution_is_counted_not_silently_dropped(tmp_path):
+    """Sonucu olmayan bir market kapiyi SESSIZCE kuculTMEZ."""
+    plans = _plans(24, 0.25, 0.25, None, True)
+    archive = build_archive(tmp_path, plans)
+    archive.query("DELETE FROM resolutions WHERE market_id = 'm00003'")
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(24) + timedelta(seconds=60))))
+    finally:
+        archive.close()
+    assert report.sample_size == 23
+    assert report.excluded["no_resolution"] == 1
+    assert report.markets_completed == 24
+
+
+def test_low_coverage_blocks_a_pass(tmp_path):
+    """Cogu market eksik veriden dusmusken "gecti" denemez."""
+    plans = _plans(600, 0.18, 0.20, 15.0, True)
+    archive = build_archive(tmp_path, plans)
+    # Marketlerin yarisinin defteri yok: gozlem uretilemez.
+    archive.query(
+        "DELETE FROM books WHERE token_id IN "
+        "(SELECT token_up FROM markets WHERE CAST(substr(slug, -5) AS INT) % 2 = 0)")
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(600) + timedelta(seconds=60))))
+    finally:
+        archive.close()
+    assert report.passed is False
+    assert GateFailure.LOW_COVERAGE in report.failures
+    assert report.excluded_total > 0
+
+
+# ----------------------------------------------------------------- kotasyon
+
+def test_quote_never_crosses_the_book():
+    quote = quote_for(1.0, 0.495, 0.505, margin=0.02, tick=0.001, size=10.0)
+    assert quote is not None
+    assert quote.side == "buy"
+    assert 0.495 < quote.price < 0.505
+
+
+def test_quote_is_none_when_the_book_already_agrees():
+    assert quote_for(0.5, 0.495, 0.505, margin=0.02, tick=0.001, size=10.0) is None
+
+
+def test_empty_archive_reports_zero_and_still_refuses(tmp_path):
+    """Bos bir arsiv "hata yok, her sey yolunda" DEMEZ.
+
+    Hicbir gozlem yokken Brier hesaplanamaz; `0.0` donmek "mukemmel
+    model" demek olurdu - yani en az bilginin oldugu durum en iyi haber
+    gibi okunurdu.
+    """
+    archive = build_archive(tmp_path, [])
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(1))))
+    finally:
+        archive.close()
+    assert report.passed is False
+    assert report.sample_size == 0
+    assert report.model_brier is None
+    assert report.market_brier is None
+    assert GateFailure.NO_SCORE in report.failures
+    assert GateFailure.INSUFFICIENT_DATA in report.failures
+    # Kapsama olculemez (payda sifir) - 0.0 ya da 1.0 uydurmaz.
+    assert report.coverage is None
+    assert GateFailure.LOW_COVERAGE not in report.failures
+    assert report.describe()
+
+
+def test_zero_required_markets_is_rejected_not_treated_as_enough():
+    """`required_markets=0` olsaydi kapi sifir gozlemle de "yeterli veri"
+    der ve ilk sart bir kosula degil bir yazim hatasina baglanirdi."""
+    with pytest.raises(ValueError):
+        GateConfig(required_markets=0)
+    with pytest.raises(ValueError):
+        GateConfig(min_coverage=0.0)
+    with pytest.raises(ValueError):
+        GateConfig(quote_margin=0.6)
+
+
+def test_quote_rejects_a_crossed_book():
+    with pytest.raises(ValueError):
+        quote_for(0.5, 0.6, 0.4, margin=0.02, tick=0.001, size=10.0)
+
+
+# --------------------------------------------------------------------- CLI
+
+def test_cli_prints_the_shortfall_and_exits_nonzero(tmp_path, capsys):
+    """`python -m polybot.research.proof_gate` bugun "YETERSIZ VERI" der
+    ve SIFIR DISI doner - bir CI adimi kapinin gectigini ciktiyi
+    ayristirmadan, cikis koduyla anlayabilmeli."""
+    archive = build_archive(tmp_path, _plans(12, 0.25, 0.25, None, True))
+    archive.close()
+    code = main(["--data-dir", str(tmp_path), "--no-diagnostics"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "GECMEDI" in out
+    assert "12 / 500 market" in out
+
+
+def test_cli_refuses_to_invent_an_archive(tmp_path):
+    """Yanlis calisma dizininden calistirilan bir kapi, bos bir arsiv
+    uydurup "0 market" dememeli - dosya yoksa GURULTULU patlamali."""
+    with pytest.raises(FileNotFoundError):
+        main(["--data-dir", str(tmp_path / "yok")])
