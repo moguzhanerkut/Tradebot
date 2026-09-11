@@ -29,7 +29,7 @@ gösterdi (§4 Bulgu A ve Bulgu B).**
 | Pano (tarayıcıda) | **çizildi** — grafik, kapsama şeridi, kalibrasyon paneli | §3 |
 | Konsol hatası / hata sınırı | **0 istisna, hata sınırı tetiklenmedi** | §3.2 |
 | Test | **698 geçti** (3 dk 40 sn) | — |
-| **Bulgu A** | Spot beslemesi 13 dakika sustu, pano **yeşil kaldı** | §4 |
+| **Bulgu A** | Spot beslemesi **29 dakika** sustu, pano **yeşil kaldı** | §4 |
 | **Bulgu B** | Açılmamış market listede **"bitti"** yazıyor | §4 |
 
 ## 1.1 Kanıt kapısının şu anki cevabı
@@ -350,7 +350,7 @@ depoya konmadılar.
 
 # 4. Beklenenden farklı çıkanlar
 
-## Bulgu A — Spot beslemesi 13 dakika sustu, `/api/health` `ok: true` dedi, pano YEŞİL kaldı
+## Bulgu A — Spot beslemesi 29 dakika sustu, `/api/health` `ok: true` dedi, pano YEŞİL kaldı
 
 **AÇIK. Bu koşumun en ciddi bulgusu.**
 
@@ -366,6 +366,17 @@ ok: True
 
 **13 dakika 10 saniye.** Aynı anda defter ve işlem akışı 1 saniyenin
 altında taze.
+
+**Suskunluk sürdü ve büyüdü.** 16 dakika sonra, 22:07:45Z:
+
+```
+last_price_ts   yas = 1.763,2 s   (29 dakika 23 saniye)
+last_book_ts    yas =     2,7 s
+shards 6, sessiz 0 | dropped_total 0 | clob_restarts 15 | ok: True
+```
+
+Yani **yarım saate yaklaşan** bir spot kesintisi boyunca toplayıcının
+hiçbir sayacı, `/api/health`in hiçbir alanı ve panonun başlığı kıpırdamadı.
 
 Bu bir dedup yanılsaması değil: `Collector.handle_price` her tick'i
 koşulsuz yazıyor (`books` gibi içerik karşılaştırması yok). Satır yoksa
@@ -494,7 +505,7 @@ yol açmıyor (30 s geri çekilme + yeniden abonelik), ama her olayı
 
 | # | Madde | Durum |
 |---|---|---|
-| A | Spot beslemesi sessizce ölüyor; alarm yok, pano yeşil | **AÇIK — en öncelikli** |
+| A | Spot beslemesi sessizce ölüyor (29 dk ölçüldü); alarm yok, pano yeşil | **AÇIK — en öncelikli** |
 | B | Açılmamış market "bitti" görünüyor; varsayılan seçim boş grafik | **AÇIK** |
 | C | Toplayıcının Windows'ta nazik durdurma yolu yok | **AÇIK** |
 | D | Panoyu açmanın tek komutu yok; `--api` `/` için 404 | **AÇIK** |
