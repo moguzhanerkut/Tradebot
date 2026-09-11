@@ -9,6 +9,7 @@ dependencies = [
     "pytz",            # duckdb TIMESTAMPTZ degerlerini okurken zorunlu
     "pyarrow>=18",
     "numpy>=2.1",
+    "scipy>=1.14",   # norm.cdf - dijital opsiyon fiyatlamasinin tek bagimliligi
     "fastapi>=0.115",
     "uvicorn>=0.32",
 ]
