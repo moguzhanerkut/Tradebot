@@ -640,3 +640,22 @@ def test_intraday_profile_is_really_immutable_and_hashable():
     assert p == same
     assert hash(p) == hash(same)
     assert len({p, same}) == 1
+
+
+def test_ewma_model_declares_it_handles_irregular_ticks():
+    """Yetenek BEYANI sinifin kendisinde olmali, taniyan tarafta degil.
+
+    `fair_value._accepts_irregular_ticks` beyansiz modeli
+    `reason=vol_model_unmarked` ile reddeder. `EwmaVolModel` duzensiz
+    araliklari GERCEKTEN tuketir (sure-agirlikli), ama beyani sinifta
+    olmadigi surece kontrol onu ADIYLA tanimak zorunda kalir - yani
+    modelin yetenegi degil ISMI gecerli kilar. Beyan burada durursa
+    isim-tabanli yedek dusurulebilir.
+
+    Beyan bir dataclass ALANI OLMAMALI: alan olsaydi `EwmaVolModel(60.0)`
+    ikinci bir konumsal argumana izin verir ve cagiran onu `False` yapip
+    yetenegi sessizce geri alabilirdi.
+    """
+    assert EwmaVolModel.handles_irregular_ticks is True
+    assert EwmaVolModel(halflife_s=60.0).handles_irregular_ticks is True
+    assert "handles_irregular_ticks" not in EwmaVolModel.__dataclass_fields__

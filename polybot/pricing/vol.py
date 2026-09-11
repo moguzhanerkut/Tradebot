@@ -328,6 +328,14 @@ class EwmaVolModel:
     sinifin degil cagiranin isidir (bkz. conventions.max_staleness_s).
     """
 
+    # YETENEK BEYANI, `fair_value._accepts_irregular_ticks` icin. Bu sinif
+    # duzensiz araliklari sure-agirlikli olarak tuketir (yukaridaki
+    # aciklama), yani beyan bir sozden ibaret degil davranisin adidir.
+    # ANNOTASYONSUZ, bilerek: annote edilseydi dataclass ALANI olurdu ve
+    # `EwmaVolModel(60.0, False)` yetenegi disaridan geri alabilirdi -
+    # yetenek o zaman sinifin degil CAGIRANIN beyani olurdu.
+    handles_irregular_ticks = True
+
     halflife_s: float
 
     def __post_init__(self) -> None:
