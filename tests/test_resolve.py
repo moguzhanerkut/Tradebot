@@ -404,7 +404,8 @@ async def test_collect_with_no_slugs_makes_no_request(tmp_path):
     a = Archive(tmp_path)
     client = _GammaClient()
     result = await collect_resolutions(client, _config(), a, [])
-    assert (result.written, result.failed_batches, result.failed_writes) == (0, 0, 0)
+    assert (result.requested, result.written, result.conflicts) == (0, 0, 0)
+    assert (result.failed_batches, result.failed_writes) == (0, 0)
     assert client.calls == []
     a.close()
 
@@ -454,7 +455,8 @@ async def test_backfill_waits_for_the_uma_delay(tmp_path, monkeypatch):
 
     result = await backfill(a, _config(), older_than_s=3600, client=client)
 
-    assert (result.written, result.failed_batches, result.failed_writes) == (0, 0, 0)
+    assert (result.requested, result.written, result.conflicts) == (0, 0, 0)
+    assert (result.failed_batches, result.failed_writes) == (0, 0)
     assert client.calls == []
     a.close()
 
@@ -502,6 +504,19 @@ async def test_backfill_passes_failure_count_through(tmp_path, monkeypatch):
 
 # --- main() -------------------------------------------------------------
 
+def _result(requested=0, written=0, unchanged=0, conflicts=0,
+            failed_batches=0, failed_writes=0, unparseable=0,
+            not_resolved_yet=0, missing=0):
+    from polybot.resolve import CollectResult
+    return CollectResult(requested=requested, written=written,
+                         unchanged=unchanged, conflicts=conflicts,
+                         failed_batches=failed_batches,
+                         failed_writes=failed_writes,
+                         unparseable=unparseable,
+                         not_resolved_yet=not_resolved_yet,
+                         missing=missing)
+
+
 def _run_main(monkeypatch, tmp_path, argv=("polybot.resolve",)):
     monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("sys.argv", list(argv))
@@ -514,7 +529,7 @@ def test_main_exits_nonzero_when_a_batch_failed(monkeypatch, tmp_path, capsys):
     import polybot.resolve as resolve
 
     async def _fake(*a, **kw):
-        return resolve.CollectResult(written=2, failed_batches=3, failed_writes=0)
+        return _result(requested=10, written=2, failed_batches=3)
     monkeypatch.setattr(resolve, "backfill", _fake)
 
     try:
@@ -531,7 +546,7 @@ def test_main_exits_zero_on_a_clean_round(monkeypatch, tmp_path, capsys):
     import polybot.resolve as resolve
 
     async def _fake(*a, **kw):
-        return resolve.CollectResult(written=4, failed_batches=0, failed_writes=0)
+        return _result(requested=4, written=4)
     monkeypatch.setattr(resolve, "backfill", _fake)
 
     _run_main(monkeypatch, tmp_path)      # SystemExit ATMAMALI
@@ -591,7 +606,7 @@ def test_main_exits_nonzero_when_rows_could_not_be_written(
     import polybot.resolve as resolve
 
     async def _fake(*a, **kw):
-        return resolve.CollectResult(written=0, failed_batches=0, failed_writes=5)
+        return _result(requested=5, failed_writes=5)
     monkeypatch.setattr(resolve, "backfill", _fake)
 
     try:
@@ -690,8 +705,233 @@ async def test_rechecked_unchanged_market_is_not_counted_as_written(
     a.close()
 
 
-def test_write_resolution_reports_whether_it_inserted(tmp_path):
+
+# --- catisma sayaci: insanin GERCEKTEN harekete gecmesi gereken tek sinyal ---
+
+async def test_conflict_is_counted_not_just_logged(tmp_path):
+    """UMA marketi TERSINE cozerse bu bir sayaca ULASMALI.
+
+    Yalnizca log.error olsaydi tur `written=0` ile biter ve CLI "yapilacak
+    is yoktu" derdi: yeniden kontrol penceresinin var olma sebebi olan olay,
+    bilecek kisiye "hicbir sey olmadi" diye bildirilirdi.
+    """
     a = Archive(tmp_path)
-    assert a.write_resolution(_resolution()) is True
-    assert a.write_resolution(_resolution()) is False       # zaten kayitli
+    ev = _events()[0]
+    real = parse_resolution(ev)
+    flipped = "Down" if real.outcome == "Up" else "Up"
+    a.write_resolution(Resolution(
+        market_id=real.market_id, slug=real.slug, outcome=flipped,
+        resolved_at=real.resolved_at, source=real.source))
+    client = _GammaClient()
+
+    result = await collect_resolutions(client, _config(), a, [real.slug])
+
+    assert result.conflicts == 1
+    assert result.written == 0
+    assert result.unchanged == 0
+    assert a.query("SELECT outcome FROM resolutions") == [(flipped,)]  # korunur
+    a.close()
+
+
+async def test_agreeing_recheck_is_counted_as_unchanged(tmp_path):
+    a = Archive(tmp_path)
+    stored = parse_resolution(_events()[0])
+    a.write_resolution(stored)
+    client = _GammaClient()
+
+    result = await collect_resolutions(client, _config(), a, [stored.slug])
+
+    assert (result.written, result.unchanged, result.conflicts) == (0, 1, 0)
+    a.close()
+
+
+def test_write_resolution_reports_which_of_three_things_happened(tmp_path):
+    from polybot.store.writer import ResolutionWrite
+    a = Archive(tmp_path)
+    first = _resolution(outcome="Up")
+    assert a.write_resolution(first) is ResolutionWrite.INSERTED
+    assert a.write_resolution(first) is ResolutionWrite.UNCHANGED
+    assert a.write_resolution(_resolution(outcome="Down")) is ResolutionWrite.CONFLICT
+    a.close()
+
+
+def test_main_exits_nonzero_and_shouts_on_a_conflict(monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=800, written=0, unchanged=799, conflicts=1)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("catisma varken 0 ile cikildi")
+    out = capsys.readouterr().out
+    assert "CATISMA" in out
+    assert "yapilacak is yoktu" not in out
+
+
+# --- "is yoktu" mesaji artik dogru sarta bagli ---
+
+def test_main_does_not_claim_idle_when_markets_were_checked(
+        monkeypatch, tmp_path, capsys):
+    """1.500 market sorulup hepsi mutabik ciktiysa "is yoktu" YANLISTIR."""
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=1500, written=0, unchanged=1500)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    _run_main(monkeypatch, tmp_path)          # temiz tur, SystemExit yok
+    out = capsys.readouterr().out
+    assert "yapilacak is yoktu" not in out
+    assert "1500" in out
+
+
+def test_main_says_idle_only_when_nothing_was_pending(
+        monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=0)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    _run_main(monkeypatch, tmp_path)
+    assert "yapilacak is yoktu" in capsys.readouterr().out
+
+
+async def test_collect_reports_how_many_it_asked_about(tmp_path):
+    a = Archive(tmp_path)
+    slugs = [e["slug"] for e in _events()]
+    result = await collect_resolutions(_GammaClient(), _config(), a, slugs)
+    assert result.requested == len(slugs)
+    a.close()
+
+
+# --- BESINCI ornek: ayristirilamayan event hic sayilmiyordu ---------------
+
+async def test_unparseable_resolved_market_is_counted_loudly(tmp_path):
+    """Gamma "resolved" diyor ama sonuc okunamiyorsa bu SESSIZ kalmamali.
+
+    `parse_resolution` dogru davranip None donuyor (yanlis satir yazmaktansa
+    hic yazmamak). Ama hicbir sayaca ulasmadigi icin, Gamma sema degistirse
+    ve BUTUN marketler okunamaz hale gelse tur yine "sorulan 1500, yeni 0"
+    deyip 0 ile cikardi - arsiv bir daha hic satir kazanmazdi. Faz 1'de
+    yasanan slug-semasi arizasinin birebir ayni sekli.
+    """
+    a = Archive(tmp_path)
+    evs = _events()
+    for ev in evs:                       # cozulmus ama sonuc belirsiz
+        ev["markets"][0]["outcomePrices"] = '["1", "1"]'
+    client = _GammaClient(evs)
+
+    result = await collect_resolutions(
+        client, _config(), a, [e["slug"] for e in evs])
+
+    assert result.written == 0
+    assert result.unparseable == len(evs)
+    assert result.not_resolved_yet == 0
+    a.close()
+
+
+async def test_markets_upstream_has_not_resolved_are_counted_separately(tmp_path):
+    """Henuz cozulmemis market NORMALDIR; okunamayan marketle ayni sayilmamali."""
+    a = Archive(tmp_path)
+    evs = _events()
+    for ev in evs:
+        ev["markets"][0]["umaResolutionStatus"] = "proposed"
+    client = _GammaClient(evs)
+
+    result = await collect_resolutions(
+        client, _config(), a, [e["slug"] for e in evs])
+
+    assert result.not_resolved_yet == len(evs)
+    assert result.unparseable == 0
+    a.close()
+
+
+def test_main_shouts_when_resolved_markets_could_not_be_parsed(
+        monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=1500, unparseable=1500)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("hicbir sonuc okunamadigi halde 0 ile cikildi")
+    assert "OKUNAMAYAN" in capsys.readouterr().out
+
+
+def test_main_stays_quiet_about_markets_not_yet_resolved(
+        monkeypatch, tmp_path, capsys):
+    """Bekleyen market normal bir durumdur; alarm uretmemeli."""
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=40, not_resolved_yet=40)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    _run_main(monkeypatch, tmp_path)          # SystemExit YOK
+    out = capsys.readouterr().out
+    assert "OKUNAMAYAN" not in out
+    assert "40" in out
+
+
+async def test_slugs_gamma_returned_nothing_for_are_counted(tmp_path):
+    """Cevapsiz kalan slug HICBIR kovaya dusmuyordu.
+
+    Sonuc: "sorulan 1500, yeni 0, dogrulanan 0" + cikis 0 - yani slug semasi
+    degisip Gamma bos donmeye baslasa tur saglikli gorunurdu. Faz 1'de tam
+    olarak bu olmustu (200 + [] donen kesif). Sayaca ulassin ki muhasebe
+    kapansin: sorulan = yazilan + dogrulanan + celisen + okunamayan +
+    cozulmemis + yazilamayan + cevapsiz.
+    """
+    a = Archive(tmp_path)
+    client = _GammaClient([])            # hicbir slug'i tanimiyor
+
+    result = await collect_resolutions(
+        client, _config(), a, ["btc-updown-15m-1789097400"])
+
+    assert result.requested == 1
+    assert result.missing == 1
+    assert (result.written, result.unchanged, result.unparseable) == (0, 0, 0)
+    a.close()
+
+
+def test_main_shows_slugs_that_got_no_answer(monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=1500, missing=1500)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    _run_main(monkeypatch, tmp_path)
+    out = capsys.readouterr().out
+    assert "cevap gelmeyen" in out.lower()
+    assert "1500" in out
+
+
+async def test_every_requested_slug_lands_in_exactly_one_bucket(tmp_path):
+    """Muhasebe KAPANMALI: sorulan = kovalarin toplami.
+
+    Bu testin asil isi gelecekteki bir sessiz durumu yakalamak. Yeni bir
+    "atlandi" dali eklenip sayilmazsa iki sayi ayrisir ve bu test duser -
+    bu bilesenin dort kez uretttigi ariza tam da sayilmayan dallardi.
+    """
+    a = Archive(tmp_path)
+    evs = _events()
+    stored = parse_resolution(evs[0])
+    a.write_resolution(stored)                       # -> unchanged
+    evs[1]["markets"][0]["umaResolutionStatus"] = "proposed"   # -> not_resolved_yet
+    evs[2]["markets"][0]["outcomePrices"] = '["1", "1"]'       # -> unparseable
+    slugs = [e["slug"] for e in evs] + ["btc-updown-15m-1"]    # -> missing
+
+    result = await collect_resolutions(_GammaClient(evs), _config(), a, slugs)
+
+    assert result.requested == len(slugs)
+    assert result.accounted() == result.requested
+    assert (result.unchanged, result.not_resolved_yet,
+            result.unparseable, result.missing) == (1, 1, 1, 1)
+    assert result.written == len(evs) - 3
     a.close()

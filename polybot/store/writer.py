@@ -2,6 +2,7 @@
 import logging
 import threading
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 
 import duckdb
@@ -11,6 +12,20 @@ from polybot.core.types import BookSnapshot, Market, PriceTick, Resolution
 from polybot.store.schema import SCHEMA
 
 log = logging.getLogger(__name__)
+
+
+class ResolutionWrite(Enum):
+    """`write_resolution` ne yaptigi.
+
+    UC AYRI durum UC AYRI deger doner; bool yeterli DEGILDIR. "Yazilmadi"
+    iki bambaska sey olabilir: sonuc aynidir (sikici, normal) ya da sonuc
+    CELISIYORDUR (arsivin tek gercek referansi upstream ile uyusmuyor,
+    insan karar vermeli). Tek bir False ikisini ayni gosterirdi ve cagiran
+    da onlari ayni sayardi.
+    """
+    INSERTED = "inserted"     # yeni satir yazildi
+    UNCHANGED = "unchanged"   # kayitli satir ayni sonucu tasiyor
+    CONFLICT = "conflict"     # kayitli sonuc FARKLI; satir korundu
 
 # Yazma yolu neden `executemany` DEGIL (2026-09-11 olcumu, ag yok, ayni dosya):
 #
@@ -144,14 +159,16 @@ class Archive:
                  m.twap_lookback_s, m.resolution_source],
             )
 
-    def write_resolution(self, r: Resolution) -> bool:
+    def write_resolution(self, r: Resolution) -> ResolutionWrite:
         """Market sonucunu kaydeder. Kayitli satir KORUNUR.
 
-        YENI SATIR yazildiysa True, kayitli satir korunduysa False doner.
-        Cagiran boylece "kac yeni sonuc arsivlendi" sorusunu dogru
-        cevaplayabilir: yeniden kontrol penceresi ayni marketleri tekrar
-        tekrar getirir ve degismeyenler yazilmis gibi sayilsaydi sayac
-        anlamini yitirirdi.
+        INSERTED / UNCHANGED / CONFLICT doner (bkz. ResolutionWrite).
+        Cagiran boylece "kac yeni sonuc arsivlendi", "kaci dogrulandi" ve
+        "kaci CELISTI" sorularini ayri ayri cevaplayabilir. Yeniden kontrol
+        penceresi ayni marketleri tekrar tekrar getirir: degismeyenler
+        yazilmis gibi sayilsaydi sayac anlamini yitirirdi, celisenler
+        sessiz kalsaydi insanin harekete gecmesi gereken tek olay
+        "yapacak is yoktu" diye raporlanirdi.
 
         TAMPONLANMAZ, write_market gibi dogrudan yazar. Hacim kucuk (market
         basina tek satir) ve tablo market_id uzerinde PRIMARY KEY tasiyor;
@@ -178,7 +195,7 @@ class Archive:
                     "INSERT INTO resolutions VALUES (?,?,?,?,?)",
                     [r.market_id, r.slug, r.outcome, r.resolved_at, r.source],
                 )
-                return True
+                return ResolutionWrite.INSERTED
         if stored[0] != r.outcome:
             log.error(
                 "SONUC DEGISTI, arsivdeki satir KORUNDU: %s (market %s) "
@@ -188,7 +205,8 @@ class Archive:
                 r.slug, r.market_id, stored[0], stored[1], r.outcome,
                 r.resolved_at,
             )
-        return False
+            return ResolutionWrite.CONFLICT
+        return ResolutionWrite.UNCHANGED
 
     def write_price(self, t: PriceTick) -> None:
         # Kilit sart: flush tamponu kopardigi anla Arrow'a cevirdigi an
