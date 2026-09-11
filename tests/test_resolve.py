@@ -506,7 +506,7 @@ async def test_backfill_passes_failure_count_through(tmp_path, monkeypatch):
 
 def _result(requested=0, written=0, unchanged=0, conflicts=0,
             failed_batches=0, failed_writes=0, unparseable=0,
-            not_resolved_yet=0, missing=0):
+            not_resolved_yet=0, missing=0, unprocessed=0):
     from polybot.resolve import CollectResult
     return CollectResult(requested=requested, written=written,
                          unchanged=unchanged, conflicts=conflicts,
@@ -514,13 +514,18 @@ def _result(requested=0, written=0, unchanged=0, conflicts=0,
                          failed_writes=failed_writes,
                          unparseable=unparseable,
                          not_resolved_yet=not_resolved_yet,
-                         missing=missing)
+                         missing=missing, unprocessed=unprocessed)
 
 
-def _run_main(monkeypatch, tmp_path, argv=("polybot.resolve",)):
+def _run_main(monkeypatch, tmp_path, argv=("polybot.resolve",), seed=True):
     monkeypatch.setenv("POLYBOT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("sys.argv", list(argv))
-    Archive(tmp_path).close()          # arsiv dosyasini yarat
+    a = Archive(tmp_path)              # arsiv dosyasini yarat
+    if seed:
+        # Bos arsiv artik AYRI bir durum; cogu test dolu arsiv varsayar.
+        _seed_markets(a)
+        a.flush()
+    a.close()
     main()
 
 
@@ -867,10 +872,14 @@ def test_main_shouts_when_resolved_markets_could_not_be_parsed(
 
 def test_main_stays_quiet_about_markets_not_yet_resolved(
         monkeypatch, tmp_path, capsys):
-    """Bekleyen market normal bir durumdur; alarm uretmemeli."""
+    """BAZI marketlerin beklemesi normaldir; alarm uretmemeli.
+
+    (Hepsinin beklemesi ayri bir durum - bkz.
+    test_every_market_pending_is_an_alarm.)
+    """
     import polybot.resolve as resolve
     async def _fake(*a, **kw):
-        return _result(requested=40, not_resolved_yet=40)
+        return _result(requested=100, not_resolved_yet=40, written=60)
     monkeypatch.setattr(resolve, "backfill", _fake)
 
     _run_main(monkeypatch, tmp_path)          # SystemExit YOK
@@ -900,17 +909,6 @@ async def test_slugs_gamma_returned_nothing_for_are_counted(tmp_path):
     a.close()
 
 
-def test_main_shows_slugs_that_got_no_answer(monkeypatch, tmp_path, capsys):
-    import polybot.resolve as resolve
-    async def _fake(*a, **kw):
-        return _result(requested=1500, missing=1500)
-    monkeypatch.setattr(resolve, "backfill", _fake)
-
-    _run_main(monkeypatch, tmp_path)
-    out = capsys.readouterr().out
-    assert "cevap gelmeyen" in out.lower()
-    assert "1500" in out
-
 
 async def test_every_requested_slug_lands_in_exactly_one_bucket(tmp_path):
     """Muhasebe KAPANMALI: sorulan = kovalarin toplami.
@@ -935,3 +933,236 @@ async def test_every_requested_slug_lands_in_exactly_one_bucket(tmp_path):
             result.unparseable, result.missing) == (1, 1, 1, 1)
     assert result.written == len(evs) - 3
     a.close()
+
+
+# --- YEDINCI ornek: siniflandirma sessiz kovaya dusuyordu ----------------
+#
+# Kural: TANIMADIGIMIZ her sey gurultulu kovaya gider. Sessiz kova yalnizca
+# "heniz cozulmedi" diye POZITIF olarak tanidigimiz durumlar icindir.
+
+async def test_missing_status_field_is_loud_not_quiet(tmp_path):
+    """Gamma alani yeniden adlandirirsa HER market sessiz kovaya duserdi.
+
+    umaResolutionStatus kaybolunca eski kod "heniz cozulmemis" sayiyordu:
+    %100 sessiz, cikis 0, arsiv bir daha buyumez.
+    """
+    a = Archive(tmp_path)
+    evs = _events()
+    for ev in evs:
+        ev["markets"][0].pop("umaResolutionStatus", None)
+    client = _GammaClient(evs)
+
+    result = await collect_resolutions(
+        client, _config(), a, [e["slug"] for e in evs])
+
+    assert result.unparseable == len(evs)
+    assert result.not_resolved_yet == 0
+    a.close()
+
+
+async def test_renamed_markets_key_is_loud_not_quiet(tmp_path):
+    a = Archive(tmp_path)
+    evs = _events()
+    for ev in evs:
+        ev["markets"] = []
+    client = _GammaClient(evs)
+
+    result = await collect_resolutions(
+        client, _config(), a, [e["slug"] for e in evs])
+
+    assert result.unparseable == len(evs)
+    assert result.not_resolved_yet == 0
+    a.close()
+
+
+async def test_recognised_pending_status_stays_quiet(tmp_path):
+    """Alan DURUYOR ve degeri "resolved" degil: sema saglam, market bekliyor."""
+    a = Archive(tmp_path)
+    evs = _events()
+    for ev in evs:
+        ev["markets"][0]["umaResolutionStatus"] = "proposed"
+    result = await collect_resolutions(
+        _GammaClient(evs), _config(), a, [e["slug"] for e in evs])
+    assert result.not_resolved_yet == len(evs)
+    assert result.unparseable == 0
+    a.close()
+
+
+async def test_non_string_status_is_loud(tmp_path):
+    a = Archive(tmp_path)
+    evs = _events()[:1]
+    evs[0]["markets"][0]["umaResolutionStatus"] = {"state": "resolved"}
+    result = await collect_resolutions(
+        _GammaClient(evs), _config(), a, [evs[0]["slug"]])
+    assert result.unparseable == 1
+    assert result.not_resolved_yet == 0
+    a.close()
+
+
+# --- muhasebe KOSULSUZ kapanir ------------------------------------------
+
+async def test_failed_batches_report_how_many_markets_went_unchecked(tmp_path):
+    """Parca sayisi market sayisi DEGILDIR; okuyan BATCH_SIZE'i bilmek zorunda kalmasin."""
+    a = Archive(tmp_path)
+    evs = _events()
+    slugs = [e["slug"] for e in evs]
+    client = _GammaClient(evs, fail_on=slugs[:2])
+
+    result = await collect_resolutions(client, _config(), a, slugs, batch_size=2)
+
+    assert result.failed_batches == 1
+    assert result.unprocessed == 2            # parca degil MARKET sayisi
+    assert result.accounted() + result.unprocessed == result.requested
+    a.close()
+
+
+async def test_accounting_closes_even_when_batches_fail(tmp_path):
+    a = Archive(tmp_path)
+    evs = _events()
+    stored = parse_resolution(evs[0])
+    a.write_resolution(stored)
+    evs[1]["markets"][0]["umaResolutionStatus"] = "proposed"
+    evs[2]["markets"][0]["outcomePrices"] = '["1", "1"]'
+    slugs = [e["slug"] for e in evs] + ["btc-updown-15m-1"]
+    client = _GammaClient(evs, fail_on=[evs[4]["slug"]])
+
+    result = await collect_resolutions(client, _config(), a, slugs, batch_size=1)
+
+    assert result.accounted() + result.unprocessed == result.requested
+    assert result.unprocessed == 1
+    a.close()
+
+
+# --- cikis kodu: otomasyonun okudugu TEK sayi de durumlari ayirmali ------
+
+def _main_exit(monkeypatch, tmp_path, capsys, **kw):
+    import polybot.resolve as resolve
+    async def _fake(*a, **k):
+        return _result(**kw)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+    code = 0
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit as exc:
+        code = exc.code or 0
+    return code, capsys.readouterr().out
+
+
+def test_conflict_with_failed_batches_keeps_both_signals(monkeypatch, tmp_path, capsys):
+    """Catisma erken donup "tekrar kos" sinyalini YUTMAMALI.
+
+    Otomasyon yalnizca cikis kodunu okur; 3 gorup tur tamamlandi sanirsa
+    kontrol edilmemis marketler bir daha hic sorulmaz.
+    """
+    only_conflict, _ = _main_exit(monkeypatch, tmp_path, capsys,
+                                  requested=10, conflicts=1)
+    both, out = _main_exit(monkeypatch, tmp_path, capsys, requested=10,
+                           conflicts=1, failed_batches=2, unprocessed=100)
+
+    assert both != only_conflict           # iki durum ayni kod olamaz
+    assert both & 1                        # "tekrar kos" biti duruyor
+    assert both & 4                        # "catisma" biti duruyor
+    assert "CATISMA" in out
+    assert "BASARISIZ PARCA" in out
+
+
+def test_exit_codes_are_distinct_per_condition(monkeypatch, tmp_path, capsys):
+    clean, _ = _main_exit(monkeypatch, tmp_path, capsys, requested=5, written=5)
+    rerun, _ = _main_exit(monkeypatch, tmp_path, capsys, requested=5,
+                          failed_batches=1, unprocessed=5)
+    conflict, _ = _main_exit(monkeypatch, tmp_path, capsys, requested=5, conflicts=1)
+    both, _ = _main_exit(monkeypatch, tmp_path, capsys, requested=5,
+                         conflicts=1, failed_writes=1)
+    assert clean == 0
+    assert len({rerun, conflict, both}) == 3
+    assert 0 not in (rerun, conflict, both)
+
+
+def test_unchecked_market_count_is_printed(monkeypatch, tmp_path, capsys):
+    _, out = _main_exit(monkeypatch, tmp_path, capsys, requested=1500,
+                        failed_batches=30, unprocessed=1500)
+    assert "1500" in out
+
+
+# --- sinir alarmlari: Faz 1 imzasi --------------------------------------
+
+def test_every_slug_unanswered_is_an_alarm(monkeypatch, tmp_path, capsys):
+    """Faz 1 imzasi: her slug bos dondu, arac basarili dedi, arsiv sabit kaldi."""
+    code, out = _main_exit(monkeypatch, tmp_path, capsys,
+                           requested=1500, missing=1500)
+    assert code != 0
+    assert "HICBIR" in out.upper()
+
+
+def test_some_slugs_unanswered_is_only_a_number(monkeypatch, tmp_path, capsys):
+    """Birkac bos cevap normaldir; esik uydurulmaz, yalnizca sayi gosterilir."""
+    code, out = _main_exit(monkeypatch, tmp_path, capsys,
+                           requested=1500, missing=3, written=1497)
+    assert code == 0
+    assert "cevap gelmeyen" in out.lower()
+    assert "3" in out
+
+
+def test_every_market_pending_is_an_alarm(monkeypatch, tmp_path, capsys):
+    """Hepsi "heniz cozulmemis" ise durum degeri degismis olabilir.
+
+    30 dakikadan eski marketlerin TAMAMININ cozulmemis olmasi beklenmez;
+    bu, "resolved" degerinin yeniden adlandirilmasinin imzasi.
+    """
+    code, out = _main_exit(monkeypatch, tmp_path, capsys,
+                           requested=800, not_resolved_yet=800)
+    assert code != 0
+    assert "HEPSI" in out.upper() or "TAMAMI" in out.upper()
+
+
+def test_some_markets_pending_is_normal(monkeypatch, tmp_path, capsys):
+    code, _ = _main_exit(monkeypatch, tmp_path, capsys, requested=800,
+                         not_resolved_yet=40, written=760)
+    assert code == 0
+
+
+def test_accounting_mismatch_is_reported(monkeypatch, tmp_path, capsys):
+    """Kovalar toplami sorulani tutmuyorsa SAYILMAYAN bir dal var demektir."""
+    code, out = _main_exit(monkeypatch, tmp_path, capsys,
+                           requested=100, written=10)     # 90 kayip
+    assert code != 0
+    assert "MUHASEBE" in out.upper()
+
+
+# --- SEKIZINCI ornek: bos arsiv "yapacak is yok" gibi okunuyordu ---------
+
+def test_empty_archive_is_not_reported_as_nothing_to_do(
+        monkeypatch, tmp_path, capsys):
+    """`markets` bossa yapilacak is YOK degil, CALISILACAK SEY yok demektir.
+
+    Yazma kolu arsiv dosyasini YARATIR: yanlis POLYBOT_DATA_DIR ile
+    calistirmak bos bir arsiv uydurur ve arac "bekleyen market bulunmadi"
+    deyip 0 ile cikardi - saglikli bir bosta tur ile ayirt edilemezdi.
+    Bu, Archive'in salt-okunur kolunda zaten engellenmis olan arizanin
+    CLI'daki hali.
+    """
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=0)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path, seed=False)
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("bos arsiv sessizce basarili sayildi")
+    out = capsys.readouterr().out
+    assert "HIC MARKET YOK" in out.upper()
+    assert "yapilacak is yoktu" not in out
+
+
+def test_idle_round_on_a_populated_archive_stays_quiet(
+        monkeypatch, tmp_path, capsys):
+    import polybot.resolve as resolve
+    async def _fake(*a, **kw):
+        return _result(requested=0)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    _run_main(monkeypatch, tmp_path, seed=True)      # SystemExit YOK
+    assert "yapilacak is yoktu" in capsys.readouterr().out

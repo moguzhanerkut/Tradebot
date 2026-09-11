@@ -17,7 +17,7 @@ import httpx
 
 from polybot.core.clock import utc_now
 from polybot.core.config import Config, load_config
-from polybot.feed.gamma import parse_resolution
+from polybot.feed.gamma import _RESOLVED_STATUS, parse_resolution
 from polybot.store.writer import Archive, ResolutionWrite
 
 log = logging.getLogger(__name__)
@@ -73,13 +73,17 @@ class CollectResult:
     # kovaya dusmezdi ve "sorulan 1500, yeni 0, dogrulanan 0" saglikli
     # gorunurdu - Faz 1'de slug semasi degisince olan tam olarak buydu.
     missing: int
+    # Basarisiz parcalardaki market sayisi. `failed_batches` PARCA sayar,
+    # bu MARKET sayar: okuyan kisi BATCH_SIZE'i bilmek zorunda kalmasin ve
+    # muhasebe KOSULSUZ kapansin.
+    unprocessed: int
 
     def accounted(self) -> int:
         """Bir kovaya dusen slug sayisi. `requested` ile ayni olmali.
 
-        Muhasebe boyle KAPANIR: yeni bir sessiz durum eklendiginde bu iki
-        sayi ayrisir. Basarisiz parcalardaki slug'lar haric (onlar hic
-        islenmedi, `failed_batches` ile bildirilir).
+        `accounted() + unprocessed == requested` HER ZAMAN dogru olmali.
+        Muhasebe boyle KAPANIR: sayilmayan yeni bir dal eklenirse esitlik
+        bozulur ve hem test hem calisma zamani bunu yakalar.
         """
         return (self.written + self.unchanged + self.conflicts
                 + self.unparseable + self.not_resolved_yet
@@ -110,6 +114,7 @@ async def collect_resolutions(client, config: Config, archive: Archive,
     unparseable = 0
     not_resolved_yet = 0
     missing = 0
+    unprocessed = 0
     for start in range(0, len(slugs), batch_size):
         batch = slugs[start:start + batch_size]
         # limit sart: canli API varsayilani 20 ve fazlasini sessizce kirpiyor.
@@ -124,11 +129,13 @@ async def collect_resolutions(client, config: Config, archive: Archive,
             events = resp.json()
         except Exception:
             failed += 1
+            unprocessed += len(batch)
             log.warning("sonuc istegi basarisiz (%d slug)", len(batch),
                         exc_info=True)
             continue
         if not isinstance(events, list):
             failed += 1
+            unprocessed += len(batch)
             log.warning("beklenmeyen cevap tipi: %s", type(events))
             continue
         wanted = set(batch)
@@ -148,10 +155,10 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                 # Neden ayristirilamadigi ONEMLI: "upstream heniz cozmedi"
                 # sikici ve normaldir, "cozdu ama okuyamadik" ise sessiz bir
                 # veri kaybidir. Ayni sayaca gitmeleri ikincisini gizlerdi.
-                if _says_resolved(ev):
-                    unparseable += 1
-                else:
+                if _is_recognised_pending(ev):
                     not_resolved_yet += 1
+                else:
+                    unparseable += 1
                 continue
             try:
                 inserted = archive.write_resolution(r)
@@ -184,23 +191,48 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                   "Gamma alan bicimi degismis olabilir", unparseable)
     if missing:
         log.warning("%d slug icin Gamma hic event dondurmedi", missing)
-    return CollectResult(requested=len(slugs), written=written,
-                         unchanged=unchanged, conflicts=conflicts,
-                         failed_batches=failed, failed_writes=failed_writes,
-                         unparseable=unparseable,
-                         not_resolved_yet=not_resolved_yet, missing=missing)
+    result = CollectResult(
+        requested=len(slugs), written=written, unchanged=unchanged,
+        conflicts=conflicts, failed_batches=failed,
+        failed_writes=failed_writes, unparseable=unparseable,
+        not_resolved_yet=not_resolved_yet, missing=missing,
+        unprocessed=unprocessed)
+    if result.accounted() + result.unprocessed != result.requested:
+        # Calisma zamani kontrolu: sayilmayan bir dal eklenmis demektir.
+        # Bu bilesenin yedi kez urettigi ariza tam olarak buydu.
+        log.error("MUHASEBE TUTMUYOR: sorulan %d, kovalar %d, islenmeyen %d",
+                  result.requested, result.accounted(), result.unprocessed)
+    return result
 
 
-def _says_resolved(event: dict) -> bool:
-    """Event kendini cozulmus ilan ediyor mu?
+def _is_recognised_pending(event: dict) -> bool:
+    """Bu event'i POZITIF olarak "upstream heniz cozmedi" diye taniyor muyuz?
 
-    Yalnizca TEK bir alani okur; `parse_resolution`'in kurallarini
-    TEKRARLAMAZ. Amaci, ayristirmanin neden basarisiz oldugunu siniflamak:
-    upstream cozmediyse beklemek dogru, cozdugu halde okuyamiyorsak bu bir
-    ariza.
+    SINIFLANDIRMA YONU BU FONKSIYONUN TEK MESELESI. Taninmayan her sey
+    `unparseable` kovasina - yani GURULTULU olana - gider. Sessiz kova
+    yalnizca semanin saglam oldugunu GOREBILDIGIMIZ durumlar icindir.
+
+    Neden: eski surum `umaResolutionStatus == "resolved"` degilse sessiz
+    kovaya atiyordu. Gamma o alani yeniden adlandirsa BUTUN marketler
+    sessiz kovaya duser, tur 0 ile cikar ve arsiv bir daha hic buyumezdi -
+    tam da bu ayrimin engellemek icin var oldugu ariza. Birkac normal
+    bekleyen marketin gurultu uretmesi telafi edilebilir; sessizce olen
+    bir arsiv edilemez.
+
+    "Sema saglam" olcutu: `markets[0]` okunabiliyor VE durum alani METIN
+    olarak MEVCUT. Alan silinirse, sozluk sekli degisirse ya da deger metin
+    olmazsa taninmaz sayilir.
     """
     markets = event.get("markets") or []
-    return bool(markets) and markets[0].get("umaResolutionStatus") == "resolved"
+    if not markets or not isinstance(markets[0], dict):
+        return False
+    status = markets[0].get("umaResolutionStatus")
+    if not isinstance(status, str) or not status:
+        return False
+    # Alan duruyor ve "cozuldu" demiyor: sema saglam, market gercekten bekliyor.
+    # _RESOLVED_STATUS gamma'dan ITHAL edilir, kopyalanmaz - iki taraf
+    # sessizce ayrisamasin.
+    return status != _RESOLVED_STATUS
 
 
 def _pending_slugs(archive: Archive, older_than_s: int,
@@ -241,7 +273,8 @@ async def backfill(archive: Archive, config: Config,
     if not slugs:
         return CollectResult(requested=0, written=0, unchanged=0,
                              conflicts=0, failed_batches=0, failed_writes=0,
-                             unparseable=0, not_resolved_yet=0, missing=0)
+                             unparseable=0, not_resolved_yet=0, missing=0,
+                             unprocessed=0)
     # "sonucu eksik" DEMEZ: bu liste sonucu olmayanlar ILE yeniden kontrol
     # penceresindeki (sonucu ZATEN olan) marketlerin toplamidir.
     log.info("sorulacak market: %d (sonucu olmayanlar + yeniden kontrol "
@@ -257,8 +290,15 @@ async def backfill(archive: Archive, config: Config,
 def main() -> None:
     """`python -m polybot.resolve` - bir backfill turu kosar.
 
-    Cikis kodlari: temiz tur 0, eksik/basarisiz tur 1, arsiv acilamadi 2,
-    CATISMA 3 (insan karari gerekir; "tekrar kos" ile gecmez).
+    Cikis kodu BIT MASKESIDIR - tek bir sayi iki durumu gizlemesin diye:
+        0  temiz tur
+        1  tur EKSIK kaldi, tekrar kosulmali
+        4  CATISMA / sema alarmi: insan karari gerekir, tekrar kosmak gecmez
+        5  ikisi birden
+        2  arsiv hic acilamadi (erken cikis, hicbir sey kosmadi)
+    Onceden catisma erken donuyordu ve "tekrar kos" sinyalini yutuyordu;
+    otomasyon yalnizca bu sayiyi okudugu icin kontrol edilmemis marketler
+    bir daha sorulmazdi.
     Sessizce 0 ile bitmek, UA regresyonu (her istek 403) ya da dolu disk
     (hicbir satir yazilamiyor) gibi arizalari "yapacak is yoktu" diye
     gosterirdi ve hicbir otomasyon bunu yakalayamazdi. Bu yuzden UC durum
@@ -291,12 +331,24 @@ def main() -> None:
         result = asyncio.run(backfill(
             archive, config, args.older_than,
             recheck_window_s=args.recheck_window))
+        # Bos arsiv "yapacak is yok" DEGILDIR - bkz. asagisi.
+        known_markets = archive.query("SELECT count(*) FROM markets")[0][0]
     finally:
         archive.close()
     # "Is yoktu" SORULAN MARKET SAYISINDAN karar verilir, yazilan satirdan
     # DEGIL: yeniden kontrol penceresiyle saglikli bir tur binlerce marketi
     # kontrol edip hicbirini yazmaz. `written == 0` bunu "is yoktu" diye
     # gosterirdi - dogru degil, kontrol edildiler ve mutabik ciktilar.
+    if not known_markets:
+        # Yazma kolu arsiv dosyasini YARATIR: yanlis bir calisma dizini ya da
+        # POLYBOT_DATA_DIR bos bir arsiv uydurur. "Bekleyen market yok" demek
+        # bunu saglikli bir bosta turdan ayirt edilemez hale getirirdi -
+        # Archive'in salt-okunur kolunda ayni ariza zaten engellenmisti.
+        print(f"*** ARSIVDE HIC MARKET YOK: {config.data_dir} ***")
+        print("    Toplayici hic calismamis ya da calisma dizini / "
+              "POLYBOT_DATA_DIR yanlis olabilir. Sonuc toplanamaz.")
+        print("(ayrinti icin loglara bakin)")
+        raise SystemExit(4)
     if not result.requested:
         print("(yapilacak is yoktu: sorulacak market bulunmadi)")
     else:
@@ -304,13 +356,18 @@ def main() -> None:
         print(f"yeni sonuc      : {result.written}")
         print(f"dogrulanan      : {result.unchanged} (kayitli sonucla ayni)")
         if result.missing:
-            # Alarm DEGIL ama gorunur: esik uydurmak yerine sayiyi gosterip
-            # yorumu insana birakiyoruz.
             print(f"cevap gelmeyen  : {result.missing} slug icin Gamma hic "
                   "event dondurmedi")
         if result.not_resolved_yet:
             print(f"heniz cozulmemis: {result.not_resolved_yet} (normal, "
                   "sonraki turda tekrar sorulur)")
+        if result.unprocessed:
+            print(f"kontrol EDILMEYEN: {result.unprocessed} market "
+                  f"({result.failed_batches} parca cevap alamadi)")
+
+    rerun = False        # bit 0: tur eksik, tekrar kosulmali
+    alarm = False        # bit 2: insan bakmali, tekrar kosmak gecmez
+
     if result.conflicts:
         # Bilesendeki TEK "insan gercekten harekete gecmeli" sinyali; en
         # sessizi olamaz.
@@ -319,27 +376,41 @@ def main() -> None:
         print("    Arsivdeki satirlar KORUNDU. Kalibrasyonun tek referansi "
               "bu tablo; hangisinin dogru olduguna insan karar vermeli "
               "(slug ve iki sonuc icin loglara bakin).")
+        alarm = True
     if result.unparseable:
-        print(f"OKUNAMAYAN SONUC: {result.unparseable} market 'resolved' "
-              "oldugu halde sonucu cikarilamadi")
+        print(f"OKUNAMAYAN SONUC: {result.unparseable} market'in sonucu "
+              "cikarilamadi (beklenmeyen bicim)")
         print("    Gamma alan bicimi degismis olabilir; bu haliyle arsive "
               "yeni sonuc GIRMIYOR.")
+        alarm = True
+    # SINIR alarmlari. Esik uydurmuyoruz: "hepsi" bir sinirdir ve ikisi de
+    # Faz 1'de gercekten yasanmis arizanin imzasidir.
+    if result.requested and result.missing == result.requested:
+        print("*** HICBIR SLUG CEVAP ALMADI: slug semasi degismis olabilir, "
+              "arsiv bu haliyle hic buyumez ***")
+        alarm = True
+    if result.requested and result.not_resolved_yet == result.requested:
+        print("*** MARKETLERIN HEPSI 'heniz cozulmemis' gorunuyor: 'resolved' "
+              "durum degeri degismis olabilir ***")
+        alarm = True
     if result.failed_batches:
         print(f"BASARISIZ PARCA: {result.failed_batches} istek Gamma'dan "
               "cevap alamadi - bu turda eksik sonuc var, tekrar kosulmali")
+        rerun = True
     if result.failed_writes:
         # Parca arizasindan AYRI bildirilir: biri agi, digeri arsivi isaret
         # eder ve yapilacak sey farklidir.
         print(f"YAZILAMAYAN SATIR: {result.failed_writes} sonuc ayristirildi "
               "ama arsive yazilamadi - disk ya da sema sorunu olabilir")
-    # Cikis kodlari da ayri: otomasyonun okudugu sayi da iki durumu ayni
-    # gosterirse sorun cozulmus olmaz. Catisma en oncelikli, cunku digerleri
-    # "tekrar kos" ile gecer, catisma gecmez.
-    if result.conflicts:
-        raise SystemExit(3)
-    if result.failed_batches or result.failed_writes or result.unparseable:
+        rerun = True
+    if result.accounted() + result.unprocessed != result.requested:
+        print(f"*** MUHASEBE TUTMUYOR: sorulan {result.requested}, "
+              f"kovalar {result.accounted()}, islenmeyen {result.unprocessed} "
+              "- sayilmayan bir dal var ***")
+        alarm = True
+    if rerun or alarm:
         print("(ayrinti icin loglara bakin)")
-        raise SystemExit(1)
+        raise SystemExit((1 if rerun else 0) | (4 if alarm else 0))
 
 
 if __name__ == "__main__":
