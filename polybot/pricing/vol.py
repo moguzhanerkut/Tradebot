@@ -27,13 +27,22 @@ Uc model:
     IntradayProfile - saat-ici mevsimsellik; sigma degil, CARPAN uretir
 
 Ayrica `VolModel` protokolu ve duzensiz araliklarla gelen ham `PriceTick`
-akisini dogrudan tuketen `EwmaVolModel` uygulamasi.
+akisini dogrudan tuketen `EwmaVolModel` uygulamasi. Orada her aralik
+SURESI kadar oy kullanir, tick SAYISI kadar degil - yoksa akis hizlaninca
+sigma piyasa degil FEED yuzunden buyurdu.
+
+BILINEN SINIR - bu uc model de mikroyapi gurultusune karsi korunmasizdir.
+Saniye alti orneklemede `r^2` alis-satis sicramasiyla dolar ve her uc
+tahminci de sigma'yi YUKARI saptirir. Dogru cozum bir ornekleme tabani
+(ornegin ~1 saniye altini onceden birlestirmek) ve karar CAGIRANINDIR;
+bu modul verilen orneklemi oldugu gibi kullanir.
 """
 import operator
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import isfinite, log, sqrt
+from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 from polybot.core.types import PriceTick
@@ -123,7 +132,6 @@ def garch11_sigma(
     omega: float,
     alpha: float,
     beta: float,
-    *,
     dt_s: float = 1.0,
 ) -> float:
     """GARCH(1,1) ile filtrelenmis anlik volatilite, **saniye^-0.5**.
@@ -135,6 +143,14 @@ def garch11_sigma(
     varsayilan `dt_s = 1.0` saniyelik ornekleme demektir. Bu parametre
     olmadan birim sozlesmesi ifade edilemezdi: omega/h adim biriminde,
     donen deger ise saniye biriminde olmak zorunda.
+
+    ESIT ARALIK ZORUNLU - ve bu fonksiyon bunu DOGRULAYAMAZ. Zaman damgasi
+    almadigi icin `dt_s`'in dogru oldugunu varsayar. Ham RTDS getirileri
+    dogrudan verilirse sapma sistematiktir ve yonu belli: yogun anlarda
+    (kisa bosluklar) r^2 kucuk olur, h omega/(1-beta) seviyesine duser ve
+    sigma DUSUK cikar; seyrek anlarda r^2 buyur ve sigma YUKSEK cikar -
+    yani tam ihtiyac duyulan anda ters yone sapar. Cagiran seriyi once
+    sabit `dt_s` izgarasina yeniden orneklemelidir.
 
     DURAGANLIK ZORUNLU. `alpha + beta >= 1` ise kosulsuz varyans tanimsizdir
     ve rekursiyon buyur. Bunun tehlikesi patlamasi degil, patlamasinin
@@ -186,9 +202,20 @@ class IntradayProfile:
     kalmak arsiv buyudukce kendiliginden duzelir.
     """
 
-    # saat -> carpan; yalnizca gozlenen saatler bulunur
-    multipliers: dict[int, float]
+    # saat -> carpan; yalnizca gozlenen saatler bulunur.
+    # `fit` bunu MappingProxyType olarak verir: `frozen=True` yalnizca ALANI
+    # kilitler, altindaki dict'i degil - salt okunur gorunum olmadan profil
+    # "dondurulmus" gorunup icerigi disaridan degistirilebilirdi.
+    multipliers: Mapping[int, float]
     base: float                      # gorulen saat ortalamalarinin ortalamasi
+
+    def __hash__(self) -> int:
+        """Uretilen __hash__ dict alani yuzunden TypeError firlatirdi.
+
+        Profil degismez bir degerdir; onbellek anahtari ya da kume uyesi
+        olabilmesi icin icerigine gore hash'lenir.
+        """
+        return hash((tuple(sorted(self.multipliers.items())), self.base))
 
     @staticmethod
     def fit(samples: Iterable[tuple[int, float]]) -> "IntradayProfile":
@@ -219,7 +246,9 @@ class IntradayProfile:
                 f"profil tabani pozitif olmali, hesaplanan: {base}"
             )
         return IntradayProfile(
-            multipliers={h: m / base for h, m in hourly_mean.items()},
+            multipliers=MappingProxyType(
+                {h: m / base for h, m in hourly_mean.items()}
+            ),
             base=base,
         )
 
@@ -264,20 +293,39 @@ class EwmaVolModel:
     """Duzensiz araliklarla gelen tick'ler icin zamana gore EWMA.
 
     RTDS tick'leri esit aralikli DEGILDIR; `ewma_sigma`'nin sabit `dt_s`
-    varsayimi burada gecerli olmaz. Her ardisik cift icin saniye basi
-    varyans katkisi ayri hesaplanir:
+    varsayimi burada gecerli olmaz. Tahmin, ZAMAN AGIRLIKLI gerceklesmis
+    varyansin yine zaman agirlikli gecen sureye bolumudur:
 
-        katki_i = r_i^2 / gap_i           (gap_i saniye)
-        w_i     = 0.5 ** ((now - t_i) / halflife_s)
-        sigma   = sqrt( sum w_i * katki_i / sum w_i )
+        w_i   = 0.5 ** ((now - t_i) / halflife_s)      (yas agirligi)
+        sigma = sqrt( (sum_i w_i * r_i^2) / (sum_i w_i * gap_i) )
 
-    Boluneni gap'e bolmek birim sozlesmesini tick sayisindan bagimsiz kilar:
-    gap'e bolmeyi unutan bir uygulama tick^-0.5 birimi uretir ve akis
-    hizlandiginda sigma'yi sessizce buyutur.
+    Bu, cift basina `r_i^2 / gap_i` katkilarinin `w_i * gap_i` ile agirlikli
+    ortalamasiyla ayni seydir: her aralik SURESI kadar oy kullanir, tick
+    SAYISI kadar degil.
 
-    Agirliklar `now`'a gore olculur ve normalize edilir; boylece yalnizca
-    beklemek (yeni tick gelmeden `now`'un ilerlemesi) sigma'yi degistirmez.
-    Bayatligi olcmek cagiranin isidir (bkz. conventions.max_staleness_s).
+    NEDEN SURE ILE, SAYI ILE DEGIL. Her cifti yalnizca yasiyla agirliklamak
+    (yani `w_i` ile, `w_i * gap_i` ile degil) saf GBM altinda yansizdir, bu
+    yuzden sentetik testlerde fark etmez. Gercek akista fark eder: bir
+    patlama sirasinda bosluklar ~50 ms'ye duser, o terimlerde `r_i^2`
+    gercek volatiliteyi degil alis-satis sicramasini olcer, ve YUZLERCE
+    boyle terim tek bir sakin 10 saniyelik bosluga karsi oy kullanir.
+    Sonuc, piyasa degil AKIS hizlandigi icin buyuyen bir sigma olurdu -
+    ustelik tam hizli piyasalarda, yani her olasiligi 0.5'e iterek kenari
+    en keskin olmasi gereken anda korellestirirdi.
+
+    KALAN SINIR - mikroyapi gurultusu. Sure agirliklandirmasi "tick sayisi
+    kadar oy" sapmasini kaldirir ama gurultu tabanini kaldirmaz: her gozlem
+    `r_i^2`'ye ~2*eps^2 ekler, yani `sum r^2 / T` icinde `n * 2*eps^2 / T`
+    terimi kalir ve akis sikligiyla dogru orantili buyur. Bunun dogru
+    cozumu alt bir ornekleme esigidir (ornegin ~1 saniyenin altindaki
+    bosluklari onceden birlestirmek) ve KARAR CAGIRANINDIR; bu sinif,
+    verilen tick'leri oldugu gibi kullanir.
+
+    Agirliklar `now`'a gore olculur. `now` ilerledikce hepsi ayni carpanla
+    kuculur ve carpan bolumde sadelesir; yani yalnizca beklemek (yeni tick
+    gelmeden) sigma'yi DEGISTIRMEZ. Bunun oteki yuzu su: tamamen durmus bir
+    akis da kendinden emin gorunen bir sigma verir - bayatligi olcmek bu
+    sinifin degil cagiranin isidir (bkz. conventions.max_staleness_s).
     """
 
     halflife_s: float
@@ -307,8 +355,8 @@ class EwmaVolModel:
                 f"now son tick'ten once olamaz: now={now}, son tick={last_ts}"
             )
 
-        weighted = 0.0
-        weight_sum = 0.0
+        realised_var = 0.0      # sum w_i * r_i^2       (log-fiyat varyansi)
+        elapsed = 0.0           # sum w_i * gap_i       (saniye)
         for prev, cur in zip(ticks, ticks[1:], strict=False):
             gap = (cur.ts - prev.ts).total_seconds()
             if gap <= 0.0:
@@ -319,13 +367,15 @@ class EwmaVolModel:
             r = log(cur.price) - log(prev.price)
             age = (now - cur.ts).total_seconds()
             w = 0.5 ** (age / self.halflife_s)
-            weighted += w * r * r / gap
-            weight_sum += w
+            realised_var += w * r * r
+            elapsed += w * gap
 
-        if weight_sum <= 0.0 or not isfinite(weight_sum):
+        if elapsed <= 0.0 or not isfinite(elapsed):
             # Tum agirliklar taban-altina inmisse (asiri bayat veri) ortalama
             # tanimsizdir; 0'a bolup NaN dondurmek yerine acikca soyle.
             raise ValueError(
-                "tick'ler yari omre gore cok eski: agirlik toplami sifir"
+                "tick'ler yari omre gore cok eski: agirlikli sure sifir"
             )
-        return sqrt(weighted / weight_sum)
+        # Bolum zaten saniye basina varyanstir; ayrica dt'ye bolmek YANLIS
+        # olurdu - birim donusumu paydadaki sure toplaminda zaten yapildi.
+        return sqrt(realised_var / elapsed)

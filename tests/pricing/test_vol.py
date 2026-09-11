@@ -11,6 +11,9 @@ sey hata firlatmaz. Bu yuzden her model icin iki tur test var:
    mutasyondan gecmisti; yalnizca bagimsiz turetilmis mutlak deger yakaladi.
 """
 import math
+import pathlib
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -336,12 +339,77 @@ def test_vol_model_normalises_by_actual_gap_not_tick_count():
     Bosluklar 1s/4s, adimlar 0.001/0.002: iki adimin da saniye basi katkisi
     tam 1e-6'dir, yani agirliklar ne olursa olsun sigma = 0.001 cikmali.
     Gap'e bolmeyi unutan bir uygulama sqrt(agirlikli ort{1e-6, 4e-6}) verir.
+
+    NE PINLEMEZ: katkilar esit kuruldugu icin bu test sure agirliklandirmasi
+    ile tick-sayisi agirliklandirmasini AYIRT EDEMEZ - ikisi de ayni sayiyi
+    verir. Onu asagidaki patlama testi yapar.
     """
     gaps = [1.0, 4.0] * 40
     steps = [0.001, 0.002] * 40
     ticks = _ticks(gaps, steps)
     model = EwmaVolModel(halflife_s=120.0)
     assert model.estimate(ticks, ticks[-1].ts) == pytest.approx(0.001, rel=1e-9)
+
+
+def test_vol_model_weights_each_gap_by_its_duration_not_by_tick_count():
+    """Patlama sirasinda sigma piyasa degil FEED hizlandigi icin buyumemeli.
+
+    Kurgu: once tek bir sakin 20 saniyelik bosluk (r = 4e-4), sonra 400
+    tick'lik bir patlama (bosluk 0.01 s, r = 5e-5). Patlama tick'lerinin
+    saniye basi katkisi 2.5e-7, sakin boslugunkinden (8e-9) otuz kat
+    buyuktur - cunku o kisa araliklarda r^2 gercek hareketi degil alis-satis
+    sicramasini olcer.
+
+    DOGRU CEVAP (bagimsiz turetim, Fraction aritmetigiyle dogrulandi):
+    zaman agirlikli gerceklesmis varyansin gecen sureye bolumu,
+
+        sum r^2 = 400*(5e-5)^2 + (4e-4)^2 = 1.0e-6 + 1.6e-7 = 1.16e-6
+        sum gap = 400*0.01 + 20            = 4 + 20          = 24 s
+        sigma   = sqrt(1.16e-6 / 24)       = 2.1984843263788e-4
+
+    YANLIS CEVAP: her cifti yalnizca yasiyla agirliklamak (tick sayisi kadar
+    oy) 401 terimin ortalamasini alir ve 4.99396e-4 verir - 2.27 KAT yuksek.
+    Yari omur (86400 s) toplam acikligin (24 s) cok uzerinde secildi ki yas
+    agirliklari 1'e cok yakin kalsin; boylece beklenen deger yukaridaki
+    kapali formdan okunur, uygulamanin agirliklari tekrarlanmadan.
+    """
+    n_burst = 400
+    gaps = [20.0] + [0.01] * n_burst
+    steps = [4e-4] + [5e-5] * n_burst
+    ticks = _ticks(gaps, steps)
+    got = EwmaVolModel(halflife_s=86400.0).estimate(ticks, ticks[-1].ts)
+
+    time_weighted = math.sqrt(1.16e-6 / 24.0)      # dogru
+    count_weighted = math.sqrt((n_burst * 2.5e-7 + 8e-9) / (n_burst + 1))
+    assert count_weighted == pytest.approx(4.9939614408621e-4, rel=1e-9)
+    assert count_weighted / time_weighted > 2.2    # iki sema gercekten ayrisiyor
+
+    assert got == pytest.approx(time_weighted, rel=1e-4)
+    assert got == pytest.approx(2.1984843263788e-4, rel=1e-4)
+
+
+def test_vol_model_is_invariant_to_consistent_subdivision():
+    """Ayni sureyi daha ince ornekleme tahmini degistirmemeli.
+
+    8 saniyelik tek bir 0.0016'lik hareket, difuzyonla tutarli bicimde 8
+    esit parcaya bolundugunde her adim 0.0016/sqrt(8) olur; gerceklesmis
+    varyans (2.56e-6) ve gecen sure (8 s) korunur, yani sigma degismez.
+    Olcugu sey budur: tahmin AKISIN ne siklikta ornek verdigine degil,
+    piyasanin ne kadar oynadigina baglidir.
+
+    Not: bu kurguda iki agirliklandirma semasi da ayni cevabi verir - burada
+    pinlenen sey difuzyon olceklemesi (sqrt(n)), agirliklandirma degil.
+    Semalari ayiran test yukaridaki patlama testidir.
+    """
+    move = 0.0016
+    coarse_ticks = _ticks([8.0], [move])
+    fine_ticks = _ticks([1.0] * 8, [move / math.sqrt(8.0)] * 8)
+    model = EwmaVolModel(halflife_s=86400.0)
+    expected = math.sqrt(move * move / 8.0)          # sum r^2 / sum gap
+    coarse = model.estimate(coarse_ticks, coarse_ticks[-1].ts)
+    fine = model.estimate(fine_ticks, fine_ticks[-1].ts)
+    assert coarse == pytest.approx(expected, rel=1e-9)
+    assert fine == pytest.approx(expected, rel=1e-6)
 
 
 def test_vol_model_recovers_known_sigma_from_random_walk():
@@ -463,8 +531,9 @@ def test_all_three_models_feed_prob_up_in_the_same_unit():
     for name, s in (("ewma", s_ewma), ("garch", s_garch), ("model", s_model)):
         assert s == pytest.approx(true_sigma, rel=0.30), name
 
-    # Birim gercekten saniye^-0.5 ise 15 dakikalik markette ATM fiyat
-    # 0.5 civarinda ve kesinlik uclarindan uzak olmali.
+    # ATM fiyat POZITIF HER sigma icin tam 0.5'tir (simetri), yani bu
+    # kontrol OLCEK hakkinda hicbir sey pinlemez - sifir olmayan bir sigma'nin
+    # ucuncu dala (var <= 0 -> sert 0/1) dusmedigini gosterir, o kadar.
     now = datetime(2026, 9, 11, 12, 0, tzinfo=timezone.utc)
     for s in (s_ewma, s_garch, s_model):
         p = prob_up(
@@ -478,9 +547,18 @@ def test_all_three_models_feed_prob_up_in_the_same_unit():
         )
         assert p == pytest.approx(0.5, abs=1e-12)
 
-    # Strike spot'un %0.1 uzerindeyse olasilik belirgin ama kesin olmayan
-    # sekilde 0.5'in altina inmeli. sigma gun^-0.5 olsaydi (86400 kat kucuk
-    # varyans) bu deger ~0'a, tick^-0.5 olsaydi ~0.5'e cakilirdi.
+    # OLCEGI PINLEYEN YARI BU. Strike spot'un %0.1 uzerinde; beklenen
+    # olasilik `math.erfc` ile bagimsiz hesaplanir (scipy'den ve
+    # uygulamadan bagimsiz), gercek sigma ile:
+    #     Var = sigma^2 * (c + W/3) = sigma^2 * (840 + 20)
+    #     P   = Phi(-0.001/sqrt(Var)) = 0.5*erfc(0.001/(sqrt(Var)*sqrt(2)))
+    # Tahmin edilen sigma gercekten %0.24 sapar, yani olasilik 4.2e-4 kayar.
+    # abs=0.005 esigi bunun 12 katidir ama sigma'da +-%3.4'ten buyuk bir
+    # olcek hatasini reddeder - onceki 0.15..0.45 bandi 3.5 KATA kadar
+    # hataya izin veriyordu.
+    sd_true = true_sigma * math.sqrt(840.0 + 20.0)
+    expected_otm = 0.5 * math.erfc(0.001 / (sd_true * math.sqrt(2.0)))
+    assert expected_otm == pytest.approx(0.3080214503580049, rel=1e-12)
     p_otm = prob_up(
         now=now,
         range_end=now + timedelta(seconds=900),
@@ -490,7 +568,7 @@ def test_all_three_models_feed_prob_up_in_the_same_unit():
         sigma=s_ewma,
         log_strike=11.0 + 0.001,
     )
-    assert 0.15 < p_otm < 0.45
+    assert p_otm == pytest.approx(expected_otm, abs=0.005)
 
 
 def test_intraday_accepts_numpy_hours_but_rejects_float_and_bool():
@@ -524,8 +602,41 @@ def test_intraday_sigma_at_uses_utc_hour_not_local_offset():
 
 
 def test_vol_module_does_not_depend_on_scipy():
-    """Tek scipy kullanicisi twap_digital.norm.cdf; bu modul saf math/stdlib."""
-    import polybot.pricing.vol as vol_module
+    """Tek scipy kullanicisi twap_digital.norm.cdf; bu modul saf math/stdlib.
 
-    source = open(vol_module.__file__, encoding="utf-8").read()
-    assert "scipy" not in source
+    Kaynak metninde "scipy" aramak iki yonden yanlisti: gecerken gecen bir
+    Turkce yorum testi sebepsiz kirardi, ve DOLAYLI bir import (scipy'yi
+    kendisi cekiyor olan bir modulu import etmek) hic gorulmezdi. Bunun
+    yerine temiz bir yorumlayicida GERCEK modul uzayina bakiliyor; bu
+    dosyayi ayni oturumda import eden twap_digital scipy'yi zaten yukledigi
+    icin alt surec sart.
+    """
+    probe = (
+        "import sys; import polybot.pricing.vol; "
+        "print(sorted(m for m in sys.modules "
+        "if m == 'scipy' or m.startswith('scipy.')))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=str(pathlib.Path(__file__).resolve().parents[2]),
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]", done.stdout
+
+
+def test_intraday_profile_is_really_immutable_and_hashable():
+    """`frozen=True` yalnizca alani kilitler; altindaki dict'i kilitlemez.
+
+    Salt okunur gorunum olmadan profil "dondurulmus" gorunup icerigi
+    disaridan degistirilebilirdi. Uretilen __hash__ de dict alani yuzunden
+    TypeError firlatirdi.
+    """
+    p = IntradayProfile.fit([(h, 0.001 * (h + 1)) for h in range(24)])
+    with pytest.raises(TypeError):
+        p.multipliers[3] = 99.0            # type: ignore[index]
+    same = IntradayProfile.fit([(h, 0.001 * (h + 1)) for h in range(24)])
+    assert p == same
+    assert hash(p) == hash(same)
+    assert len({p, same}) == 1
