@@ -10,7 +10,7 @@ import argparse
 import asyncio
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import duckdb
 import httpx
@@ -39,6 +39,24 @@ DEFAULT_BACKFILL_DELAY_S = 1800
 # sinirsiz buyuturdu ve hicbir sey kazandirmazdi: itirazlar saatler icinde
 # kapanir, haftalar sonra degil. 0 verilirse yeniden kontrol KAPANIR.
 DEFAULT_RECHECK_WINDOW_S = 24 * 3600
+
+# Bir market bittikten sonra bu kadar sure gecip HALA cozulmemisse bu artik
+# "UMA biraz gecikti" ile aciklanamaz. SECILMIS bir sinirdir (uydurulmamis
+# demiyorum): UMA cozumu canlida market bitiminden ~1 dakika sonra geliyor,
+# yani 6 saat iki mertebe buyuk. Tek isi SOGUK BASLANGICI ayirt etmek:
+# yeni bir arsivde henuz cozulmemis birkac market olmasi NORMALDIR ve
+# ilk kosuda alarm uretmemelidir - her kosuda oten bir alarm, operatore
+# alarmlari yok saymayi ogretir ve kazandirdigindan cogunu goturur.
+STALE_PENDING_S = 6 * 3600
+
+# Canli veride GERCEKTEN GORULMUS durum degerleri. Liste tahminle
+# GENISLETILMEZ: buraya yalnizca kaydedilmis veride gorulen bir deger
+# eklenir. Amaci anlam atamak degil - hangi degerin "bekliyor" demek
+# oldugunu hala bilmiyoruz - yalnizca DAHA ONCE HIC GORULMEMIS bir degerin
+# ortaya ciktigini fark etmek. Gamma "resolved" yerine baska bir deger
+# yaymaya baslarsa (kismi gecis dahil) bu sessizce degil gurultuyle olur.
+KNOWN_STATUSES = frozenset({"resolved"})
+
 
 
 @dataclass(frozen=True)
@@ -77,13 +95,23 @@ class CollectResult:
     # bu MARKET sayar: okuyan kisi BATCH_SIZE'i bilmek zorunda kalmasin ve
     # muhasebe KOSULSUZ kapansin.
     unprocessed: int
+    # Bu turda gorulen, KNOWN_STATUSES'te olmayan durum degerleri.
+    unknown_statuses: tuple[str, ...] = ()
+    # Sonucu olmayan EN ESKI marketin bitiminden bu yana gecen sure.
+    # Soguk baslangic ("arsiv daha yeni") ile gercek ariza ("sema bozuldu")
+    # ayrimi buna dayanir.
+    oldest_pending_s: float = 0.0
 
     def accounted(self) -> int:
         """Bir kovaya dusen slug sayisi. `requested` ile ayni olmali.
 
-        `accounted() + unprocessed == requested` HER ZAMAN dogru olmali.
-        Muhasebe boyle KAPANIR: sayilmayan yeni bir dal eklenirse esitlik
-        bozulur ve hem test hem calisma zamani bunu yakalar.
+        `accounted() + unprocessed == requested` beklenen esitliktir ve
+        BOZULMASI GURULTULUDUR (CLI alarm basar, cikis biti 4). "Her zaman
+        dogru" DEGIL: ornegin Gamma ayni slug'i bir cevapta iki kez
+        dondururse olay basina sayaclar iki kez artar ve esitlik bozulur -
+        ama sessizce degil. Amac esitligin hic bozulmamasi degil,
+        bozuldugunda fark edilmesi; sayilmayan yeni bir dal da boyle
+        yakalanir.
         """
         return (self.written + self.unchanged + self.conflicts
                 + self.unparseable + self.not_resolved_yet
@@ -115,6 +143,7 @@ async def collect_resolutions(client, config: Config, archive: Archive,
     not_resolved_yet = 0
     missing = 0
     unprocessed = 0
+    seen_statuses: set[str] = set()
     for start in range(0, len(slugs), batch_size):
         batch = slugs[start:start + batch_size]
         # limit sart: canli API varsayilani 20 ve fazlasini sessizce kirpiyor.
@@ -150,6 +179,7 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                 # istenmemis bir sonucu yazmak arsive sessizce yabanci satir
                 # koyardi.
                 continue
+            _note_status(ev, seen_statuses)
             r = parse_resolution(ev)
             if r is None:
                 # Neden ayristirilamadigi ONEMLI: "upstream heniz cozmedi"
@@ -191,18 +221,31 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                   "Gamma alan bicimi degismis olabilir", unparseable)
     if missing:
         log.warning("%d slug icin Gamma hic event dondurmedi", missing)
+    unknown = tuple(sorted(seen_statuses - KNOWN_STATUSES))
+    if unknown:
+        log.error("DAHA ONCE GORULMEMIS durum degeri: %s - Gamma 'resolved' "
+                  "yerine baska bir deger yayiyor olabilir", ", ".join(unknown))
     result = CollectResult(
         requested=len(slugs), written=written, unchanged=unchanged,
         conflicts=conflicts, failed_batches=failed,
         failed_writes=failed_writes, unparseable=unparseable,
         not_resolved_yet=not_resolved_yet, missing=missing,
-        unprocessed=unprocessed)
+        unprocessed=unprocessed, unknown_statuses=unknown)
     if result.accounted() + result.unprocessed != result.requested:
         # Calisma zamani kontrolu: sayilmayan bir dal eklenmis demektir.
         # Bu bilesenin yedi kez urettigi ariza tam olarak buydu.
         log.error("MUHASEBE TUTMUYOR: sorulan %d, kovalar %d, islenmeyen %d",
                   result.requested, result.accounted(), result.unprocessed)
     return result
+
+
+def _note_status(event: dict, seen: set) -> None:
+    """Event'in durum degerini kaydeder (metin ise)."""
+    markets = event.get("markets") or []
+    if markets and isinstance(markets[0], dict):
+        status = markets[0].get("umaResolutionStatus")
+        if isinstance(status, str) and status:
+            seen.add(status)
 
 
 def _is_recognised_pending(event: dict) -> bool:
@@ -257,6 +300,22 @@ def _pending_slugs(archive: Archive, older_than_s: int,
     return [r[0] for r in rows]
 
 
+def _oldest_pending_age_s(archive: Archive) -> float:
+    """Sonucu olmayan EN ESKI marketin bitiminden bu yana gecen saniye.
+
+    Hic bekleyen yoksa 0. "Marketlerin hepsi cozulmemis gorunuyor" alarmi
+    bunu kullanir: yeni bir arsivde bu deger kucuktur (soguk baslangic,
+    normal), sema bozulmusken ise surekli buyur.
+    """
+    rows = archive.query_params(
+        "SELECT min(epoch(m.range_end)) FROM markets m "
+        "WHERE NOT EXISTS (SELECT 1 FROM resolutions r "
+        "                  WHERE r.market_id = m.market_id)", [])
+    if not rows or rows[0][0] is None:
+        return 0.0
+    return max(0.0, utc_now().timestamp() - rows[0][0])
+
+
 async def backfill(archive: Archive, config: Config,
                    older_than_s: int = DEFAULT_BACKFILL_DELAY_S,
                    client=None, batch_size: int = BATCH_SIZE,
@@ -269,6 +328,7 @@ async def backfill(archive: Archive, config: Config,
     `client` verilmezse kendi HTTP istemcisini acar; test ve cagiran taraf
     kendi istemcisini gecirebilir.
     """
+    oldest_pending_s = _oldest_pending_age_s(archive)
     slugs = _pending_slugs(archive, older_than_s, recheck_window_s)
     if not slugs:
         return CollectResult(requested=0, written=0, unchanged=0,
@@ -280,11 +340,13 @@ async def backfill(archive: Archive, config: Config,
     log.info("sorulacak market: %d (sonucu olmayanlar + yeniden kontrol "
              "penceresi)", len(slugs))
     if client is not None:
-        return await collect_resolutions(client, config, archive, slugs,
-                                         batch_size)
-    async with httpx.AsyncClient(timeout=25) as owned:
-        return await collect_resolutions(owned, config, archive, slugs,
-                                         batch_size)
+        result = await collect_resolutions(client, config, archive, slugs,
+                                           batch_size)
+    else:
+        async with httpx.AsyncClient(timeout=25) as owned:
+            result = await collect_resolutions(owned, config, archive, slugs,
+                                               batch_size)
+    return replace(result, oldest_pending_s=oldest_pending_s)
 
 
 def main() -> None:
@@ -389,9 +451,25 @@ def main() -> None:
         print("*** HICBIR SLUG CEVAP ALMADI: slug semasi degismis olabilir, "
               "arsiv bu haliyle hic buyumez ***")
         alarm = True
-    if result.requested and result.not_resolved_yet == result.requested:
-        print("*** MARKETLERIN HEPSI 'heniz cozulmemis' gorunuyor: 'resolved' "
-              "durum degeri degismis olabilir ***")
+    if result.unknown_statuses:
+        # Hangi degerin "bekliyor" demek oldugunu hala BILMIYORUZ; bilmedigimizi
+        # iddia da etmiyoruz. Yalnizca DAHA ONCE GORULMEMIS bir deger ortaya
+        # cikti: kismi bir yeniden adlandirma boylece sessiz kalamaz.
+        print("*** GORULMEMIS DURUM DEGERI: "
+              f"{', '.join(result.unknown_statuses)} ***")
+        print("    Gamma 'resolved' yerine baska bir deger yayiyor olabilir. "
+              "Normalse KNOWN_STATUSES'e eklenmeli (once dogrulanarak).")
+        alarm = True
+    # HEPSI cozulmemis + bekleyenlerin en eskisi COKTAN gecmis: bu artik
+    # gecikme degil. Yas kontrolu SOGUK BASLANGICI disarida birakir - yeni
+    # bir arsivde birkac market'in heniz cozulmemis olmasi normaldir ve ilk
+    # kosuda alarm ureten bir arac, operatore alarmlarini yok saymayi ogretir.
+    if (result.requested and result.not_resolved_yet == result.requested
+            and result.oldest_pending_s >= STALE_PENDING_S):
+        hours = result.oldest_pending_s / 3600
+        print("*** MARKETLERIN HEPSI 'heniz cozulmemis' gorunuyor ve en "
+              f"eskisi {hours:.1f} saattir bekliyor: 'resolved' durum degeri "
+              "degismis olabilir ***")
         alarm = True
     if result.failed_batches:
         print(f"BASARISIZ PARCA: {result.failed_batches} istek Gamma'dan "

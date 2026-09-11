@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
+import pytest
 
 import duckdb
 
@@ -506,7 +507,8 @@ async def test_backfill_passes_failure_count_through(tmp_path, monkeypatch):
 
 def _result(requested=0, written=0, unchanged=0, conflicts=0,
             failed_batches=0, failed_writes=0, unparseable=0,
-            not_resolved_yet=0, missing=0, unprocessed=0):
+            not_resolved_yet=0, missing=0, unprocessed=0,
+            unknown_statuses=(), oldest_pending_s=0.0):
     from polybot.resolve import CollectResult
     return CollectResult(requested=requested, written=written,
                          unchanged=unchanged, conflicts=conflicts,
@@ -514,7 +516,9 @@ def _result(requested=0, written=0, unchanged=0, conflicts=0,
                          failed_writes=failed_writes,
                          unparseable=unparseable,
                          not_resolved_yet=not_resolved_yet,
-                         missing=missing, unprocessed=unprocessed)
+                         missing=missing, unprocessed=unprocessed,
+                         unknown_statuses=unknown_statuses,
+                         oldest_pending_s=oldest_pending_s)
 
 
 def _run_main(monkeypatch, tmp_path, argv=("polybot.resolve",), seed=True):
@@ -1104,13 +1108,13 @@ def test_some_slugs_unanswered_is_only_a_number(monkeypatch, tmp_path, capsys):
 
 
 def test_every_market_pending_is_an_alarm(monkeypatch, tmp_path, capsys):
-    """Hepsi "heniz cozulmemis" ise durum degeri degismis olabilir.
+    """Hepsi "heniz cozulmemis" VE en eskisi saatlerdir bekliyorsa alarm.
 
-    30 dakikadan eski marketlerin TAMAMININ cozulmemis olmasi beklenmez;
-    bu, "resolved" degerinin yeniden adlandirilmasinin imzasi.
+    Yas sarti soguk baslangici disarida birakir - bkz.
+    test_young_archive_all_pending_is_not_an_alarm.
     """
-    code, out = _main_exit(monkeypatch, tmp_path, capsys,
-                           requested=800, not_resolved_yet=800)
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=800,
+                           not_resolved_yet=800, oldest_pending_s=8 * 3600)
     assert code != 0
     assert "HEPSI" in out.upper() or "TAMAMI" in out.upper()
 
@@ -1166,3 +1170,130 @@ def test_idle_round_on_a_populated_archive_stays_quiet(
 
     _run_main(monkeypatch, tmp_path, seed=True)      # SystemExit YOK
     assert "yapilacak is yoktu" in capsys.readouterr().out
+
+
+# --- gorulmemis durum degeri --------------------------------------------
+
+async def test_unseen_status_value_is_collected(tmp_path):
+    """Kismi yeniden adlandirma sessiz kalmamali.
+
+    Hangi degerin "bekliyor" demek oldugunu bilmiyoruz ve TAHMIN ETMIYORUZ;
+    yalnizca daha once hic gorulmemis bir degerin ortaya ciktigini fark
+    ediyoruz. Bu, liste uydurmadan kapatilabilen tek kisim.
+    """
+    a = Archive(tmp_path)
+    evs = _events()
+    evs[0]["markets"][0]["umaResolutionStatus"] = "finalized"
+    result = await collect_resolutions(
+        _GammaClient(evs), _config(), a, [e["slug"] for e in evs])
+    assert result.unknown_statuses == ("finalized",)
+    a.close()
+
+
+async def test_known_status_is_not_reported_as_unseen(tmp_path):
+    a = Archive(tmp_path)
+    evs = _events()
+    result = await collect_resolutions(
+        _GammaClient(evs), _config(), a, [e["slug"] for e in evs])
+    assert result.unknown_statuses == ()
+    a.close()
+
+
+def test_main_alarms_on_an_unseen_status(monkeypatch, tmp_path, capsys):
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=10,
+                           written=10, unknown_statuses=("finalized",))
+    assert code & 4
+    assert "GORULMEMIS DURUM" in out.upper()
+    assert "finalized" in out
+
+
+# --- soguk baslangic: ilk kosuda alarm calmamali ------------------------
+
+def test_young_archive_all_pending_is_not_an_alarm(monkeypatch, tmp_path, capsys):
+    """Arsiv yeni ve UMA daha yetismemis: NORMAL. Ilk kosu alarm calmamali."""
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=3,
+                           not_resolved_yet=3, oldest_pending_s=40 * 60)
+    assert code == 0
+    assert "HEPSI" not in out.upper()
+
+
+def test_long_stale_all_pending_is_an_alarm(monkeypatch, tmp_path, capsys):
+    """En eskisi saatlerdir bekliyorsa bu gecikme degil, ariza."""
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=800,
+                           not_resolved_yet=800, oldest_pending_s=8 * 3600)
+    assert code & 4
+    assert "8.0 saat" in out
+
+
+async def test_backfill_measures_oldest_pending_market(tmp_path, monkeypatch):
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    oldest_end = min(m.range_end for m in markets)
+    now = max(m.range_end for m in markets) + timedelta(hours=2)
+    a.flush()
+    _freeze(monkeypatch, now)
+
+    result = await backfill(a, _config(), client=_GammaClient())
+
+    assert result.oldest_pending_s == pytest.approx(
+        (now - oldest_end).total_seconds(), abs=1)
+    a.close()
+
+
+# --- denetim tablosunun kombinasyon satirlari ---------------------------
+# Bu bilesenin arizasi tam da kombinasyonlarda saklaniyordu (catisma +
+# basarisiz parca), bu yuzden satirlar tek tek olculur.
+
+def test_batch_and_write_failures_are_both_reported(monkeypatch, tmp_path, capsys):
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=100,
+                           failed_batches=1, unprocessed=50, failed_writes=50)
+    assert code == 1                       # ikisi de "tekrar kos"
+    assert "BASARISIZ PARCA" in out
+    assert "YAZILAMAYAN SATIR" in out
+
+
+def test_unparseable_and_pending_are_both_reported(monkeypatch, tmp_path, capsys):
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=100,
+                           unparseable=10, not_resolved_yet=90)
+    assert code & 4
+    assert "OKUNAMAYAN" in out
+    assert "heniz cozulmemis" in out
+
+
+def test_conflict_unparseable_and_missing_are_all_reported(
+        monkeypatch, tmp_path, capsys):
+    code, out = _main_exit(monkeypatch, tmp_path, capsys, requested=100,
+                           conflicts=1, unparseable=2, missing=3, written=94)
+    assert code & 4
+    for expected in ("CATISMA", "OKUNAMAYAN", "cevap gelmeyen"):
+        assert expected in out
+
+
+def test_every_condition_at_once_reports_all_of_them(monkeypatch, tmp_path, capsys):
+    """Hicbir satir bir digerini yutmamali."""
+    code, out = _main_exit(
+        monkeypatch, tmp_path, capsys, requested=100, written=10, unchanged=10,
+        conflicts=1, unparseable=2, not_resolved_yet=3, missing=4,
+        failed_writes=5, failed_batches=1, unprocessed=65)
+    assert code == 5                       # tekrar kos + insan bakmali
+    for expected in ("CATISMA", "OKUNAMAYAN", "cevap gelmeyen",
+                     "heniz cozulmemis", "kontrol EDILMEYEN",
+                     "BASARISIZ PARCA", "YAZILAMAYAN SATIR"):
+        assert expected in out, expected
+
+
+async def test_duplicate_slug_breaks_accounting_loudly(tmp_path, caplog):
+    """Ayni slug iki kez donerse esitlik bozulur - ama SESSIZCE degil.
+
+    Muhasebe esitligi "her zaman dogru" degildir; garanti ettigimiz sey
+    bozuldugunda gorunur olmasi.
+    """
+    a = Archive(tmp_path)
+    ev = _events()[0]
+    client = _GammaClient([ev], extra=[ev])          # ayni event iki kez
+    with caplog.at_level(logging.ERROR, logger="polybot.resolve"):
+        result = await collect_resolutions(client, _config(), a, [ev["slug"]])
+
+    assert result.accounted() + result.unprocessed != result.requested
+    assert "MUHASEBE TUTMUYOR" in caplog.text          # sessiz degil
+    a.close()
