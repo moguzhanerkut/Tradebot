@@ -33,9 +33,20 @@ kotumser yon.
 **Islem yonu TAKER'in yonudur.** `last_trade_price` mesajindaki `side`
 alani boyle okunuyor: maker alisi (bid) taker SATISIYLA, maker satisi
 (ask) taker ALISIYLA dolar. Bu, bu modulun dogrulanmamis TEK mikroyapi
-varsayimidir ve tersi dogru olsaydi hata iki yonde de simetrik olurdu
-(alis emirleri hic dolmaz, satis emirleri hep dolardi) - yani sessiz
-degil, goze batan bir bozulma. Yonu okunamayan islem marketi ATLATIR.
+varsayimidir ve ag dondugunde canli tape'e karsi dogrulanmasi gereken
+maddedir.
+
+VARSAYIM TERSSE NE OLUR (olculdu, tahmin degil). Bir bid seviyesinde
+gerceklesen islem taker SATISI, bir ask seviyesinde gerceklesen islem
+taker ALISI olarak basilir; yani okuma ters cevrilirse iki taraf da
+eslesmeyi birakir - "alislar hic dolmaz, satislar hep dolar" gibi
+ASIMETRIK bir bozulma DEGIL. Tam ters cevrilmis `_consumes` ile
+`tests/shadow` icinde 19 test duser ve iki tarafin dolumu da sifira
+iner. Yani ariza sessizlesmez, GORUNUR olur: `status=NO_FILLS`,
+`fill_rate` 0. Yanilma yonu de dogru - uydurulmus kar degil, sifir kar.
+Etki alani `_consumes` icindeki iki karsilastirmadir.
+
+Yonu okunamayan islem marketi ATLATIR.
 
 
 NE ZAMAN SIMULE ETMEYI REDDEDIYORUZ
@@ -72,10 +83,41 @@ DEFTER KAPSAMASI - ARSIVIN IKI OZELLIGI
     **tum token'larda ayni anda** olur. O araliklarda defter degismis
     olabilir ve forward-fill YANLIS defteri yayar.
 
-Bu yuzden kapsama kontrolu TEK BIR TOKEN'a degil, `books` tablosunun
-TAMAMINA bakar: emrin yasadigi aralikta hicbir token'in satir yazmadigi
-bir bosluk `max_book_blackout_s`'i asiyorsa market atlanir
+Bu yuzden TABLO GENELI kapsama kontrolu tek bir token'a degil, `books`
+tablosunun TAMAMINA bakar: emrin yasadigi aralikta hicbir token'in satir
+yazmadigi bir bosluk `max_book_blackout_s`'i asiyorsa market atlanir
 (`reason=book_blackout`).
+
+IKI AYRI SORU, IKI AYRI KONTROL
+-------------------------------
+
+Yukaridaki "tek token'in susmasi = defter degismedi" cumlesi YARIM
+DOGRUDUR ve bu modulun ilk surumundeki TEK iyimser dolum yolu buydu. Tek
+token'in susmasinin IKI sebebi var ve yalnizca biri zararsiz:
+
+  (a) defter gercekten degismedi    -> forward-fill DOGRU
+  (b) o token'in AKISI OLDU         -> forward-fill UYDURMA
+
+Ikisi `books` tablosundan ayirt EDILEMEZ: yokluk ancak SEBEBI bilindiginde
+bilgidir. Ustelik (b), tablo geneli kararma kontrolunden temiz gecer -
+baska 47 token yaziyorsa tablo susmus degildir. Somut zarar: TOKEN_UP
+T+0'da susuyor, strateji T+600'de 0.40'a emir koyuyor, bayat goruntu o
+seviyede 20 hisse gosteriyor ama gercek seviyede 5.000 var; tape'teki 0.40
+satisi bizi dolduruyor - arsivin desteklemedigi bir dolum.
+
+Bu yuzden AYRI bir PER-TOKEN kontrol var: `max_book_staleness_s`. Emir
+anindaki goruntu bu yastan eskiyse market atlanir (`reason=stale_book`).
+Tablo geneli kontrol GENISLETILMEDI - o, tablo geneli sessizligi olcuyor
+ve dogru calisiyor. Bunlar iki ayri soru ve iki ayri kontrol istiyor.
+
+Esik varsayilani 30,0 saniye: toplayicinin KENDI per-token sessizlik esigi
+de 30,0 s (`collector.TOKEN_SILENCE_S`, `/api/health`'te
+`silence_threshold_s` olarak yayinlaniyor). Ayni sayiyi kullanmak, "bir
+token ne kadar susarsa dikkate deger" sorusuna sistemde TEK cevap
+birakiyor. Bilinen maliyeti: henuz islem gormeyen marketlerin token'lari
+mesru olarak dakikalarca susabiliyor (olculdu: 8/48 token, 90 saniye) ve
+onlar da atlanir. Yon yine kotumser - o marketlerde zaten anlamli bir
+dolum yok ve kayip KAPSAMA, uydurma kar degil.
 
 Esik varsayilani 5.0 saniye: olculen turlar arasi medyan bosluk 1,003 s,
 olculen yenileme boslugu 10,1 s - esik ikisinin arasinda duruyor. Cok
@@ -114,6 +156,14 @@ log = logging.getLogger(__name__)
 # Bkz. modul docstring'i, "DEFTER KAPSAMASI".
 DEFAULT_MAX_BOOK_BLACKOUT_S = 5.0
 
+# PER-TOKEN bayatlik siniri. Yukaridakinden AYRI bir soruyu cevaplar:
+# blackout "tablo sustu mu", bu "BU TOKEN'in goruntusu ne kadar eski"
+# diye sorar. 30,0 s, toplayicinin kendi per-token sessizlik esigiyle
+# ayni (`collector.TOKEN_SILENCE_S`). Ithal EDILMIYOR: shadow katmaninin
+# toplayiciya (httpx, websockets) bagimliligi olmamali; sayinin ayni
+# olmasi gerektigi burada yazili.
+DEFAULT_MAX_BOOK_STALENESS_S = 30.0
+
 # Dolumdan sonra piyasanin ne kadar aleyhimize gittigini olcerken ileri
 # bakilan sure. Market bundan once bitiyorsa isaretleme `range_end`'e
 # CEKILIR (uzatilmaz): kapanistan sonra defter yoktur.
@@ -143,6 +193,7 @@ class SkipReason(StrEnum):
     NO_BOOK_BEFORE_ORDER = "no_book_before_order"
     LEVEL_NOT_IN_BOOK = "level_not_in_book"
     BOOK_BLACKOUT = "book_blackout"
+    STALE_BOOK = "stale_book"
     TRADE_SIDE_UNKNOWN = "trade_side_unknown"
     BAD_TRADE = "bad_trade"
 
@@ -299,7 +350,7 @@ _MARKET_SQL = (
 )
 
 _BOOK_AT_SQL = (
-    "SELECT side, price, size FROM books "
+    "SELECT ts, side, price, size FROM books "
     "WHERE token_id = ? AND ts = ("
     "SELECT max(ts) FROM books WHERE token_id = ? AND ts <= ?)"
 )
@@ -319,6 +370,7 @@ class ShadowEngine:
         *,
         category: str = "crypto",
         max_book_blackout_s: float = DEFAULT_MAX_BOOK_BLACKOUT_S,
+        max_book_staleness_s: float = DEFAULT_MAX_BOOK_STALENESS_S,
         adverse_horizon_s: float = DEFAULT_ADVERSE_HORIZON_S,
         fee_rate: float | None = None,
         rebate_rate: float | None = None,
@@ -335,6 +387,7 @@ class ShadowEngine:
         self._rebate_rate = (
             rebate_rate_for(category) if rebate_rate is None else rebate_rate)
         require_positive(max_book_blackout_s, "max_book_blackout_s")
+        require_positive(max_book_staleness_s, "max_book_staleness_s")
         require_positive(adverse_horizon_s, "adverse_horizon_s")
         # Oranlar `taker_fee`/`maker_rebate` icinde de dogrulanir; burada
         # erken patlamalari icin: bozuk oranla kosan bir replay'in sonucu
@@ -347,6 +400,7 @@ class ShadowEngine:
             raise ValueError(
                 f"rebate_rate 0 ile 1 arasinda olmali: {self._rebate_rate}")
         self._max_book_blackout_s = float(max_book_blackout_s)
+        self._max_book_staleness_s = float(max_book_staleness_s)
         self._adverse_horizon_s = float(adverse_horizon_s)
 
     # ------------------------------------------------------------- public
@@ -487,21 +541,41 @@ class ShadowEngine:
             raise _SkipMarket(SkipReason.BAD_OUTCOME, f"outcome={outcome!r}")
         return outcome
 
-    def _book_at(self, token_id: str, at: datetime) -> tuple[_Level, _Level] | None:
-        """`at` aninda GECERLI defter: (bids, asks). Hic satir yoksa None.
+    def _book_at(
+        self, token_id: str, at: datetime
+    ) -> tuple[datetime, _Level, _Level] | None:
+        """`at` aninda GECERLI defter: (goruntu_ts, bids, asks); yoksa None.
 
-        Bosluk boyunca gecerli defter bosluktan onceki son satirdir
-        (forward-fill). Bunun mesru olmasi, kapsama kontrolunun ayni
-        aralikta bir KARARMA olmadigini dogrulamasina baglidir.
+        GORUNTUNUN ZAMAN DAMGASI DA DONER ve bu zorunludur: forward-fill'in
+        mesru olup olmadigi goruntunun YASINA baglidir ve bu fonksiyon o
+        karari VERMEZ - cagirani verir, cunku iki cagiranin dogru cevabi
+        farkli. Kuyruk okumasi bayat goruntude MARKETI ATLAR; isaretleme
+        (adverse selection) yalnizca O DOLUMU olculemedi sayar.
+
+        Bilinmeyen bir `side` degeri ValueError'dir, sessizce bir tarafa
+        YONLENDIRILMEZ. Bugun bu kolonu yalnizca `writer.py` yaziyor ve
+        "bid"/"ask" yaziyor; ama beklenmedik bir deger asks'e dusseydi ALIS
+        tarafi bos gorunur, her alis emri "defteri iyilestiriyor" sayilir ve
+        her bid bedava on sira alirdi - yani bir sema degisikligi kendini
+        KAR olarak gosterirdi.
         """
         rows = self._archive.query_params(_BOOK_AT_SQL, [token_id, token_id, at])
         if not rows:
             return None
         bids: dict[float, float] = {}
         asks: dict[float, float] = {}
-        for side, price, size in rows:
-            (bids if side == "bid" else asks)[float(price)] = float(size)
-        return _Level(bids), _Level(asks)
+        snapshot_ts = rows[0][0]
+        for ts, side, price, size in rows:
+            if side == "bid":
+                bids[float(price)] = float(size)
+            elif side == "ask":
+                asks[float(price)] = float(size)
+            else:
+                raise ValueError(
+                    f"books.side taninmiyor: {side!r} (token={token_id!r}, "
+                    f"ts={ts}); beklenen 'bid' ya da 'ask'"
+                )
+        return snapshot_ts, _Level(bids), _Level(asks)
 
     def _book_blackout_s(self, start: datetime, end: datetime) -> float | None:
         """[start, end] icinde TUM token'larin ayni anda sustugu en uzun bosluk.
@@ -588,6 +662,19 @@ class ShadowEngine:
                 f"tum token'lar {blackout:.1f}s sustu "
                 f"(esik {self._max_book_blackout_s:.1f}s)")
 
+        # ASAGIDAKI `break`IN DAYANDIGI DEGISMEZ. Bir islem en fazla TEK
+        # emri ilgilendirir; bu yalnizca ayni (token, side, price) uclusunde
+        # iki emir OLMADIGI icin dogrudur. `_validate_orders` bunu zorunlu
+        # kiliyor ama bagimlilik uzaktan ve sessiz: kural gevsetilse ikinci
+        # emrin kuyrugu azalmayi birakir ve o emir ERKEN dolar - yani
+        # dogrulamanin gevsemesi kendini KAR olarak gosterirdi. Bu yuzden
+        # degismez, ona GUVENEN yerde de kontrol ediliyor.
+        levels = {(o.token_id, o.side, float(o.price)) for o in orders}
+        if len(levels) != len(orders):
+            raise ValueError(
+                "ayni seviyede birden cok emir var; kuyruk tuketimi "
+                f"emir basina tekildir (emir={len(orders)}, "
+                f"seviye={len(levels)})")
         queue = {id(o): self._queue_ahead(o) for o in orders}
         # Kuyruk tuketildikce azaliyor; baslangic degeri AYRICA saklanir.
         # Dolum kaydinda "kuyruk bastan 0'di" ile "kuyruk bu ana kadar
@@ -633,18 +720,34 @@ class ShadowEngine:
     def _queue_ahead(self, order: MakerOrder) -> float:
         """Emrin onundeki hacim. Okunamiyorsa `_SkipMarket`.
 
-        UC AYRI DURUM, UC AYRI CEVAP:
+        BES AYRI DURUM, BES AYRI CEVAP:
           - defteri hic goremedik            -> ATLA (0 demek iyimserlik)
+          - gordugumuz goruntu COK ESKI      -> ATLA (bkz. asagisi)
           - emir defteri IYILESTIRIYOR       -> 0 (cikarim degil, tanim)
           - seviye defterde var              -> o seviyenin hacmi
           - seviye defterde YOK ve daha kotu -> ATLA (bedava on sira olurdu)
+
+        BAYATLIK SINIRI, TABLO GENELI KARARMA KONTROLUNDEN AYRIDIR ve ayri
+        olmak ZORUNDADIR. Kararma kontrolu "hicbir token yazmadi mi" diye
+        sorar; bu, "BU token'in goruntusu ne kadar eski" diye sorar. Tek bir
+        token'in akisi oldugunde birincisi temiz gecer (oteki 47 token
+        yaziyor) ve forward-fill keyfi yasta bir goruntuyu canli defter gibi
+        sunar - bu modulun arsivin desteklemedigi bir dolum uretebildigi TEK
+        yoluydu.
         """
         book = self._book_at(order.token_id, order.placed_at)
         if book is None:
             raise _SkipMarket(
                 SkipReason.NO_BOOK_BEFORE_ORDER,
                 f"token={order.token_id} at={order.placed_at.isoformat()}")
-        bids, asks = book
+        snapshot_ts, bids, asks = book
+        age_s = (order.placed_at - snapshot_ts).total_seconds()
+        if age_s > self._max_book_staleness_s:
+            raise _SkipMarket(
+                SkipReason.STALE_BOOK,
+                f"token={order.token_id} goruntu {age_s:.1f}s eski "
+                f"(esik {self._max_book_staleness_s:.1f}s), "
+                f"ts={snapshot_ts}")
         side_levels = bids if order.side == _SIDE_BUY else asks
         price = float(order.price)
         best = side_levels.best(order.side)
@@ -768,7 +871,14 @@ class ShadowEngine:
         book = self._book_at(fill.token_id, mark_at)
         if book is None:
             return None
-        bids, asks = book
+        snapshot_ts, bids, asks = book
+        # Burada market ATLANMAZ: dolum zaten olmus bitmis, geriye donup onu
+        # yok saymak gecmisi degistirmek olurdu. Bayat bir goruntuden orta
+        # fiyat uretmek ise olculmemis bir sayiyi olculmus gibi gostermek
+        # olurdu - bu yuzden isaretleme YOK sayilir ve
+        # `adverse_marks_missing` ile SAYILIR.
+        if (mark_at - snapshot_ts).total_seconds() > self._max_book_staleness_s:
+            return None
         best_bid = bids.best(_SIDE_BUY)
         best_ask = asks.best(_SIDE_SELL)
         if best_bid is None or best_ask is None:

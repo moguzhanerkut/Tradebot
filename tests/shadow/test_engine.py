@@ -26,6 +26,8 @@ import pytest
 
 from polybot.core.types import BookLevel, BookSnapshot, Market, Resolution
 from polybot.shadow.engine import (
+    DEFAULT_MAX_BOOK_BLACKOUT_S,
+    DEFAULT_MAX_BOOK_STALENESS_S,
     MakerOrder,
     ShadowEngine,
     ShadowStatus,
@@ -562,6 +564,148 @@ def test_an_archive_that_ends_before_the_market_does_is_a_blackout(tmp_path):
         FixedStrategy((_order(),)), [market.market_id])
 
     assert result.skipped[SkipReason.BOOK_BLACKOUT] == 1
+
+
+def test_a_stale_book_snapshot_is_skipped_not_forward_filled(tmp_path):
+    """Tek token'in AKISI OLDUYSE bayat goruntu canli defter degildir.
+
+    Tablo geneli kararma kontrolu bu durumu temiz gecirir - oteki token
+    yaziyor, yani tablo susmus degil. Ama TOKEN_UP'in goruntusu emir
+    anindan cok once kalmis: o seviyede 20 hisse gorunuyor olabilir ama
+    gercekte 5.000 olabilir ve tape'teki satis bizi "doldurur". Arsivin
+    desteklemedigi bir dolum, yani uydurulmus bir kar.
+
+    Tek token sessizliginin IKI sebebi var (defter degismedi / akis oldu)
+    ve `books` tablosundan ayirt edilemezler; bu yuzden yas SINIRLANIR.
+    """
+    market = _market()
+    archive = _archive(tmp_path, market=market, outcome="Up")
+    _stream(archive, [TOKEN_UP], -5, 0, bids=[(0.40, 20.0)], asks=[(0.42, 300.0)])
+    _stream(archive, [TOKEN_DN], -5, RANGE_S, bids=[(0.55, 100.0)],
+            asks=[(0.57, 300.0)])
+    _trade(archive, TOKEN_UP, 12.0, 0.40, 5000.0, "SELL")
+    archive.flush()
+
+    result = ShadowEngine(archive, max_book_staleness_s=5.0).replay(
+        FixedStrategy((_order(price=0.40, size=50.0, at_s=10.0),)),
+        [market.market_id])
+
+    assert result.skipped[SkipReason.STALE_BOOK] == 1
+    assert result.skipped_total == 1
+    # Kararma kontrolu bunu GORMEZ ve gormemeli: o baska bir soru soruyor.
+    assert SkipReason.BOOK_BLACKOUT not in result.skipped
+    assert result.trades == ()
+    assert result.pnl is None
+
+
+def test_a_book_within_the_staleness_bound_is_still_used(tmp_path):
+    """Sinir "her sessizlik suphelidir" demek DEGIL.
+
+    Toplayici degismeyen defteri yazmiyor; her bosluga atlama deseydik
+    sakin ama saglikli her market elenirdi. Ayni kurulum, daha genis
+    sinirla, normal dolum vermeli.
+    """
+    market = _market()
+    archive = _archive(tmp_path, market=market, outcome="Up")
+    _stream(archive, [TOKEN_UP], -5, 0, bids=[(0.40, 100.0)],
+            asks=[(0.42, 300.0)])
+    _stream(archive, [TOKEN_DN], -5, RANGE_S, bids=[(0.55, 100.0)],
+            asks=[(0.57, 300.0)])
+    _trade(archive, TOKEN_UP, 12.0, 0.40, 130.0, "SELL")
+    archive.flush()
+
+    result = ShadowEngine(archive, max_book_staleness_s=20.0).replay(
+        FixedStrategy((_order(price=0.40, size=50.0, at_s=10.0),)),
+        [market.market_id])
+
+    assert result.skipped_total == 0
+    assert result.shares_filled == pytest.approx(30.0)
+
+
+def test_the_staleness_bound_defaults_to_the_collector_silence_threshold(tmp_path):
+    """Varsayilan esik toplayicinin per-token sessizlik esigiyle ayni.
+
+    Ayni soruya ("bir token ne kadar susarsa dikkate deger") sistemde iki
+    ayri cevap durmasin diye. Sayi ithal EDILMIYOR (shadow katmani
+    toplayiciya bagimli olmamali), bu yuzden esitligi test tutuyor.
+    """
+    from polybot.collector import TOKEN_SILENCE_S
+
+    assert DEFAULT_MAX_BOOK_STALENESS_S == TOKEN_SILENCE_S
+    # Ve blackout esiginden FARKLI: ikisi ayri soru, ayri sayi.
+    assert DEFAULT_MAX_BOOK_STALENESS_S != DEFAULT_MAX_BOOK_BLACKOUT_S
+
+
+def test_a_stale_mark_is_missing_not_zero_bps(tmp_path):
+    """Bayat goruntude isaretleme YOKTUR - ama market atlanmaz.
+
+    Dolum zaten olmus bitmis; geriye donup onu yok saymak gecmisi
+    degistirmek olurdu. Bayat defterden orta fiyat uretmek ise olculmemis
+    bir sayiyi olculmus gibi gostermek olurdu. Dogru cevap: metrik None,
+    sayac artar.
+    """
+    market = _market()
+    archive = _archive(tmp_path, market=market, outcome="Up")
+    _stream(archive, [TOKEN_UP], -5, 12, bids=[(0.40, 100.0)],
+            asks=[(0.42, 300.0)])
+    _stream(archive, [TOKEN_DN], -5, RANGE_S, bids=[(0.55, 100.0)],
+            asks=[(0.57, 300.0)])
+    _trade(archive, TOKEN_UP, 5.0, 0.40, 130.0, "SELL")
+    archive.flush()
+
+    # Emir ani t=2, goruntu t=2 -> taze. Isaretleme ani t=30, TOKEN_UP'in
+    # son goruntusu t=12 -> 18 saniye eski, esik 10.
+    result = ShadowEngine(archive, max_book_staleness_s=10.0,
+                          adverse_horizon_s=60.0).replay(
+        FixedStrategy((_order(size=50.0),)), [market.market_id])
+
+    assert result.skipped_total == 0
+    assert result.shares_filled == pytest.approx(30.0)
+    assert result.adverse_selection_bps is None
+    assert result.adverse_marks_missing == 1
+
+
+def test_an_unrecognised_book_side_is_an_error_not_an_empty_bid_side(tmp_path):
+    """Beklenmedik bir `books.side` degeri asks'e DUSMEZ.
+
+    Dusseydi alis tarafi BOS gorunur, her alis emri "defteri
+    iyilestiriyor" sayilir ve her bid bedava on sira alirdi: bir sema
+    degisikligi kendini KAR olarak gosterirdi. Bugun bu kolonu yalnizca
+    writer.py yaziyor ve dogru yaziyor - kontrol gelecege karsi.
+    """
+    market, archive = _standard(tmp_path)
+    # Gelecekteki bir yazicinin uretebilecegi satiri ELDE yaziyoruz;
+    # `write_book` bunu uretemez, tam da bu yuzden.
+    archive.flush()
+    archive.query_params(
+        "INSERT INTO books VALUES (?,?,?,?,?,?)",
+        [_at(4.0), TOKEN_UP, "BUY", 0.41, 100.0, 1])
+    assert archive.query_params(
+        "SELECT count(*) FROM books WHERE side = ?", ["BUY"])[0][0] == 1
+
+    with pytest.raises(ValueError, match="books.side taninmiyor"):
+        ShadowEngine(archive).replay(
+            FixedStrategy((_order(at_s=4.0),)), [market.market_id])
+
+
+def test_simulate_rechecks_the_one_order_per_level_invariant(tmp_path):
+    """`break`in dayandigi degismez, ONA GUVENEN yerde de tutuluyor.
+
+    Bir islem en fazla tek emri ilgilendirir; bu yalnizca ayni
+    (token, side, price) uclusunde iki emir olmadigi icin dogru.
+    `_validate_orders` bunu zorunlu kiliyor ama bagimlilik uzaktan ve
+    sessiz: kural gevsetilse ikinci emrin kuyrugu azalmayi birakir ve o
+    emir ERKEN dolardi - yani dogrulamanin gevsemesi kendini KAR olarak
+    gosterirdi. Bu yuzden dogrulamayi ATLAYARAK dogrudan `_simulate`
+    cagriliyor.
+    """
+    market, archive = _standard(tmp_path)
+    archive.flush()
+    engine = ShadowEngine(archive)
+    twins = (_order(size=10.0), _order(size=20.0))
+
+    with pytest.raises(ValueError, match="ayni seviyede"):
+        engine._simulate(market, twins)
 
 
 def test_a_trade_with_an_unknown_side_skips_the_market(tmp_path):
