@@ -36,6 +36,8 @@ from math import sqrt
 
 from scipy.stats import norm
 
+from polybot.pricing._guards import require_aware, require_finite
+
 
 def settlement_moments(
     now: datetime,
@@ -52,7 +54,18 @@ def settlement_moments(
     `observed_mean_log`, TWAP penceresi basladiysa ZORUNLUDUR; None ile
     cagrilirsa ValueError firlatir. Eksik gozlemle devam etmek sessizce
     yanlis bir fiyat uretirdi.
+
+    Bozuk girdi her zaman ValueError'dir - naive datetime ve NaN dahil.
     """
+    require_aware(now, "now")
+    require_aware(range_end, "range_end")
+    # NaN once elenmeli: `NaN < 0` False'tur, yani NaN bir sigma asagidaki
+    # kontrolden gecip sessizce NaN fiyat uretirdi.
+    require_finite(sigma, "sigma")
+    require_finite(window_s, "window_s")
+    require_finite(log_spot, "log_spot")
+    if observed_mean_log is not None:
+        require_finite(observed_mean_log, "observed_mean_log")
     if sigma < 0:
         raise ValueError(f"sigma negatif olamaz: {sigma}")
     if window_s <= 0:
@@ -95,6 +108,7 @@ def prob_up(
     Varyans sifirsa sonuc kesindir; esitlik durumu resolution kuralina uyar
     ("greater than or equal" -> Up).
     """
+    require_finite(log_strike, "log_strike")
     mean, var = settlement_moments(
         now, range_end, window_s, log_spot, observed_mean_log, sigma
     )

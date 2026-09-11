@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
+import numpy as np
 import pytest
 
 from polybot.pricing.twap_digital import settlement_moments, prob_up
@@ -186,3 +187,103 @@ def test_negative_window_raises():
 def test_zero_sigma_before_window_gives_zero_variance():
     e, v = settlement_moments(_at(300), T1, W, 11.0, None, 0.0)
     assert (e, v) == (11.0, 0.0)
+
+
+# --- Mutlak buyukluk: kapali formdan bagimsiz turetim (fix turu 1) ----------
+#
+# Oransal testler (v(5) == v(10)/8) OLCEKTEN BAGIMSIZDIR: d^3/(3W^2) icin de
+# d^3/(3W^3) icin de gecerlidir. W ussu yanlis yazilirsa tum committed testler
+# yesil kalir ama varyansin mutlak buyuklugu 60 kat sapar - ve bu projenin
+# edge'i varyansin SEKLI degil, BUYUKLUGUDUR. Asagidaki testler beklenen degeri
+# kovaryans cekirdeginden yeniden turetir; hicbir sabit disaridan yapistirilmaz.
+
+def _variance_by_covariance_quadrature(sigma, window_s, tau_lo, tau_hi, n=800):
+    """V = (1/W) * integral X_s ds icin Var, kovaryans integralinden.
+
+    Cov(X_u, X_v) = sigma^2 * min(u - t, v - t) (suruklenmesiz rastgele yuruyus,
+    t "simdi"). tau = s - t degiskeninde:
+
+        Var[V] = (1/W^2) * integral integral Cov dtau_s dtau_u
+
+    Iki katli orta-nokta kuadraturu; min() yalnizca kosegende kirildigi icin
+    kosegen disi hucrelerde kural kesin, toplam bagil hata ~1e-6.
+    Bu, twap_digital'in kapali formunu HIC KULLANMADAN hesaplanir.
+    """
+    edges = np.linspace(tau_lo, tau_hi, n + 1)
+    tau = 0.5 * (edges[:-1] + edges[1:])
+    step = (tau_hi - tau_lo) / n
+    cov = sigma * sigma * np.minimum(tau[:, None], tau[None, :])
+    return float(cov.sum() * step * step / (window_s * window_s))
+
+
+def test_variance_magnitude_before_window_matches_covariance_integral():
+    """Pencere acilmadan once: ortalama [t+c, t+c+W] araligi uzerinde alinir."""
+    for seconds_before_end in (300.0, 90.0, 60.0):
+        c = seconds_before_end - W
+        _, got = settlement_moments(_at(seconds_before_end), T1, W, 11.0, None, SIG)
+        want = _variance_by_covariance_quadrature(SIG, W, c, c + W)
+        assert got == pytest.approx(want, rel=1e-5)
+
+
+def test_variance_magnitude_inside_window_matches_covariance_integral():
+    """Pencere icinde: yalnizca kalan [t, t+d] parcasi rastgeledir."""
+    for d in (5.0, 30.0, 59.0):
+        _, got = settlement_moments(_at(d), T1, W, 11.0, 10.0, SIG)
+        want = _variance_by_covariance_quadrature(SIG, W, 0.0, d)
+        assert got == pytest.approx(want, rel=1e-5)
+
+
+def test_variance_magnitude_at_window_boundary_from_both_branches():
+    """d = W'de iki dal da ayni MUTLAK sayiyi vermeli - kuadratur hakem."""
+    want = _variance_by_covariance_quadrature(SIG, W, 0.0, W)
+    _, from_pre = settlement_moments(_at(W), T1, W, 11.0, None, SIG)
+    _, from_inside = settlement_moments(_at(W - 1e-6), T1, W, 11.0, 11.0, SIG)
+    assert from_pre == pytest.approx(want, rel=1e-5)
+    assert from_inside == pytest.approx(want, rel=1e-5)
+
+
+def test_variance_scales_with_the_square_of_the_window():
+    """W ussunu pinler: ayni d, iki farkli W - oran kapali formdan degil,
+    kuadraturdan gelir."""
+    d = 20.0
+    for window in (30.0, 60.0):
+        _, got = settlement_moments(_at(d), T1, window, 11.0, 10.0, SIG)
+        want = _variance_by_covariance_quadrature(SIG, window, 0.0, d)
+        assert got == pytest.approx(want, rel=1e-5)
+
+
+# --- Bozuk girdi her zaman ValueError (fix turu 4 ve 5) ---------------------
+
+def test_nan_sigma_raises():
+    """`NaN < 0` False'tur; NaN sigma dogrulamadan gecip NaN fiyat uretirdi."""
+    with pytest.raises(ValueError):
+        settlement_moments(_at(120), T1, W, 11.0, None, float("nan"))
+    with pytest.raises(ValueError):
+        prob_up(_at(120), T1, W, 11.0, None, float("nan"), 11.0)
+
+
+def test_nan_or_infinite_inputs_raise():
+    nan = float("nan")
+    with pytest.raises(ValueError):
+        settlement_moments(_at(120), T1, nan, 11.0, None, SIG)
+    with pytest.raises(ValueError):
+        settlement_moments(_at(120), T1, W, nan, None, SIG)
+    with pytest.raises(ValueError):
+        settlement_moments(_at(30), T1, W, 11.0, nan, SIG)
+    with pytest.raises(ValueError):
+        prob_up(_at(120), T1, W, 11.0, None, SIG, nan)
+    with pytest.raises(ValueError):
+        settlement_moments(_at(120), T1, W, 11.0, None, float("inf"))
+
+
+def test_naive_datetime_raises_value_error_not_type_error():
+    """Cagiran bozuk marketi `except ValueError` ile atlayabilmeli; naive
+    datetime'in TypeError firlatmasi o yolu calismaz hale getirirdi."""
+    naive_end = datetime(2026, 9, 11, 12, 0, 0)
+    naive_now = datetime(2026, 9, 11, 11, 55, 0)
+    with pytest.raises(ValueError):
+        settlement_moments(naive_now, T1, W, 11.0, None, SIG)
+    with pytest.raises(ValueError):
+        settlement_moments(_at(300), naive_end, W, 11.0, None, SIG)
+    with pytest.raises(ValueError):
+        prob_up(naive_now, naive_end, W, 11.0, None, SIG, 11.0)
