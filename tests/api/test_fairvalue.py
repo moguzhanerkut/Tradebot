@@ -1,0 +1,423 @@
+"""Fair value ve kalibrasyon endpoint'lerinin sozlesmesi.
+
+Ag yok, canli arsiv yok: her test `tmp_path` uzerinde kendi arsivini kurar.
+
+BU DOSYANIN TEK KURALI: OLCULMEYEN SEY OLCULMUS GIBI GORUNMEZ.
+
+  - Fiyatlanamayan bir an `prob_up=null` DEGIL, `prob_up=null` + ADI OLAN
+    bir sebeple doner. Sebepsiz bir bosluk grafikte "degisim yok" ile ayni
+    sekle burunur.
+  - Iki tick'ten hesaplanmis bir fiyat ile altmis tick'ten hesaplanmis bir
+    fiyat ayni alanlari tasimaz: `observed_ticks` ve `observed_max_gap_s`
+    her noktada durur.
+  - Pencere HENUZ ACILMADIYSA kapsama alanlari `null`'dur, 0 degil. 0 bir
+    bosluk "sifir tick gorduk" demektir; `null` "sorunun daha anlami yok".
+  - Kalibrasyon esigin altinda EGRI VERMEZ. Seyrek bir egri kanit gibi
+    okunur; "yetersiz veri: N / 500" okunmaz.
+  - Bos kova `observed_rate=null` doner. 0.0 "burada hic Up cikmadi",
+    null "burada hic tahmin yok" demektir; JSON'a ayni cikarlarsa egri
+    modelin hic girmedigi bolgeyi mukemmel kalibre gibi gosterir.
+"""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from polybot.api.readonly import ReadOnlyArchive
+from polybot.core.clock import utc_now
+from polybot.api.server import create_app
+from polybot.core.types import BookLevel, BookSnapshot, Market, PriceTick
+from polybot.store.writer import Archive
+from tests.research.synthetic import MarketPlan, build_archive
+
+# Gecmiste bir aralik: `range_end` duvar saatinden once, yani her kosumda
+# ayni izgara ornekleniyor.
+S = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+HORIZON_S = 900
+TWAP_S = 60
+BASE = 60000.0
+MID = 0.5
+
+
+def _market(market_id="m1", slug="btc-updown-15m-1789152300", asset="btc"):
+    return Market(market_id, slug, asset, HORIZON_S, S,
+                  S + timedelta(seconds=HORIZON_S), TWAP_S,
+                  "tok_up", "tok_down", TWAP_S, "chainlink")
+
+
+def _ticks(archive, first_s, last_s, step_s=1):
+    """1 Hz tick akisi. Tek/cift salinim sigma'yi sifirdan ayirir -
+    sifir sigma fiyatlanmaz (bkz. fair_value C1)."""
+    for i, offset in enumerate(range(first_s, last_s + 1, step_s)):
+        price = BASE * (1.0 + 1e-4) if i % 2 else BASE
+        archive.write_price(PriceTick(S + timedelta(seconds=offset),
+                                      "polymarket_rtds", "btcusdt", price))
+
+
+def _books(archive, first_s, last_s, step_s=5, token="tok_up",
+           bid=MID - 0.02, ask=MID + 0.02):
+    for offset in range(first_s, last_s + 1, step_s):
+        ts = S + timedelta(seconds=offset)
+        archive.write_book(BookSnapshot(ts, token, [BookLevel(bid, 100.0)],
+                                        [BookLevel(ask, 100.0)],
+                                        int(ts.timestamp() * 1000)))
+
+
+@pytest.fixture
+def archive(tmp_path):
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    _books(a, -TWAP_S, HORIZON_S)
+    a.flush()
+    yield a
+    a.close()
+
+
+@pytest.fixture
+def client(archive):
+    return TestClient(create_app(archive))
+
+
+def _get(client, market_id="m1", **params):
+    params.setdefault("convention", "twap_at_open")
+    return client.get(f"/api/fairvalue/{market_id}", params=params)
+
+
+# ------------------------------------------------------- model vs piyasa
+
+def test_fairvalue_puts_model_and_market_on_one_axis(client):
+    """Bu projenin butun iddiasi ikisinin ARASINDAKI fark; ayni eksende
+    ve ayni zaman izgarasinda donmeliler."""
+    r = _get(client)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["market"]["market_id"] == "m1"
+    assert body["convention"] == "twap_at_open"
+    priced = [p for p in body["points"] if p["prob_up"] is not None]
+    assert priced, "hicbir an fiyatlanamadi"
+    assert all(0.0 <= p["prob_up"] <= 1.0 for p in priced)
+    quoted = [p for p in body["points"] if p["mid"] is not None]
+    assert quoted
+    assert all(p["mid"] == pytest.approx(MID) for p in quoted)
+    both = [p for p in body["points"]
+            if p["prob_up"] is not None and p["mid"] is not None]
+    assert both
+    assert all(p["gap"] == pytest.approx(p["prob_up"] - p["mid"])
+               for p in both)
+
+
+def test_points_are_ordered_and_span_the_range(client):
+    body = _get(client, points=20).json()
+    stamps = [p["ts"] for p in body["points"]]
+    assert len(stamps) == 20
+    assert stamps == sorted(stamps)
+    # Izgara acilistan bir TWAP penceresi ONCE baslar: strike tam orada
+    # olusur, ve model daha fiyat veremezken piyasanin fiyati vardir.
+    assert stamps[0] == "2026-09-10T11:59:00Z"
+    assert stamps[-1] == "2026-09-10T12:15:00Z"
+
+
+# ------------------------------------------------- atlanan an ADI ILE doner
+
+def test_point_before_the_range_opens_is_named_not_blank(client):
+    """Acilistan once strike YOKTUR. O anin bos gecilmesi grafikte
+    "degisim olmadi" ile ayni sekildir; sebebi yazili olmali."""
+    body = _get(client, points=20).json()
+    first = body["points"][0]
+    assert first["prob_up"] is None
+    assert first["model_skipped"] == "before_open"
+    # Piyasanin o anda fiyati VAR - fark tam da gosterilmesi gereken sey.
+    assert first["mid"] == pytest.approx(MID)
+    assert body["model_skipped"]["before_open"] >= 1
+
+
+def test_sparse_window_is_a_named_skip_not_a_gap(tmp_path):
+    """Kapanis penceresinin ortasinda kesinti varsa fiyat URETILMEZ.
+    Tek tick'ten hesaplanmis bir ortalama yine bir sayidir - ve tam da
+    bu yuzden sebebiyle birlikte gorunmesi gerekir."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    # Akis kapanis penceresi acilirken (range_end - 60) kesiliyor.
+    _ticks(a, -TWAP_S, HORIZON_S - TWAP_S)
+    _books(a, -TWAP_S, HORIZON_S)
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=60).json()
+    a.close()
+    reasons = {p["model_skipped"] for p in body["points"]}
+    assert "sparse_window" in reasons
+    assert body["model_skipped"]["sparse_window"] >= 1
+    sparse = [p for p in body["points"] if p["model_skipped"] == "sparse_window"]
+    assert all(p["prob_up"] is None for p in sparse)
+
+
+def test_unknown_market_is_a_404_not_an_empty_series(client):
+    """Bos bir seri "bu markette hicbir sey olmadi" gibi okunurdu."""
+    r = _get(client, market_id="yok")
+    assert r.status_code == 404
+
+
+def test_market_id_is_bound_as_a_parameter(client):
+    """Enjeksiyon denemesi veri getirmez; SQL metnine gomulmez."""
+    r = _get(client, market_id="m1' OR '1'='1")
+    assert r.status_code == 404
+
+
+def test_convention_must_be_stated(client):
+    """Sessiz varsayilan, hangi okumanin cizildigi sorusuna kodda gizli
+    bir cevap verirdi; iki konvansiyon iki AYRI fiyat uretir."""
+    r = client.get("/api/fairvalue/m1")
+    assert r.status_code == 422
+    r = client.get("/api/fairvalue/m1", params={"convention": "twap"})
+    assert r.status_code == 422
+
+
+def test_both_conventions_are_priceable(client):
+    for convention in ("spot_at_open", "twap_at_open"):
+        body = _get(client, convention=convention).json()
+        assert body["convention"] == convention
+        assert any(p["prob_up"] is not None for p in body["points"])
+
+
+# ------------------------------------------------------------- KAPSAMA
+
+def test_coverage_is_reported_per_point(client):
+    """Iki tick'ten hesaplanmis bir fiyat ile altmis tick'ten hesaplanmis
+    bir fiyat ayni sey degildir; grafik ikisini ayirabilmeli."""
+    body = _get(client, points=60).json()
+    inside = [p for p in body["points"]
+              if p["prob_up"] is not None and p["observed_ticks"] is not None]
+    assert inside, "kapanis penceresi hic orneklenmedi"
+    assert all(p["observed_ticks"] > 0 for p in inside)
+    assert all(p["observed_max_gap_s"] is not None for p in inside)
+    assert all(p["observed_span_s"] is not None for p in inside)
+    assert body["gap_limit_s"] == pytest.approx(TWAP_S * 0.25)
+
+
+def test_coverage_is_null_before_the_window_opens_not_zero(client):
+    """0 "hic tick gormedik" demektir - yani mukemmel bir bosluk. Pencere
+    acilmadan once dogru cevap "sorunun anlami yok"tur."""
+    body = _get(client, points=60).json()
+    early = [p for p in body["points"]
+             if p["prob_up"] is not None and p["window_progress"] == 0.0]
+    assert early
+    assert all(p["observed_ticks"] is None for p in early)
+    assert all(p["observed_max_gap_s"] is None for p in early)
+
+
+def test_thin_coverage_still_prices_but_says_how_thin(tmp_path):
+    """Esigi geceni de gorunur kilar: elenmeyen seyin ne kadar zayif
+    oldugu da bir sayiyla durmali."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S - TWAP_S)
+    _books(a, -TWAP_S, HORIZON_S)
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=60).json()
+    a.close()
+    thin = [p for p in body["points"]
+            if p["prob_up"] is not None and (p["observed_ticks"] or 0) > 0]
+    assert thin, "ince kapsamali fiyat uretilmedi"
+    assert min(p["observed_ticks"] for p in thin) < 10
+
+
+# --------------------------------------------------- piyasa tarafi AYRI
+
+def test_missing_book_is_its_own_reason(tmp_path):
+    """Model tarafinin sebebi ile piyasa tarafinin sebebi AYRI sayaclarda
+    durur: "fiyatlanamadi" ile "kotasyon yok" bambaska arizalardir."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=20).json()
+    a.close()
+    assert body["market_skipped"]["no_book"] == 20
+    assert all(p["mid"] is None for p in body["points"])
+    assert all(p["market_skipped"] == "no_book" for p in body["points"])
+    # Model tarafi calismaya devam eder ve KENDI sayacinda kalir.
+    assert any(p["prob_up"] is not None for p in body["points"])
+    assert "no_book" not in body["model_skipped"]
+
+
+def test_stale_book_is_not_the_same_as_no_book(tmp_path):
+    """Defter vardi ve akis durdu ile defter HIC olmadi ayni sey degil."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    _books(a, -TWAP_S, 0)          # yalnizca acilisa kadar kotasyon
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=20).json()
+    a.close()
+    assert body["market_skipped"]["stale_book"] >= 1
+    assert "no_book" not in body["market_skipped"]
+
+
+def test_one_sided_book_has_no_mid(tmp_path):
+    """Tek tarafli defterde orta fiyat yok: var olan tarafi orta saymak
+    spread'i sifir varsaymak olurdu."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    for offset in range(-TWAP_S, HORIZON_S + 1, 5):
+        ts = S + timedelta(seconds=offset)
+        a.write_book(BookSnapshot(ts, "tok_up", [BookLevel(0.48, 100.0)], [],
+                                  int(ts.timestamp() * 1000)))
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=20).json()
+    a.close()
+    assert body["market_skipped"]["one_sided_book"] >= 1
+    assert all(p["mid"] is None for p in body["points"])
+
+
+def test_side_selects_the_token(client):
+    body = _get(client, side="down", points=5).json()
+    assert body["token_id"] == "tok_down"
+    assert body["market_skipped"]["no_book"] == 5
+
+
+# ------------------------------------------------------------ kalibrasyon
+
+def _plans(n):
+    """Yari Up yari Down, hepsi "coin" - model 0.5, piyasa 0.5."""
+    return [MarketPlan("coin", "Up" if i % 2 else "Down", MID)
+            for i in range(n)]
+
+
+def test_calibration_refuses_to_draw_below_the_gate(tmp_path):
+    """Arsivde birkac saatlik veri var. Seyrek bir egri KANIT gibi okunur;
+    dogru cikti sayinin kendisidir."""
+    a = build_archive(tmp_path, _plans(4))
+    body = TestClient(create_app(a)).get(
+        "/api/calibration", params={"convention": "spot_at_open"}).json()
+    a.close()
+    assert body["sufficient"] is False
+    assert body["required_markets"] == 500
+    assert body["sample_size"] == 4
+    assert body["bins"] is None
+    assert body["model_brier"] is None
+    assert body["market_brier"] is None
+    assert body["detail"] == "yetersiz veri: 4 / 500"
+
+
+def test_calibration_draws_the_curve_once_the_sample_is_enough(tmp_path):
+    a = build_archive(tmp_path, _plans(4))
+    client = TestClient(create_app(a, required_markets=4))
+    body = client.get("/api/calibration",
+                      params={"convention": "spot_at_open"}).json()
+    a.close()
+    assert body["sufficient"] is True
+    assert body["sample_size"] == 4
+    assert len(body["bins"]) == 10
+    assert body["model_brier"] == pytest.approx(0.25)
+    assert body["market_brier"] == pytest.approx(0.25)
+    assert body["detail"] is None
+
+
+def test_empty_bins_survive_serialization_as_null_not_zero(tmp_path):
+    """0.0 "bu aralikta hic Up cikmadi" - olculmus bir sonuc. Bos kova
+    ise olculmemistir. JSON'da ayni sayiya duserlerse egri, modelin hic
+    girmedigi bolgeyi mukemmel kalibre gibi gosterir."""
+    a = build_archive(tmp_path, _plans(4))
+    r = TestClient(create_app(a, required_markets=4)).get(
+        "/api/calibration", params={"convention": "spot_at_open"})
+    a.close()
+    empty = [b for b in r.json()["bins"] if b["count"] == 0]
+    assert len(empty) == 9          # hepsi 0.5 kovasinda
+    assert all(b["observed_rate"] is None for b in empty)
+    assert all(b["mean_prob"] is None for b in empty)
+    # Tel uzerinde de null: `0.0` ile `null` arasindaki fark ancak JSON'i
+    # gecerse arayuze ulasir.
+    compact = r.text.replace(" ", "")
+    assert compact.count('"count":0,"mean_prob":null,"observed_rate":null') == 9
+
+
+def test_calibration_counts_the_markets_it_dropped(tmp_path):
+    """Kapinin uretebilecegi en kotu cikti, sessizce atilmis marketlerin
+    uzerinde duranidir."""
+    a = build_archive(tmp_path, _plans(4))
+    body = TestClient(create_app(a)).get(
+        "/api/calibration", params={"convention": "spot_at_open"}).json()
+    a.close()
+    assert body["markets_seen"] == 4
+    assert body["coverage"] == pytest.approx(1.0)
+    assert isinstance(body["excluded"], dict)
+    assert isinstance(body["filtered"], dict)
+
+
+def test_calibration_convention_must_be_stated(tmp_path):
+    a = build_archive(tmp_path, _plans(2))
+    client = TestClient(create_app(a))
+    assert client.get("/api/calibration").status_code == 422
+    a.close()
+
+
+def test_calibration_on_empty_archive_says_zero_not_ok(tmp_path):
+    a = Archive(tmp_path)
+    a.flush()
+    body = TestClient(create_app(a)).get(
+        "/api/calibration", params={"convention": "spot_at_open"}).json()
+    a.close()
+    assert body["sample_size"] == 0
+    assert body["sufficient"] is False
+    assert body["bins"] is None
+    assert body["coverage"] is None
+
+
+# ------------------------------------------- bagimsiz surec (salt-okunur)
+
+def test_fairvalue_over_a_read_only_archive_releases_the_handle(tmp_path):
+    """Tek istek onlarca sorgu yapiyor; her biri kolu BIRAKMALI. Birakmazsa
+    pano, gostermesi gereken veriyi toplayan sureci disari kilitler."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    _books(a, -TWAP_S, HORIZON_S)
+    a.flush()
+    a.close()
+
+    client = TestClient(create_app(ReadOnlyArchive(tmp_path)))
+    body = _get(client, points=10).json()
+    assert any(p["prob_up"] is not None for p in body["points"])
+    assert any(p["mid"] is not None for p in body["points"])
+
+    # Toplayici arsivi yazma kolunda hala acabilmeli.
+    reopened = Archive(tmp_path)
+    reopened.close()
+
+
+def test_locked_archive_is_reported_not_shown_as_empty(tmp_path):
+    """Toplayici dosyayi tutuyorken bos bir seri dondurmek "bu markette
+    hicbir sey olmadi" diye okunurdu."""
+    holder = Archive(tmp_path)
+    holder.write_market(_market())
+    holder.flush()
+    client = TestClient(create_app(ReadOnlyArchive(tmp_path)))
+    try:
+        assert _get(client).status_code == 503
+        assert client.get("/api/calibration",
+                          params={"convention": "spot_at_open"}
+                          ).status_code == 503
+    finally:
+        holder.close()
+
+
+def test_a_market_that_has_not_opened_yet_still_names_its_reason(tmp_path):
+    """`load_inputs` sebebini DONGUDEN ONCE loglar. Yakalayici o sirada
+    takili degilse butun noktalar adsiz bir "atlandi"ya duser - yani tam
+    da sebebin bilindigi durumda sebep kaybolur."""
+    now = utc_now()
+    start = now + timedelta(seconds=30)
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(Market("m2", "btc-updown-15m-sonra", "btc", HORIZON_S, start,
+                          start + timedelta(seconds=HORIZON_S), TWAP_S,
+                          "tok_up2", "tok_down2", TWAP_S, "chainlink"))
+    for i in range(120):
+        ts = now - timedelta(seconds=120 - i)
+        a.write_price(PriceTick(ts, "polymarket_rtds", "btcusdt",
+                                BASE * (1.0 + 1e-4) if i % 2 else BASE))
+    a.flush()
+    body = _get(TestClient(create_app(a)), market_id="m2", points=8).json()
+    a.close()
+    assert body["model_skipped"] == {"before_open": 8}
+    assert all(p["model_skipped"] == "before_open" for p in body["points"])

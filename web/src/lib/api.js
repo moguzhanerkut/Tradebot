@@ -114,3 +114,43 @@ export function useLiveHealth() {
 
   return { health, connected };
 }
+
+/**
+ * Bir endpoint'i BIR KEZ ceker; tekrari cagiran ister.
+ *
+ * Kalibrasyon icin: o sorgu butun arsivi tarar (her tamamlanmis marketi
+ * fiyatlar ve defterini okar) ve arsivi TOPLAYICI SURECI tutuyor. Saniyede
+ * bir yoklamak, panoyu gostermesi gereken verinin toplanmasina yuk bindirir.
+ * Sonuc da o kadanstan bagimsiz: yeni gozlem ancak bir market cozuldugunde
+ * ekleniyor, yani 15 dakikada bir.
+ */
+export function useRequest(path) {
+  const [nonce, setNonce] = useState(0);
+  const key = `${nonce}|${path ?? ""}`;
+  const [done, setDone] = useState({ key: null, path: null, data: null, error: null });
+
+  useEffect(() => {
+    if (!path) return undefined;
+    const ctl = new AbortController();
+    getJSON(path, ctl.signal)
+      .then((data) => setDone({ key, path, data, error: null }))
+      .catch((e) => {
+        if (e.name !== "AbortError") setDone({ key, path, data: null, error: e });
+      });
+    // Ucan istek iptal edilir: gec gelen cevap yeni yolun sonucunun
+    // uzerine yazmasin.
+    return () => ctl.abort();
+  }, [key, path]);
+
+  // Yol DEGISTIYSE onceki yolun sonucu ekranda birakilmaz - baska bir
+  // konvansiyonun olcumu, secilenin olcumu sanilirdi. Ayni yol yeniden
+  // olculurken ise eski sonuc duruyor ve yaninda "olculuyor" yaziyor:
+  // bos bir kutu "sonuc yok" diye okunurdu.
+  const fresh = done.path === path ? done : { data: null, error: null };
+  return {
+    data: fresh.data,
+    error: fresh.error,
+    loading: Boolean(path) && done.key !== key,
+    reload: () => setNonce((n) => n + 1),
+  };
+}

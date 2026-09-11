@@ -1,0 +1,62 @@
+/**
+ * Atlama sebeplerinin insan karsiliklari.
+ *
+ * HER SEBEP AYRI SATIR. Sunucu sebepleri ayri ayri sayiyor; arayuz onlari
+ * "veri yok" diye tek satirda toplasaydi ayrim tam da okunacagi yerde
+ * kaybolurdu - "aralik acilmadi" (beklenen, gecici) ile "sigma sifir"
+ * (donmus feed, mudahale ister) ayni cumleye duserdi.
+ *
+ * Anahtarlar sunucunun etiketleridir: `pricing/fair_value.py::_skip` ve
+ * `research/calibration.py::ExcludeReason` / `FilterReason`.
+ */
+const TEXT = {
+  // --- fiyatlama (model tarafi)
+  before_open: "aralık açılmadı — strike henüz oluşmadı",
+  bad_window: "TWAP penceresi arşivde yok ya da bozuk",
+  no_ticks: "bu aralıkta hiç fiyat tick'i yok",
+  no_strike: "açılış fiyatı okunamadı",
+  bad_strike: "açılış fiyatı geçersiz",
+  no_spot: "anlık fiyat yok",
+  stale_spot: "anlık fiyat bayat — feed durmuş",
+  bad_spot_price: "anlık fiyat geçersiz",
+  vol_unavailable: "volatilite tahmin edilemedi",
+  bad_sigma: "volatilite geçersiz",
+  zero_sigma: "volatilite sıfır — donmuş feed kesin fiyat üretirdi",
+  sparse_window: "kapanış penceresi seyrek örneklendi",
+  no_observed_ticks: "kapanış penceresi açık ama içinde tek gözlem yok",
+  bad_observed_price: "kapanış penceresinde geçersiz fiyat",
+  symbol_mismatch: "tick'ler başka bir varlığa ait",
+  mixed_symbols: "tick'ler karışık sembollerden geldi",
+  unknown_symbol: "bu varlık için sembol tanımlı değil",
+  vol_model_unmarked: "vol modeli düzensiz tick beyanı taşımıyor",
+  no_fair_value: "atlandı — sebep okunamadı",
+
+  // --- defter (piyasa tarafi)
+  no_book: "bu token için hiç defter satırı yok",
+  stale_book: "defter bayat — akış durmuş",
+  one_sided_book: "defterin tek tarafı dolu — orta fiyat yok",
+  bad_book_price: "defter fiyatı 0-1 dışında ya da çapraz",
+
+  // --- kalibrasyon: gozleme donusmeyen marketler
+  duplicate_market_id: "aynı market_id iki satırda",
+  no_resolution: "sonuç henüz arşivde yok",
+  bad_outcome: "sonuç \"Up\"/\"Down\" dışında",
+
+  // --- kalibrasyon: aday bile olmayan satirlar (eksik veri DEGIL)
+  not_ended: "aralık henüz bitmedi",
+  wrong_horizon: "bu ölçümün ufku dışında",
+};
+
+/** Etiketin insan karsiligi; taninmayan etiket OLDUGU GIBI gosterilir. */
+export const reasonText = (key) => TEXT[key] ?? key;
+
+/**
+ * `{sebep: sayi}` sozlugunu cok-az sirali listeye cevirir.
+ * Bos sozluk bos liste doner - "atlanan yok" ile "sayilmadi" ayri seyler
+ * ve ikisini cagiran ayirir.
+ */
+export function reasonRows(counts) {
+  return Object.entries(counts ?? {})
+    .map(([key, count]) => ({ key, count, text: reasonText(key) }))
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+}

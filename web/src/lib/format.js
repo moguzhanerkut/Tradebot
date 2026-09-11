@@ -43,3 +43,26 @@ export const size2 = (s) => (isNum(s) ? s.toFixed(2) : "—");
 
 export const usd = (p) =>
   isNum(p) ? p.toLocaleString("tr-TR", { maximumFractionDigits: 2 }) : "—";
+
+const PCT = new Intl.NumberFormat("tr-TR", {
+  style: "percent",
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
+/** Olasilik: 0.528 -> "%52,8". Olculmemisse "—". */
+export const pct = (p) => (isNum(p) ? PCT.format(p) : "—");
+
+/**
+ * Iki olasilik arasindaki fark PUAN cinsinden, isaretiyle: 0.038 -> "+3,8".
+ * Yuzde ile puan bilerek ayri bicimleniyor: "%3,8 fark" ile "3,8 puan fark"
+ * ayni sey degil ve panoda ikisi yan yana duruyor.
+ */
+export const points = (d) =>
+  isNum(d)
+    ? `${d >= 0 ? "+" : "−"}${Math.abs(d * 100).toFixed(1).replace(".", ",")}`
+    : "—";
+
+/** Saniye: 1.25 -> "1,2 sn". */
+export const secs = (s) =>
+  isNum(s) ? `${s.toFixed(1).replace(".", ",")} sn` : "—";

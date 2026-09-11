@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import Boundary from "./components/Boundary";
+import Calibration from "./components/Calibration";
+import FairValue from "./components/FairValue";
 import MarketList from "./components/MarketList";
 import OrderBook from "./components/OrderBook";
 import PriceChart from "./components/PriceChart";
@@ -133,6 +135,10 @@ export default function App() {
   const { data: markets } = usePoll("/api/markets", MARKETS_MS, []);
   const [slug, setSlug] = useState(null);
   const [side, setSide] = useState("up");
+  // Strike konvansiyonu SAYFA duzeyinde tutulur: fair value grafigi ile
+  // kalibrasyon olcumu AYNI okumayi gostermeli, yoksa biri "TWAP acilista"
+  // digeri "spot acilista" cizer ve ikisi ayni modelin iki yuzu sanilir.
+  const [convention, setConvention] = useState("twap_at_open");
 
   const rows = useMemo(() => markets ?? [], [markets]);
 
@@ -308,6 +314,12 @@ export default function App() {
                   </Region>
 
                   <div className="min-w-0">
+                    <FairValue
+                      market={market}
+                      convention={convention}
+                      onConvention={setConvention}
+                    />
+
                     <Region
                       title={`${market.asset.toUpperCase()} fiyatı`}
                       aside={
@@ -335,6 +347,15 @@ export default function App() {
             )}
           </main>
         </div>
+      )}
+
+      {/* Kalibrasyon MARKETE bagli degil: butun tamamlanmis marketlerin
+          uzerinde olculur, bu yuzden detay bolgesinin disinda ve tam
+          genislikte durur. */}
+      {!empty && (
+        <Boundary>
+          <Calibration convention={convention} />
+        </Boundary>
       )}
 
       <footer className="border-t border-rule px-4 py-4 text-micro leading-relaxed text-faint">
