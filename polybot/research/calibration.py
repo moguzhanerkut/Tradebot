@@ -182,6 +182,16 @@ class ExcludeReason(StrEnum):
     # Bkz. `_book_top`.
     ONE_SIDED_BOOK = "one_sided_book"
     BAD_BOOK_PRICE = "bad_book_price"        # 0-1 disi ya da capraz defter
+    # Marketin varliginin RTDS'te karsiligi YOK (`rtds.symbols_for` bos
+    # liste dondurur). BU BIR YAPILANDIRMA HATASIDIR, bir besleme
+    # kesintisi DEGIL - ve ikisi ayni sayacta duramaz.
+    #
+    # OLCULEN KUSUR: bu market sessizce `no_ticks` sayiliyordu. "Akis
+    # sustu" ile "bu varligin sembolu hic yok" tek sebebe cokuyordu ve
+    # denetim araci, pencerenin TAMAMINI bosluk olcup marketi "feed
+    # boslugu ile ACIKLANDI" sayiyordu: besleme KUSURSUZ akarken tavan
+    # iddiasi oldugundan IYI gorunuyordu.
+    SYMBOL_UNMAPPED = "sembol_eslenmemis"
 
 
 # `_fair_value_reason` icin; bkz. oradaki cakisma korumasi.
@@ -798,7 +808,15 @@ def observations_for(
         for market in data.markets:
             at = data.decisions[market.market_id]
             symbols = symbols_for([market.asset])
-            ticks = data.ticks.get(symbols[0], ()) if symbols else ()
+            if not symbols:
+                # SEBEP ADIYLA SAYILIR. Bos tick listesiyle fiyatlamaya
+                # devam etmek marketi `no_ticks` kovasina atardi - yani
+                # bir YAPILANDIRMA hatasi, bir besleme KESINTISI gibi
+                # sayilirdi ve denetim araci onu "feed boslugu ile
+                # aciklandi" diye yazardi.
+                _count(excluded, str(ExcludeReason.SYMBOL_UNMAPPED))
+                continue
+            ticks = data.ticks.get(symbols[0], ())
             window_s = float(market.twap_window_s or 0)
             lo = min(market.range_start - timedelta(seconds=window_s),
                      at - timedelta(seconds=config.vol_lookback_s))

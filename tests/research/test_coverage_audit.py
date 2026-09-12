@@ -23,14 +23,17 @@ from polybot.research.coverage_audit import (
     REASON_WINDOWS,
     UNMEASURABLE_NO_TWAP_WINDOW,
     UNMEASURABLE_NO_WINDOW,
+    UNMEASURABLE_SYMBOL_UNMAPPED,
     UNMEASURABLE_UNMAPPED,
     UNMEASURABLE_WINDOW_NOT_OPEN,
     VERDICT_EXPLAINED,
+    VERDICT_MISCONFIGURED,
     VERDICT_NO_GAP,
     VERDICT_OFF_FEED,
     VERDICT_UNMEASURABLE,
     WINDOW_NONE,
     WINDOW_SETTLEMENT,
+    WINDOW_SPAN,
     WINDOW_SPOT,
     WINDOW_STRIKE,
     WINDOW_UNMAPPED,
@@ -381,3 +384,57 @@ def test_a_spot_reason_is_measured_in_the_window_the_SPOT_reads(tmp_path):
     assert dropped[0].window == WINDOW_SPOT
     assert dropped[0].max_gap_s >= FEED_GAP_S
     assert dropped[0].explained is True
+# ---- "sembolu HIC YOK" ile "besleme SUSTU" ayni olcu DEGILDIR ----------
+
+def test_an_asset_with_no_rtds_symbol_is_NOT_counted_as_a_feed_gap(tmp_path):
+    """OLCULEN KUSUR: `rtds.symbols_for` tanimadigi varlik icin BOS LISTE
+    dondurur. O market `no_ticks` ile duser -> (fiyat_feed, tum_okuma) ->
+    `_max_gap_s((), lo, hi)` pencerenin TAMAMINI bosluk sayar -> esik
+    asilir -> "feed boslugu ile ACIKLANDI".
+
+    Yani besleme KUSURSUZ akarken, RTDS karsiligi olmayan bir varligin
+    (ornegin `ada`) butun marketleri aciklanmis sayilir, `main()` sifirla
+    doner ve TAVAN IDDIASI OLDUGUNDAN IYI GORUNUR - aracin var olus
+    amacinin TERSI. `_reason_for` ve `observations_for` ayni bosluga
+    sahip oldugu icin `mismatch` de ateslemez: IKI SAYIM HEMFIKIR
+    BICIMDE YANLISTIR.
+
+    Bu bir YAPILANDIRMA HATASIDIR ve sessizce "aciklandi" sayilamaz.
+    """
+    archive = build_archive(tmp_path, _plans(4))
+    market_id = market_for(1).market_id
+    archive.query(
+        f"UPDATE markets SET asset = 'ada' WHERE market_id = '{market_id}'")
+    try:
+        audit = audit_coverage(archive, _config(4))
+    finally:
+        archive.close()
+
+    row = next(d for d in audit.dropped if d.market_id == market_id)
+    # OLCUM YAPILMAZ: olculemeyen bir sey "sifir bosluk" ya da "kocaman
+    # bosluk" diye SAYILMAZ.
+    assert row.max_gap_s is None
+    assert row.observations is None
+    assert row.unmeasurable == UNMEASURABLE_SYMBOL_UNMAPPED
+    assert row.verdict == VERDICT_MISCONFIGURED
+    assert not row.explained
+    text = audit.describe()
+    assert UNMEASURABLE_SYMBOL_UNMAPPED in text
+    assert "YAPILANDIRMA" in text
+    # Ve iddia bu marketle GUCLENMEZ: aciklanamayan sayilir, CLI sifir
+    # disi doner.
+    assert audit.unexplained >= 1
+
+
+def test_the_symbol_gap_verdict_is_its_own_name_not_folded_into_others():
+    """`sembol_eslenmemis`, "pencere acilmamis" ile ayni sayacta
+    durursa yapilandirma hatasi OLAGAN bir hal gibi okunur."""
+    assert UNMEASURABLE_SYMBOL_UNMAPPED not in (
+        UNMEASURABLE_UNMAPPED, UNMEASURABLE_NO_WINDOW,
+        UNMEASURABLE_NO_TWAP_WINDOW, UNMEASURABLE_WINDOW_NOT_OPEN)
+    assert VERDICT_MISCONFIGURED not in (
+        VERDICT_EXPLAINED, VERDICT_NO_GAP, VERDICT_OFF_FEED,
+        VERDICT_UNMEASURABLE)
+    assert verdict_for(
+        FAMILY_PRICE, WINDOW_SPAN, None,
+        unmeasurable=UNMEASURABLE_SYMBOL_UNMAPPED) == VERDICT_MISCONFIGURED

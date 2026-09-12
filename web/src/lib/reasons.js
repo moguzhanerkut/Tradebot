@@ -28,6 +28,9 @@ const TEXT = {
   symbol_mismatch: "tick'ler başka bir varlığa ait",
   mixed_symbols: "tick'ler karışık sembollerden geldi",
   unknown_symbol: "bu varlık için sembol tanımlı değil",
+  // "Akış sustu" DEĞİL: bu varlığın RTDS karşılığı hiç yok. İkisi tek
+  // satıra çökerse bir yapılandırma hatası, geçici bir kesinti gibi okunur.
+  sembol_eslenmemis: "bu varlığın RTDS sembolü yok — yapılandırma hatası",
   vol_model_unmarked: "vol modeli düzensiz tick beyanı taşımıyor",
   no_fair_value: "atlandı — sebep okunamadı",
 

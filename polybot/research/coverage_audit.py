@@ -135,6 +135,12 @@ WINDOW_SETTLEMENT = "kapanis"   # [range_end - W, min(karar, range_end)]
 WINDOW_SPAN = "tum_okuma"       # fiyatlamanin okudugu ARALIGIN TAMAMI
 WINDOW_BOOK = "defter_karar"    # [karar - max_book_staleness_s, karar]
 WINDOW_NONE = "yok"             # bir akis araligina BAGLI DEGIL
+# ...ve "bu varligin RTDS sembolu YOK". `yok` ile ayni sey DEGIL:
+# birincisi bir SECIMDIR (bu sebep bir sessizlikten gelmiyor), bu ise bir
+# YAPILANDIRMA HATASIDIR. Ayri durmak zorundalar, cunku olculecek aralik
+# ikisinde de yoktur ama YAPILACAK IS bambaskadir: biri hicbir sey,
+# oteki `config.assets`i duzeltmek.
+WINDOW_SYMBOL_UNMAPPED = "sembol_yok"
 # ...ve "tabloda HIC YOK". `yok` ile ayni sey DEGIL: birincisi bir
 # SECIMDIR (bu sebep bir sessizlikten gelmiyor), ikincisi bir
 # EKSIKLIKTIR (kimse secmemis). Tek etikete cokerlerse yeni bir sebep
@@ -150,6 +156,7 @@ _WINDOW_FEEDS = MappingProxyType({
     WINDOW_SPAN: FEED_SPOT,
     WINDOW_BOOK: FEED_BOOK,
     WINDOW_NONE: FEED_NONE,
+    WINDOW_SYMBOL_UNMAPPED: FEED_NONE,
     WINDOW_UNMAPPED: FEED_NONE,
 })
 
@@ -194,6 +201,11 @@ REASON_WINDOWS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "mixed_symbols": (FAMILY_PRICE, WINDOW_NONE),
     "symbol_mismatch": (FAMILY_PRICE, WINDOW_NONE),
     "unknown_symbol": (FAMILY_PRICE, WINDOW_NONE),
+    # Varligin RTDS karsiligi YOK: olculecek bir spot akisi da yok.
+    # OLCUM YAPILMAZ ve hukum "aciklandi" OLAMAZ - bkz.
+    # `WINDOW_SYMBOL_UNMAPPED`.
+    str(ExcludeReason.SYMBOL_UNMAPPED): (FAMILY_PRICE,
+                                         WINDOW_SYMBOL_UNMAPPED),
     # Defter akisi kendi araliginda olculur (`_book_top` bayatlik esigi).
     str(ExcludeReason.NO_BOOK): (FAMILY_BOOK, WINDOW_BOOK),
     str(ExcludeReason.STALE_BOOK): (FAMILY_BOOK, WINDOW_BOOK),
@@ -267,6 +279,16 @@ UNMEASURABLE_UNMAPPED = "sebep_eslenmemis"
 UNMEASURABLE_NO_WINDOW = "sebep_bir_araliga_bagli_degil"
 UNMEASURABLE_NO_TWAP_WINDOW = "twap_penceresi_bilinmiyor"
 UNMEASURABLE_WINDOW_NOT_OPEN = "pencere_acilmamis"
+# DORDUNCU AD: varligin RTDS sembolu yok. Bu bir YAPILANDIRMA
+# HATASIDIR ve otekilerle ayni satiri basamaz.
+#
+# OLCULEN KUSUR: `rtds.symbols_for` tanimadigi varlik icin BOS LISTE
+# dondurur; market `no_ticks` ile duser, `(fiyat_feed, tum_okuma)`
+# eslenir ve `_max_gap_s((), lo, hi)` pencerenin TAMAMINI bosluk sayar.
+# Sonuc: besleme KUSURSUZ akarken o varligin butun marketleri "feed
+# boslugu ile ACIKLANDI" sayilir, `main()` sifirla doner ve tavan
+# iddiasi oldugundan IYI gorunur - aracin var olus amacinin TERSI.
+UNMEASURABLE_SYMBOL_UNMAPPED = "sembol_eslenmemis"
 
 
 def window_bounds(
@@ -289,6 +311,8 @@ def window_bounds(
     """
     if window == WINDOW_UNMAPPED:
         return UNMEASURABLE_UNMAPPED
+    if window == WINDOW_SYMBOL_UNMAPPED:
+        return UNMEASURABLE_SYMBOL_UNMAPPED
     if window == WINDOW_NONE:
         return UNMEASURABLE_NO_WINDOW
     if window == WINDOW_VOL:
@@ -320,11 +344,16 @@ VERDICT_EXPLAINED = "aciklandi"
 VERDICT_OFF_FEED = "kesinti_disi"      # sebep bir kesintiden gelmiyor
 VERDICT_NO_GAP = "bosluksuz"           # olculdu, bosluk yok
 VERDICT_UNMEASURABLE = "olculemedi"    # olculebilir aralik yok
+# ...ve BIR YAPILANDIRMA HATASI. "Olculemedi" ile ayni sayacta
+# duramaz: birincisinde yapilacak is YOKTUR (pencere acilmamis),
+# burada bir INSAN `config.assets`i duzeltmek zorundadir. Tek sayaca
+# cokselerdi, sessizce bozuk bir yapilandirma "olagan" gorunurdu.
+VERDICT_MISCONFIGURED = "yapilandirma_hatasi"
 
 
 def verdict_for(
     family: str, window: str, max_gap_s: float | None,
-    threshold: float = FEED_GAP_S,
+    threshold: float = FEED_GAP_S, *, unmeasurable: str | None = None,
 ) -> str:
     """Bu dusus, sebebin KENDI araligindaki bir boslukla aciklaniyor mu?
 
@@ -333,6 +362,13 @@ def verdict_for(
     ailesinin TAMAMINI karar penceresiyle sinayordu. Ikisi de ayni
     kusurdu: tek bir olcum iki ayri soruya cevap veriyordu.
     """
+    if (window == WINDOW_SYMBOL_UNMAPPED
+            or unmeasurable == UNMEASURABLE_SYMBOL_UNMAPPED):
+        # OLCUM YAPILMADI VE YAPILAMAZ: olculecek bir spot akisi yok.
+        # Bir boslugun BUYUKLUGU burada hicbir sey soylemez - bos bir
+        # tick listesinde pencerenin TAMAMI "bosluk" cikar ve iddia
+        # kendi kendini dogrularrdi.
+        return VERDICT_MISCONFIGURED
     if window == WINDOW_UNMAPPED:
         # ESLENMEMIS SEBEP "kesinti disi" DEGILDIR. Kimse bu sebebin
         # hangi araliga bagli oldugunu secmedi, yani ailesi de bir
@@ -413,6 +449,8 @@ class CoverageAudit:
     gate_counts: Mapping[str, int]
     mismatch: Mapping[str, tuple[int, int]]
     feed_gap_s: float
+    # RTDS sembolu bulunamayan varliklarin ADLARI (bos ise yok).
+    unmapped_assets: tuple[str, ...] = ()
 
     @property
     def explained(self) -> int:
@@ -429,6 +467,10 @@ class CoverageAudit:
     @property
     def unexplained_unmeasurable(self) -> int:
         return self.by_verdict.get(VERDICT_UNMEASURABLE, 0)
+
+    @property
+    def misconfigured(self) -> int:
+        return self.by_verdict.get(VERDICT_MISCONFIGURED, 0)
 
     @property
     def unexplained(self) -> int:
@@ -493,6 +535,16 @@ class CoverageAudit:
                 f"{self.feed_gap_s:g}s'lik bir bosluk BULUNMADI. Iddia tam "
                 f"bu marketlerde TUTMUYOR: sebep akisin sessizliginde degil "
                 f"baska yerde.")
+        if self.misconfigured:
+            assets = ", ".join(self.unmapped_assets) or "adi okunamadi"
+            lines.append(
+                f"DIKKAT - YAPILANDIRMA HATASI: {self.misconfigured} market, "
+                f"RTDS karsiligi OLMAYAN bir varliktan geliyor ({assets}). "
+                f"Bu marketlerde spot akisi OLCULMEDI - olculemez de: "
+                f"sembol yok. Besleme kusursuz aksa bile bu marketler "
+                f"aciklanamaz ve tavan iddiasina KATILMAZ. Yapilacak is "
+                f"`config.assets`i (ya da `rtds.RTDS_SYMBOLS`i) "
+                f"duzeltmektir; bir bosluk beklemek DEGIL.")
         if self.unexplained_unmeasurable:
             lines.append(
                 f"DIKKAT - {self.unexplained_unmeasurable} market bir "
@@ -575,6 +627,9 @@ def audit_coverage(
     vol_model = EwmaVolModel(halflife_s=candidate.vol_halflife_s)
     dropped: list[DroppedMarket] = []
     by_reason: dict[str, int] = {}
+    # RTDS karsiligi olmayan varliklar ADIYLA raporlanir: "kac market"
+    # bir yapilandirma hatasini duzeltmeye yetmez, HANGI VARLIK yeter.
+    unmapped_assets: set[str] = set()
     completed = 0
     try:
         for row in rows:
@@ -612,15 +667,29 @@ def audit_coverage(
             unmeasurable: str | None = None
             if isinstance(bounds, str):
                 unmeasurable = bounds
+                if bounds == UNMEASURABLE_SYMBOL_UNMAPPED:
+                    unmapped_assets.add(str(asset))
             else:
                 lo, hi = bounds
                 if feed == FEED_BOOK:
                     count, gap = _book_gap_s(archive, row[7], lo, hi)
                 else:
                     symbols = symbols_for([asset])
-                    ticks = data.ticks.get(symbols[0], ()) if symbols else ()
-                    count, gap = _max_gap_s(ticks, lo, hi)
-            verdict = verdict_for(family, window, gap)
+                    if not symbols:
+                        # IKINCI SAVUNMA HATTI. Sebep eslemesi bu
+                        # marketleri zaten `WINDOW_SYMBOL_UNMAPPED`e
+                        # gonderiyor; buraya bir gun baska bir yoldan
+                        # duserlerse yine OLCUM YAPILMAZ. Bos bir tick
+                        # listesinde `_max_gap_s` pencerenin TAMAMINI
+                        # bosluk sayar ve dususu "aciklanmis" gosterir -
+                        # yani arac, sinamasi gereken iddiayi dogrular.
+                        unmeasurable = UNMEASURABLE_SYMBOL_UNMAPPED
+                        unmapped_assets.add(str(asset))
+                    else:
+                        ticks = data.ticks.get(symbols[0], ())
+                        count, gap = _max_gap_s(ticks, lo, hi)
+            verdict = verdict_for(family, window, gap,
+                                  unmeasurable=unmeasurable)
             by_reason[reason] = by_reason.get(reason, 0) + 1
             dropped.append(DroppedMarket(
                 market_id=market_id, slug=slug, decided_at=decided,
@@ -658,6 +727,7 @@ def audit_coverage(
         gate_counts=MappingProxyType(gate_counts),
         mismatch=MappingProxyType(mismatch),
         feed_gap_s=FEED_GAP_S,
+        unmapped_assets=tuple(sorted(unmapped_assets)),
     )
 
 
@@ -694,7 +764,13 @@ def _reason_for(
         return str(reason) if reason is not None else "bilinmeyen_defter"
 
     symbols = symbols_for([market.asset])
-    ticks = data.ticks.get(symbols[0], ()) if symbols else ()
+    if not symbols:
+        # KAPIYLA AYNI SIRADA VE AYNI ADLA (bkz.
+        # `calibration.observations_for`). Ikisi ayrisirsa `mismatch`
+        # ateslerdi - ama asil kusur, ikisinin HEMFIKIR BICIMDE YANLIS
+        # olmasiydi: her iki uc da bunu `no_ticks` sayiyordu.
+        return str(ExcludeReason.SYMBOL_UNMAPPED)
+    ticks = data.ticks.get(symbols[0], ())
     window_s = float(market.twap_window_s or 0)
     lo = min(market.range_start - timedelta(seconds=window_s),
              at - timedelta(seconds=config.vol_lookback_s))
