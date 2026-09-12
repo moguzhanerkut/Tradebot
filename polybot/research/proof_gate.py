@@ -139,6 +139,13 @@ MIN_PNL_T_STAT = 2.0
 # goruntusu en fazla bir periyot + jitter kadar eski olabilir. Bunun
 # ustu, "o anin defteri" degil "o pencerede bulunabilen en yeni defter"
 # demektir.
+#
+# BU BAGI BIR TEST ZORLUYOR, YORUM DEGIL: 2,0 = iki periyot / 1 Hz. Bir
+# denetim sabiti 2,0'dan 20,0'a tasidi ve butun kova testleri gecti -
+# yani "tazelik" tanimi bir defter periyodundan yirmi periyoda
+# tasinabiliyordu ve tek bag buradaki yorumdu. Bkz.
+# tests/research/test_proof_gate.py,
+# `test_the_fresh_bucket_boundary_is_derived_from_the_sampling_cadence`.
 FRESH_BOOK_AGE_S = 2.0
 
 # Kovalar arasindaki piyasa Brier farki bunu asarsa rapor ACIKCA

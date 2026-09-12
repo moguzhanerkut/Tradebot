@@ -623,8 +623,17 @@ def test_market_brier_is_split_by_the_source_of_the_quote():
     assert buckets["tek_tarafli_taze"].market_brier == pytest.approx(0.0001)
 
 
-def test_the_fresh_bucket_boundary_is_the_book_sampling_cadence():
-    """Sinir defter ornekleme kadansindan gelir; kova sinirinda taze sayilir."""
+def test_the_fresh_bucket_boundary_is_inclusive():
+    """Sinirin KENDISI taze sayilir; bir hucre otesi bayat.
+
+    ADI ARTIK ZORLADIGI SEYI SOYLUYOR. Onceki adi ("... is the book
+    sampling cadence") sinirin `book_sample_hz`ten turedigini IDDIA
+    ediyordu ama yalnizca `FRESH_BOOK_AGE_S` ile `FRESH_BOOK_AGE_S+0.01`
+    karsilastiriyordu: denetim sabiti 2,0'dan 20,0'a tasidi ve bu test
+    gecmeye devam etti. Kadans baginin kendisini
+    `test_the_fresh_bucket_boundary_is_derived_from_the_sampling_cadence`
+    zorluyor.
+    """
     obs = (_bucketed(1, sides="two_sided", age_s=FRESH_BOOK_AGE_S,
                      market_prob=0.9)
            + _bucketed(1, sides="two_sided", age_s=FRESH_BOOK_AGE_S + 0.01,
@@ -737,3 +746,19 @@ def test_a_run_with_only_stale_quotes_says_so_loudly(tmp_path):
     assert "n=0" in text
     assert "TEK KOVA" in text
     assert "cift_tarafli_taze" in text
+
+
+def test_the_fresh_bucket_boundary_is_derived_from_the_sampling_cadence():
+    """Sinir bir YORUMLA degil bir SAYIYLA defter kadansina bagli olmali.
+
+    Denetim olctu: `FRESH_BOOK_AGE_S` 2,0'dan 20,0'a cikarildiginda
+    butun kova testleri geciyordu - yani "tazelik" tanimi bir defter
+    periyodundan YIRMI periyoda tasinabiliyor ve hicbir sey kipirdamiyor.
+    `book_sample_hz` ile tek bag `proof_gate.py`'de bir yorumdu.
+
+    Iki periyot: karar aninin kendi goruntusu en fazla bir periyot +
+    jitter kadar eski olabilir.
+    """
+    from polybot.core.config import Config
+
+    assert FRESH_BOOK_AGE_S == pytest.approx(2.0 / Config().book_sample_hz)
