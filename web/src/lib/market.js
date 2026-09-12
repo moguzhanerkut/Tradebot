@@ -58,3 +58,26 @@ export function pickDefault(markets, nowMs) {
   }
   return rows.reduce((a, b) => (ms(a.range_end) >= ms(b.range_end) ? a : b));
 }
+
+/**
+ * Marketin TWAP penceresinin KAYNAGI - UC hal, uc ayri gercek.
+ *
+ *   MEASURED -> market kendi penceresini yayinladi (`twap_lookback_s` dolu)
+ *   ASSUMED  -> yayinlamadi, sabit ufuk tablosuna dusuldu (alan null)
+ *   UNKNOWN  -> alan yanitta HIC yok (eski sunucu) - "olculmus" DEGIL
+ *
+ * Ucuncusu ikincisiyle birlestirilemez: "kaynak bilinmiyor" ile "varsayim"
+ * ayri gerceklerdir ve varsayim yanlissa fiyatin TAMAMI yanlistir.
+ *
+ * TEK KOPYA. Ayrim once uc yerde ayri ayri yaziliydi (App, MarketList, ve
+ * hicbiri `/api/fairvalue` yanitina bakmiyordu); uc kopyadan biri
+ * degistiginde otekiler sessizce eski kurala gore cizerdi.
+ */
+export const WINDOW_MEASURED = "measured";
+export const WINDOW_ASSUMED = "assumed";
+export const WINDOW_UNKNOWN = "unknown";
+
+export function twapWindowSource(market) {
+  if (!market || !("twap_lookback_s" in market)) return WINDOW_UNKNOWN;
+  return market.twap_lookback_s == null ? WINDOW_ASSUMED : WINDOW_MEASURED;
+}

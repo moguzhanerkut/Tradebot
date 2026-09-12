@@ -13,7 +13,17 @@ import {
   rtdsConnectCell, rtdsRestartCell, spotCell, twapWindowCell, versionCell,
 } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
-import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
+import {
+  ENDED,
+  LIVE,
+  PENDING,
+  WINDOW_ASSUMED,
+  WINDOW_UNKNOWN,
+  marketState,
+  pickDefault,
+  secondsTo,
+  twapWindowSource,
+} from "./lib/market";
 
 // Toplayici defteri saniyede bir orneklier; daha sik cekmek yeni satir getirmez.
 const BOOK_MS = 1000;
@@ -144,18 +154,17 @@ function FeedStrip({ collector }) {
 /**
  * Marketin TWAP penceresinin KAYNAGI: UC hal, uc ayri cumle.
  *
- *   sayi  -> market kendi penceresini yayinladi (OLCULMUS)
- *   null  -> yayinlamadi, sabit ufuk tablosuna dusuldu (VARSAYIM)
- *   yok   -> alan yanitta HIC yok (eski sunucu) - "olculmus" DEGIL
- *
- * Ucuncusu ikincisiyle birlestirilemez: "kaynak bilinmiyor" ile
- * "varsayim" ayri gercekler.
+ * Ayrimin KENDISI `lib/market.js`te ve SINANIYOR (`twapWindowSource`);
+ * burada yalnizca cumleye cevriliyor. Uc yuzey ayni ayrimi kendi
+ * icinde yeniden yazsaydi biri degistiginde otekiler sessizce eski
+ * kurala gore cizerdi.
  */
 function twapNote(market) {
-  if (!("twap_lookback_s" in market)) {
+  const source = twapWindowSource(market);
+  if (source === WINDOW_UNKNOWN) {
     return <span className="text-faint"> · penceresinin kaynağı bilinmiyor</span>;
   }
-  if (market.twap_lookback_s == null) {
+  if (source === WINDOW_ASSUMED) {
     return (
       <span className="text-warn">
         {" "}· bu pencere VARSAYIM: market kendi TWAP penceresini

@@ -28,6 +28,11 @@ from polybot.feed import gamma
 from polybot.feed.clob_ws import OrderBook
 from polybot.feed.rtds import symbols_for
 from polybot.store.writer import Archive
+from tests.dashboard_sources import (
+    JS_REGEX_PRECEDING as _JS_REGEX_PRECEDING,
+    dashboard_sources as _dashboard_sources,
+    strip_js_comments as _strip_js_comments,
+)
 
 FIX = Path(__file__).parent / "fixtures" / "clob_capture.json"
 _CAPTURE = json.loads(FIX.read_text(encoding="utf-8"))
@@ -1930,124 +1935,6 @@ _UNREAD_BY_DESIGN = {
         "Ayni gerekce: baglanti bozukken kesif atlanir, market listesi "
         "yenilenmez ve baslik zaten 'veri durdu' / 'baglanti yok' der.",
 }
-
-
-# Regex literalinin BASLAYABILECEGI konumlar: bir operandin
-# beklendigi yerler. `a / b` bolme, `(/ab/)` regex - ayirt edilmezse
-# regex icindeki bir tirnak, tarayicinin dize durumunu bozar.
-#
-# `<` VE `>` BILEREK YOK - OLCULEN KUSUR. Ikisi de listedeyken bir JSX
-# kapanis etiketi (`</div>`) tarayiciyi regex kipine sokuyordu ve kip
-# bir sonraki `/` ya da satir sonuna kadar suruyordu; o araligin
-# yorumlari AYIKLANMIYORDU (bkz.
-# `test_a_comment_after_a_JSX_CLOSING_TAG_is_still_stripped`). Tarama 11
-# `.jsx` dosyasi okuyor, yani delik tam da bu ayiklayicinin kapattigi
-# kusuru geri aciyordu.
-#
-# KAYBEDILEN sey `a < /re/.test(b)` gibi bir yazim - JS'de gecerli ama
-# bu kod tabaninda YOK (tarandi: kaynaktaki tek regex literali
-# `api.js`teki `.replace(/^http/, "ws")` ve onun onunde `(` var). `=>`
-# ise AYRICA ele aliniyor (asagida): ok fonksiyonundan donen bir regex
-# yaygin bir yazimdir ve `>`nin listeden cikmasi onu bolme sanardi.
-_JS_REGEX_PRECEDING = set("([{,;:=!&|?+-*%~^")
-
-
-def _strip_js_comments(source: str) -> str:
-    """JS kaynagindan YORUMLARI ayiklar; DIZELERI BILEREK BIRAKIR.
-
-    NEDEN YORUMLAR: alan-kapsama taramasi ham metinde `k not in src`
-    bakiyordu, yani YORUMDAKI bir alan adi testi GECIRIYORDU. Bugun
-    `status_schema` ilk olarak `feed.js`teki YORUMLA esliyor (gercek
-    okuma asagida); o okuma silinse test YESIL kalirdi - yani test,
-    docstring'inin iddia ettigi seyi ZORLAMIYORDU.
-
-    NEDEN DIZELER DEGIL - VE BU BIR EKSIKLIK DEGIL, OLCULMUS BIR
-    GERCEK: pano alanlarin bir kismini DIZE ANAHTARIYLA okuyor
-    (`measured(collector, "status_schema")`). Dizeleri de ayiklamak
-    GERCEK okumalari gorunmez kilar ve test, okunan bir alani
-    "okunmuyor" diye yanlis suclardi. Dolayisiyla testin iddiasi
-    sudur ve bundan fazlasi DEGILDIR: her alan adi, YORUM OLMAYAN bir
-    yerde gecmeli. Bir dizede gecen ad hala "okundu" sayilir.
-
-    Sablon literalleri (`...`) butunuyle dize sayilir: icindeki
-    `${...}` parcalarina girilmez. Bu da ayni yonde muhafazakardir -
-    ad KALIR, yani test bir seyi yanlislikla "okunmuyor" diye
-    suclamaz.
-    """
-    out: list[str] = []
-    i, n = 0, len(source)
-    prev = ""                      # son ANLAMLI (bosluk disi) karakter
-    prev2 = ""                     # ondan ONCEKI anlamli karakter
-    while i < n:
-        c = source[i]
-        if c == "/" and i + 1 < n and source[i + 1] == "/":
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        if c == "/" and i + 1 < n and source[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
-                i += 1
-            i += 2
-            out.append(" ")
-            continue
-        if c in "\"'`":
-            quote = c
-            out.append(c)
-            i += 1
-            while i < n:
-                if source[i] == "\\":
-                    out.append(source[i:i + 2])
-                    i += 2
-                    continue
-                out.append(source[i])
-                i += 1
-                if source[i - 1] == quote:
-                    break
-            prev, prev2 = quote, prev
-            continue
-        # `=>` bir operand bekler, yani ardindan gelen `/` REGEXTIR.
-        # `>` tek basina listede degil (JSX kapanis etiketi), bu yuzden
-        # ok isareti IKI KARAKTERLE taniniyor.
-        arrow = prev == ">" and prev2 == "="
-        if c == "/" and (prev == "" or arrow
-                         or prev in _JS_REGEX_PRECEDING):
-            out.append(c)
-            i += 1
-            while i < n:
-                if source[i] == "\\":
-                    out.append(source[i:i + 2])
-                    i += 2
-                    continue
-                out.append(source[i])
-                i += 1
-                if source[i - 1] in ("/", "\n"):
-                    break
-            prev, prev2 = "/", prev
-            continue
-        out.append(c)
-        if not c.isspace():
-            prev, prev2 = c, prev
-        i += 1
-    return "".join(out)
-
-
-def _dashboard_sources(*, strip_comments: bool = True) -> str:
-    """Panonun KAYNAK dosyalari - TEST dosyalari HARIC, YORUMSUZ.
-
-    Test fixture'lari sayilsaydi bu test hicbir sey olcmezdi: onceki
-    durumda `feed.test.mjs` fixture'larinda `price_never_ticked: true`
-    geciyordu ve alan hicbir yerde OKUNMUYORDU; fixture, tuketildigi
-    IZLENIMINI yaratiyordu. Ayni gerekce YORUMLAR icin de gecerli -
-    bkz. `_strip_js_comments`.
-    """
-    root = Path(__file__).resolve().parents[1] / "web" / "src"
-    raw = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted(root.rglob("*"))
-        if path.suffix in (".js", ".jsx", ".mjs")
-        and not path.name.endswith(".test.mjs"))
-    return _strip_js_comments(raw) if strip_comments else raw
 
 
 def test_a_field_name_that_only_appears_in_a_comment_is_not_a_read():

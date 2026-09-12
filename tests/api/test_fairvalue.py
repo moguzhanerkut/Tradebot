@@ -28,6 +28,7 @@ from polybot.core.clock import utc_now
 from polybot.api.server import create_app
 from polybot.core.types import BookLevel, BookSnapshot, Market, PriceTick
 from polybot.store.writer import Archive
+from tests.dashboard_sources import dashboard_sources, surface_source
 from tests.research.synthetic import MarketPlan, build_archive
 
 # Gecmiste bir aralik: `range_end` duvar saatinden once, yani her kosumda
@@ -654,3 +655,98 @@ def test_the_assumed_twap_window_stays_null_at_the_fairvalue_endpoint(tmp_path):
         assert head["token_down"] == "tok_down"
     finally:
         a.close()
+
+
+# ------------------------------------------- YAYINLANAN ALAN, OKUNAN ALAN
+
+# `/api/fairvalue` yanitinda BILEREK okunmayan alanlar - ADIYLA ve
+# GEREKCESIYLE. Bos birakilamaz, curuyemez (bkz. testler).
+_FAIRVALUE_UNREAD_BY_DESIGN: dict[str, str] = {}
+
+
+def _published_field_names(payload) -> set[str]:
+    """Yanittaki alan ADLARI: ust duzey + `points` satirinin alanlari.
+
+    `market` blogu BILEREK DISARIDA - onun on alaninin hepsi
+    `/api/markets` satirindan zaten okunuyor, yani ad taramasi blok HIC
+    okunmasa da YESIL kalirdi. O blok icin yol taramasi var (bkz.
+    `test_the_fairvalue_surface_READS_the_market_block`).
+    """
+    names = {k for k in payload if k != "market"}
+    for row in payload.get("points", [])[:1]:
+        names |= set(row)
+    return names
+
+
+def test_every_published_fairvalue_field_is_read_by_a_surface(client):
+    """`/api/fairvalue` yanitina eklenen her alan ya OKUNACAK ya SILINECEK.
+
+    OLCULEN KUSUR: bu kural `feed_status` alanlari icin zorlanıyordu
+    (`test_every_published_feed_status_field_is_read_by_a_surface`) ama
+    API YANIT ALANLARI icin HIC YOKTU. `market` blogu tam bu yuzden uzun
+    sure sessizce yanlis kalabildi - ve kural kurulur kurulmaz UC alan
+    daha ayni durumda cikti: `vol_lookback_s`, `book_staleness_s` ve
+    `points[].book_sides`. Sonuncusu en gurultulusuydu: kendi yorumu
+    "alan olmasaydi 1.0'lik bir satis gercek bir emir gibi okunurdu"
+    diyor, ama pano onu OKUMUYORDU - yani ekranda tam olarak o oluyordu.
+
+    KAPSAM: YALNIZCA `/api/fairvalue`. `/api/health`, `/api/markets`,
+    `/api/prices`, `/api/books`, `/api/trades`, `/api/calibration` ve
+    `/ws/live` bu testin KAPSAMINDA DEGIL; oralarda bir alan okunmadan
+    yayinlanabilir ve bu test SUSAR. Kapsamini soylemeyen bir test,
+    kapsamadigi sey hakkinda yanlis guvence verir.
+    """
+    payload = _get(client).json()
+    assert payload.get("points"), "bu fixture en az bir nokta uretmeli"
+    src = dashboard_sources()
+    published = _published_field_names(payload)
+    unread = {k for k in published if k not in src} - set(
+        _FAIRVALUE_UNREAD_BY_DESIGN)
+    assert not unread, (
+        f"panoda okunmayan yayinlanmis alan(lar): {sorted(unread)}. Ya bir "
+        f"yuzeyde okuyun ya yayinlamayi birakin; kasitliysa "
+        f"`_FAIRVALUE_UNREAD_BY_DESIGN`a GEREKCESIYLE yazin.")
+    # Izin listesi de CURUMEZ.
+    stale = set(_FAIRVALUE_UNREAD_BY_DESIGN) - published
+    assert not stale, f"artik yayinlanmayan alanlar icin gerekce var: {sorted(stale)}"
+    assert all(len(r) > 40 for r in _FAIRVALUE_UNREAD_BY_DESIGN.values())
+
+
+def test_the_fairvalue_field_scan_really_strips_comments(client):
+    """Tarama YORUMSUZ kaynakta yapilir: bir alanin adi yalnizca bir
+    yorumda geciyorsa o alan OKUNMUYOR demektir. Ayiklamayan bir tarama
+    ustteki testi sessizce hicbir sey olcmez hale getirirdi."""
+    assert len(dashboard_sources()) < len(
+        dashboard_sources(strip_comments=False))
+
+
+def test_the_fairvalue_surface_READS_the_market_block(client):
+    """`/api/fairvalue`nun `market` blogunu bir YUZEY okumali.
+
+    AD TARAMASI BU SORUYU CEVAPLAYAMAZ ve bu OLCULDU: blogun on alaninin
+    hepsi (`market_id`, `slug`, `twap_lookback_s`, ...) `/api/markets`
+    satirindan zaten okunuyor, yani blok HIC okunmasa da ad taramasi
+    yesil kalir. Blogun aylarca sessizce yanlis kalabilmesinin sebebi tam
+    olarak buydu; bu yuzden burada YOL taranir.
+
+    Blogun yayinlanmasinin gerekcesi de budur: `/api/fairvalue`nun
+    dondurdugu fiyatlarin HANGI markete ait oldugunu soyleyen tek yer o
+    blok. Secili satir ile fiyatlanan market ayrisabilir (ucta
+    `duplicate_market_id` icin 409 dali bile var), ve ayrismayi yalnizca
+    bloga BAKAN bir yuzey gorebilir.
+    """
+    import re
+
+    payload = _get(client).json()
+    assert "market" in payload
+    src = surface_source("FairValue.jsx")
+    # TAM AD ARANIR, ON EK DEGIL - VE BU OLCULDU: duz
+    # `"data.market" in src` yazimi `data.market_skipped`e de uyuyor ve
+    # blok HIC okunmazken test YESIL kaliyordu. Yani testin ilk hali,
+    # olcmeye calistigi kusurun aynisini tasiyordu. Bu yuzden adin SONU
+    # ile birlikte toplanip TAM esitlik araniyor.
+    names = set(re.findall("data[?]?[.]market[A-Za-z0-9_]*", src))
+    assert {"data.market", "data?.market"} & names, (
+        f"`FairValue.jsx` `data.market` blogunu okumuyor (bulunan: "
+        f"{sorted(names)}). Blok okunmadan yayinlanmamali: okuyucusu "
+        f"olmayan bir yuzey sessizce yanlis kalir ve kimse gormez.")

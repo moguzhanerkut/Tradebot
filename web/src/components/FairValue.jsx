@@ -2,6 +2,11 @@ import FairValueChart from "./FairValueChart";
 import { usePoll } from "../lib/api";
 import { NOT_APPLICABLE, SKIPPED, coverageShape } from "../lib/coverage";
 import { clock, count, pct, points as pointsFmt, secs } from "../lib/format";
+import {
+  WINDOW_ASSUMED,
+  WINDOW_UNKNOWN,
+  twapWindowSource,
+} from "../lib/market";
 import { reasonRows, reasonText } from "../lib/reasons";
 
 // Model yeniden fiyatlaniyor, tick akmaya devam ediyor. 5 sn, fiyat
@@ -138,6 +143,17 @@ export default function FairValue({ market, convention, onConvention }) {
   const rows = data?.points ?? [];
   const last = rows.length ? rows[rows.length - 1] : null;
 
+  // FIYATLANAN MARKET, SECILEN SATIR DEGIL. `data.market` bu yanittaki
+  // fiyatlarin HANGI markete ait oldugunu soyleyen tek yer; soldaki
+  // liste satiri baska bir ucun (`/api/markets`) cevabidir. Ikisi
+  // ayrisabilir - ucta `duplicate_market_id` icin 409 dali bile var - ve
+  // ayrismayi yalnizca bu bloga BAKAN bir yuzey gorebilir. Blok uzun
+  // sure sessizce yanlis kaldi cunku hicbir yuzey ona bakmiyordu.
+  const priced = data?.market ?? null;
+  const wrongMarket =
+    priced && market && priced.market_id !== market.market_id;
+  const pricedWindow = twapWindowSource(priced);
+
   return (
     <section className="border-t border-rule">
       <header className="flex flex-wrap items-baseline justify-between gap-3 px-4 py-2.5">
@@ -167,6 +183,32 @@ export default function FairValue({ market, convention, onConvention }) {
           ))}
         </div>
       </header>
+
+      {/* FIYATLANAN MARKETIN KENDI CUMLESI. Bu satir `data.market`tan
+          okunuyor - soldaki liste satirindan DEGIL. Ayni uyari listede
+          de var, ama oradaki BASKA bir ucun cevabi: bu yanittaki
+          fiyatlarin varsayima dayanip dayanmadigini yalnizca bu blok
+          soyleyebilir. */}
+      {wrongMarket && (
+        <p className="px-4 pb-2 text-micro leading-relaxed text-warn">
+          UYUŞMAZLIK: seçilen market {market.slug}, fiyatlanan market{" "}
+          {priced.slug}. Aşağıdaki seri seçilen markete ait DEĞİL.
+        </p>
+      )}
+      {!wrongMarket && pricedWindow === WINDOW_ASSUMED && (
+        <p className="px-4 pb-2 max-w-[62ch] text-micro leading-relaxed text-warn">
+          Bu seri VARSAYILMIŞ bir TWAP penceresiyle fiyatlandı: market
+          kendi penceresini yayınlamadı, sabit ufuk tablosundan
+          dolduruldu. Varsayım yanlışsa buradaki fiyatların tamamı
+          yanlıştır.
+        </p>
+      )}
+      {!wrongMarket && priced && pricedWindow === WINDOW_UNKNOWN && (
+        <p className="px-4 pb-2 text-micro leading-relaxed text-faint">
+          Fiyatlanan marketin pencere kaynağı bilinmiyor — “ölçülmüş”
+          DEĞİL.
+        </p>
+      )}
 
       {error ? (
         <p className="px-4 pb-5 text-micro leading-relaxed text-warn">
@@ -205,13 +247,30 @@ export default function FairValue({ market, convention, onConvention }) {
               value={pct(last?.mid)}
               tone={last?.mid == null ? "text-faint" : "text-ink"}
               reason={last?.market_skipped}
-              // Esigi (30 sn) gecmeyen ama taze de olmayan bir defter,
-              // sayinin yaninda hicbir iz birakmadan "su anki fiyat" gibi
-              // okunurdu.
+              // IKI AYRI NOT, IKI AYRI GERCEK - ve ikisi de sayinin
+              // yaninda durmali.
+              //
+              // 1. TEK TARAFLI DEFTER. `book_sides` "two_sided" degilse
+              //    eksik taraf IZGARA SINIRIDIR (bid_only -> satis 1.0,
+              //    ask_only -> alis 0.0), yani gozlenmis bir emir DEGIL.
+              //    Alan yayinlaniyordu ama pano onu OKUMUYORDU: 1.0'lik
+              //    uydurma bir satistan cikan orta, gercek iki tarafli
+              //    bir ortayla AYNI sayiyi basiyordu ve gorunen sakin
+              //    olandi.
+              // 2. Esigi gecmeyen ama taze de olmayan bir defter,
+              //    hicbir iz birakmadan "su anki fiyat" gibi okunurdu.
               note={
-                last?.book_age_s > 5
-                  ? `defter ${secs(last.book_age_s)} önce görüldü`
-                  : null
+                [
+                  last?.mid != null && last?.book_sides &&
+                  last.book_sides !== "two_sided"
+                    ? (last.book_sides === "bid_only"
+                        ? "tek taraflı defter: satış ızgara sınırı (1,0) — gözlenmiş emir değil"
+                        : "tek taraflı defter: alış ızgara sınırı (0,0) — gözlenmiş emir değil")
+                    : null,
+                  last?.book_age_s > 5
+                    ? `defter ${secs(last.book_age_s)} önce görüldü`
+                    : null,
+                ].filter(Boolean).join(" · ") || null
               }
             />
             <Readout
@@ -228,11 +287,17 @@ export default function FairValue({ market, convention, onConvention }) {
                 <span className="num text-ink">{count(data.quoted)}</span>/
                 <span className="num">{count(data.sampled)}</span> an kotasyonlu
               </div>
+              {/* OLCUMUN KENDI ESIKLERI SAYININ YANINDA DURUR. Ucu de
+                  yayinlaniyordu ama yalnizca yari omur okunuyordu:
+                  okuyan, sigma'nin hangi pencereden ve ortanin hangi
+                  bayatlik esigi altinda cikttigini soramiyordu. */}
               <div className="text-faint">
                 {data.convention === "twap_at_open"
                   ? "strike = açılıştaki TWAP"
                   : "strike = açılıştaki spot"}{" "}
-                · σ yarı ömrü {count(data.vol_halflife_s)} sn
+                · σ yarı ömrü {count(data.vol_halflife_s)} sn · σ penceresi{" "}
+                {count(data.vol_lookback_s)} sn · defter tazelik eşiği{" "}
+                {count(data.book_staleness_s)} sn
               </div>
               {/* Kotasyonun HANGI token'dan okundugu yazili durmali:
                   yandaki emir defteri "Asagi" secilmisken bu sayinin da

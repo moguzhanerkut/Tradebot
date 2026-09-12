@@ -1,5 +1,14 @@
 import { horizon, mmss } from "../lib/format";
-import { ENDED, LIVE, PENDING, marketState, secondsTo } from "../lib/market";
+import {
+  ENDED,
+  LIVE,
+  PENDING,
+  WINDOW_ASSUMED,
+  WINDOW_UNKNOWN,
+  marketState,
+  secondsTo,
+  twapWindowSource,
+} from "../lib/market";
 
 /**
  * Bir marketin zaman cizgisi. Dolgu range_start'tan bu ana kadar ilerler;
@@ -83,10 +92,11 @@ function MarketRow({ market, selected, onSelect, nowMs }) {
           {/* VARSAYILMIS PENCERE ISARETLENIR. `twap_window_s` her
               markette dolu oldugu icin varsayim, olcumden ayirt
               edilemiyordu; kullanici bir marketin fiyatinin varsayima
-              dayandigini GOREBILMELI. */}
-          {!("twap_lookback_s" in market)
+              dayandigini GOREBILMELI. Ayrim `lib/market.js`te ve
+              SINANIYOR - burada yalnizca isarete cevriliyor. */}
+          {twapWindowSource(market) === WINDOW_UNKNOWN
             ? <span className="text-faint"> ?</span>
-            : market.twap_lookback_s == null
+            : twapWindowSource(market) === WINDOW_ASSUMED
               ? <span className="text-warn"> varsayım</span>
               : null}
         </span>
