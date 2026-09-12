@@ -40,6 +40,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 from polybot.core.types import Market
+from polybot.pricing import fair_value
+from polybot.research import calibration
 from polybot.research.calibration import (
     CLOB_PRICE_TICK,
     Candidate,
@@ -61,6 +63,8 @@ from polybot.research.diagnostics import (
     sigma_vs_density,
     strikes_differ,
 )
+from polybot.shadow import engine as shadow_engine
+from polybot.shadow import fees as shadow_fees
 from polybot.shadow.engine import (
     MakerOrder,
     ShadowEngine,
@@ -740,6 +744,7 @@ class ProofGateReport:
                 + ", ".join(f"{k}={v}" for k, v in
                             sorted(self.non_default_thresholds.items()))
                 + "]")
+            lines.append(f"[{STAMP_COVERAGE}]")
         handicap = self._freshness_handicap_line()
         if handicap is not None:
             # DAMGANIN HEMEN ALTINDA. Asagida, kova tablosunun icinde
@@ -1121,20 +1126,135 @@ def _exact_tail(
     return walk(0, 0.0)
 
 
+def _live_module_thresholds() -> dict[str, object]:
+    """Damganin KAPSADIGI modul sabitleri: tam ad -> CANLI deger.
+
+    Nitelik okumasi CAGRI ANINDA yapilir; bir sabiti disaridan
+    degistiren (ya da diskte duzenleyen) her sey buradan gorunur.
+    """
+    return {
+        "proof_gate.REQUIRED_MARKETS": REQUIRED_MARKETS,
+        "proof_gate.DEFAULT_MIN_COVERAGE": DEFAULT_MIN_COVERAGE,
+        "proof_gate.DEFAULT_QUOTE_MARGIN": DEFAULT_QUOTE_MARGIN,
+        "proof_gate.DEFAULT_QUOTE_SIZE": DEFAULT_QUOTE_SIZE,
+        "proof_gate.MIN_PNL_T_STAT": MIN_PNL_T_STAT,
+        "proof_gate.MIN_PNL_MARKETS": MIN_PNL_MARKETS,
+        "proof_gate.EXACT_TAIL_MAX_MARKETS": EXACT_TAIL_MAX_MARKETS,
+        "proof_gate.FRESH_BOOK_AGE_S": FRESH_BOOK_AGE_S,
+        "proof_gate.BUCKET_BRIER_GAP": BUCKET_BRIER_GAP,
+        "proof_gate.MODEL_CONFIDENCE_RATIO_ALARM":
+            MODEL_CONFIDENCE_RATIO_ALARM,
+        "calibration.CLOB_PRICE_TICK": calibration.CLOB_PRICE_TICK,
+        "calibration.DEFAULT_HORIZON_S": calibration.DEFAULT_HORIZON_S,
+        "calibration.DEFAULT_DECISION_LEAD_S":
+            calibration.DEFAULT_DECISION_LEAD_S,
+        "calibration.DEFAULT_VOL_HALFLIFE_S":
+            calibration.DEFAULT_VOL_HALFLIFE_S,
+        "calibration.DEFAULT_VOL_LOOKBACK_S":
+            calibration.DEFAULT_VOL_LOOKBACK_S,
+        "calibration.DEFAULT_MAX_BOOK_STALENESS_S":
+            calibration.DEFAULT_MAX_BOOK_STALENESS_S,
+        "calibration.DEFAULT_FOLDS": calibration.DEFAULT_FOLDS,
+        "calibration.DEFAULT_MIN_TRAIN": calibration.DEFAULT_MIN_TRAIN,
+        "calibration.DEFAULT_MIN_TEST": calibration.DEFAULT_MIN_TEST,
+        "calibration.SELECTION_BIAS_TOL": calibration.SELECTION_BIAS_TOL,
+        "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S":
+            shadow_engine.DEFAULT_MAX_BOOK_BLACKOUT_S,
+        "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S":
+            shadow_engine.DEFAULT_MAX_BOOK_STALENESS_S,
+        "shadow.engine.DEFAULT_ADVERSE_HORIZON_S":
+            shadow_engine.DEFAULT_ADVERSE_HORIZON_S,
+        "shadow.fees.FEE_RATES[crypto]": shadow_fees.FEE_RATES.get("crypto"),
+        "shadow.fees.MAKER_REBATE_RATES[crypto]":
+            shadow_fees.MAKER_REBATE_RATES.get("crypto"),
+        "fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO":
+            fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO,
+        "fair_value.MIN_SIGMA_REALIZED_RATIO":
+            fair_value.MIN_SIGMA_REALIZED_RATIO,
+        "fair_value.MAX_SIGMA_REALIZED_RATIO":
+            fair_value.MAX_SIGMA_REALIZED_RATIO,
+        "fair_value.MIN_REALIZED_REFERENCE_RETURNS":
+            fair_value.MIN_REALIZED_REFERENCE_RETURNS,
+    }
+
+
+# Yukaridaki sabitlerin ONAYLANMIS degerleri - ELLE ve AYRI yazili.
+#
+# NEDEN IKINCI BIR LISTE. Dataclass alanlari icin karsilastirma
+# `fields(obj)`den gelir: alanin varsayilani kodda, verilen deger
+# nesnede, ve ikisi ayrildiginda damga basilir. MODUL SABITINDE boyle
+# bir ikilik YOKTUR - `FRESH_BOOK_AGE_S` diskte 2.0'dan 20.0'a
+# cekildiginde hem "deger" hem "varsayilan" 20.0 olur ve damga
+# BASILMAZDI. Inceleme sirasinda diskte gercekten `FRESH_BOOK_AGE_S =
+# 20.0` duzenlemesi goruldugu icin bu somut bir acik, teorik degil.
+#
+# Bu yuzden onaylanmis degerler bagimsiz bir yerde duruyor: bir sabiti
+# degistiren, degisikligi GORUNUR kilmak icin burayi da degistirmek
+# zorunda - ve o ikinci duzenleme, degisikligin bilincli oldugunun
+# kaydidir.
+_CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
+    "proof_gate.REQUIRED_MARKETS": 500,
+    "proof_gate.DEFAULT_MIN_COVERAGE": 0.80,
+    "proof_gate.DEFAULT_QUOTE_MARGIN": 0.02,
+    "proof_gate.DEFAULT_QUOTE_SIZE": 10.0,
+    "proof_gate.MIN_PNL_T_STAT": 2.0,
+    "proof_gate.MIN_PNL_MARKETS": 20,
+    "proof_gate.EXACT_TAIL_MAX_MARKETS": 40,
+    "proof_gate.FRESH_BOOK_AGE_S": 2.0,
+    "proof_gate.BUCKET_BRIER_GAP": 0.01,
+    "proof_gate.MODEL_CONFIDENCE_RATIO_ALARM": 10.0,
+    "calibration.CLOB_PRICE_TICK": 0.001,
+    "calibration.DEFAULT_HORIZON_S": 900,
+    "calibration.DEFAULT_DECISION_LEAD_S": 30.0,
+    "calibration.DEFAULT_VOL_HALFLIFE_S": 60.0,
+    "calibration.DEFAULT_VOL_LOOKBACK_S": 600.0,
+    "calibration.DEFAULT_MAX_BOOK_STALENESS_S": 30.0,
+    "calibration.DEFAULT_FOLDS": 4,
+    "calibration.DEFAULT_MIN_TRAIN": 100,
+    "calibration.DEFAULT_MIN_TEST": 50,
+    "calibration.SELECTION_BIAS_TOL": 0.05,
+    "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S": 5.0,
+    "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S": 30.0,
+    "shadow.engine.DEFAULT_ADVERSE_HORIZON_S": 60.0,
+    "shadow.fees.FEE_RATES[crypto]": 0.07,
+    "shadow.fees.MAKER_REBATE_RATES[crypto]": 0.20,
+    "fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO": 0.25,
+    "fair_value.MIN_SIGMA_REALIZED_RATIO": 0.25,
+    "fair_value.MAX_SIGMA_REALIZED_RATIO": 4.0,
+    "fair_value.MIN_REALIZED_REFERENCE_RETURNS": 30,
+})
+
+# Damganin KENDI metni, neyi kapsadigini SOYLER. Kapsamini soylemeyen
+# bir damga, kapsamadigi sey hakkinda YANLIS GUVENCE verir: baslikta
+# damga yoksa okuyan "butun esikler varsayilan" diye okur.
+STAMP_COVERAGE = (
+    "damga kapsami: GateConfig ve ResearchConfig alanlari + "
+    f"{len(_CERTIFIED_MODULE_THRESHOLDS)} modul sabiti "
+    "(proof_gate, calibration, shadow.engine, shadow.fees, fair_value)")
+
+
 def _non_default_thresholds(config: GateConfig) -> dict[str, str]:
-    """Modul varsayilanindan SAPAN her esigi adiyla dondurur.
+    """Onaylanmis degerden SAPAN her esigi adiyla dondurur.
 
     NEDEN GEREKLI: butun esikler parametredir (dogru), ama gevsetilmis
     esiklerle alinan bir "GECTI" ve sifir cikis kodu, varsayilan
     esiklerle alinanla AYNI gorunurdu. Cikis koduna bakan bir CI adimi
-    ikisini ayirt edemezdi. Hicbir knob CLI'dan erisilebilir degil - yani
-    bu kutuphane yanlis kullanimi, canli bir acik degil - ama "iki durum
-    tek goruntuye cokuyor ve insanin okudugu surum daha SAKIN olan"
-    seklinin ta kendisi.
+    ikisini ayirt edemezdi. `main()` yalnizca `--required-markets`i
+    disari aciyor (o da damgalaniyor); geri kalan knob'lar kutuphane
+    yolundan verilir - yani bu yanlis kullanim riski, canli bir acik
+    degil, ama "iki durum tek goruntuye cokuyor ve insanin okudugu surum
+    daha SAKIN olan" seklinin ta kendisi.
 
-    Karsilastirma dataclass ALAN VARSAYILANLARINA gore yapilir, elle
-    tutulan bir listeye gore degil: yeni bir esik eklendiginde burayi
-    guncellemeyi unutmak, o esigi sessizce damgasiz birakirdi.
+    IKI KAYNAK, IKI YONTEM:
+      - dataclass ALANLARI icin karsilastirma `fields(obj)`den gelir;
+        yeni bir alan eklendiginde burayi guncellemeyi unutmak o alani
+        damgasiz birakmaz.
+      - MODUL SABITLERI icin `_CERTIFIED_MODULE_THRESHOLDS` ile
+        karsilastirilir; orada bir ikilik olmadigi icin (bkz. o tablonun
+        yorumu) tek yol ayri bir onay listesidir. Listede OLMAYAN bir
+        canli sabit de damgalanir: yeni bir sabitin sessizce kapsam
+        disinda kalmasi, tam olarak bu damganin onlemek icin var oldugu
+        sey.
     """
     stamped: dict[str, str] = {}
 
@@ -1154,6 +1274,14 @@ def _non_default_thresholds(config: GateConfig) -> dict[str, str]:
     # onu gormemeyi ogrenir.
     walk(config, frozenset({"research"}))
     walk(config.research, frozenset({"now"}))
+
+    for name, value in sorted(_live_module_thresholds().items()):
+        if name not in _CERTIFIED_MODULE_THRESHOLDS:
+            stamped[name] = f"{value!r} (ONAY LISTESINDE YOK)"
+            continue
+        certified = _CERTIFIED_MODULE_THRESHOLDS[name]
+        if value != certified:
+            stamped[name] = f"{value!r} (onaylanmis: {certified!r})"
     return stamped
 
 

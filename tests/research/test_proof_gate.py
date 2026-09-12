@@ -1065,3 +1065,67 @@ def test_close_buckets_do_not_raise_the_handicap_flag(tmp_path):
     text = replace(same and report, observations=same,
                    model_brier=0.11312, market_brier=0.11313).describe()
     assert "TAZELIK HANDIKABI" not in text
+
+
+# ---- damga MODUL SABITLERINI de kapsar ----------------------------------
+
+def test_a_changed_module_constant_is_stamped_too(tmp_path, monkeypatch):
+    """Damga yalnizca dataclass alanlarini kapsiyordu.
+
+    Inceleme sirasinda diskte gercekten `FRESH_BOOK_AGE_S = 20.0`
+    duzenlemesi gorundu ve DAMGASIZ geciyordu: modul sabitinde "deger"
+    ile "varsayilan" ayni sey oldugu icin `fields(obj)` karsilastirmasi
+    hicbir sey bulamaz.
+    """
+    import polybot.research.proof_gate as pg
+
+    monkeypatch.setattr(pg, "FRESH_BOOK_AGE_S", 20.0)
+    report = _gate_with_n_markets(tmp_path, n=24)
+    stamped = dict(report.non_default_thresholds)
+    assert "proof_gate.FRESH_BOOK_AGE_S" in stamped
+    assert "2.0" in stamped["proof_gate.FRESH_BOOK_AGE_S"]
+    assert "VARSAYILAN DISI ESIKLER" in report.describe()
+
+
+def test_a_changed_shadow_engine_default_is_stamped(tmp_path, monkeypatch):
+    """`ShadowEngine`in varsayilanlari da kapsama girer: kararma esigi
+    gevsetilmis bir kosum, varsayilan esikli bir kosum gibi OKUNMAMALI."""
+    import polybot.shadow.engine as engine
+
+    monkeypatch.setattr(engine, "DEFAULT_MAX_BOOK_STALENESS_S", 300.0)
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S" \
+        in report.non_default_thresholds
+
+
+def test_the_stamp_says_what_it_covers(tmp_path, monkeypatch):
+    """Kapsamini soylemeyen bir damga, kapsamadigi sey hakkinda YANLIS
+    GUVENCE verir."""
+    import polybot.research.proof_gate as pg
+
+    monkeypatch.setattr(pg, "BUCKET_BRIER_GAP", 0.5)
+    report = _gate_with_n_markets(tmp_path, n=24)
+    head = report.describe().splitlines()[:4]
+    assert any("damga kapsami" in x for x in head), head
+    assert any("modul sabiti" in x for x in head), head
+
+
+def test_every_covered_module_constant_has_a_certified_value():
+    """Onay listesinde OLMAYAN bir canli sabit sessizce kapsam disinda
+    kalmaz - damgalanir. Bu test o kuralin kendisini kilitliyor."""
+    import polybot.research.proof_gate as pg
+
+    live = pg._live_module_thresholds()
+    assert set(live) == set(pg._CERTIFIED_MODULE_THRESHOLDS)
+    for name, value in live.items():
+        assert value == pg._CERTIFIED_MODULE_THRESHOLDS[name], name
+
+
+def test_an_uncertified_module_constant_is_stamped_as_such(monkeypatch):
+    import polybot.research.proof_gate as pg
+
+    monkeypatch.setattr(
+        pg, "_live_module_thresholds",
+        lambda: {**pg._CERTIFIED_MODULE_THRESHOLDS, "yeni.ESIK": 7})
+    stamped = pg._non_default_thresholds(GateConfig())
+    assert "ONAY LISTESINDE YOK" in stamped["yeni.ESIK"]
