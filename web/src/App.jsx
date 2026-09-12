@@ -8,7 +8,7 @@ import PriceChart from "./components/PriceChart";
 import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
-import { headerStatus, rtdsRestartCell, spotCell } from "./lib/feed";
+import { clobCell, headerStatus, lossCell, rtdsRestartCell, spotCell } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
 
@@ -25,9 +25,13 @@ const MARKETS_MS = 15000;
 /** Toplayıcının kendi sayaçları: arşivden okunamayan, ama en çok önemli olanlar. */
 function FeedStrip({ collector }) {
   if (!collector) return null;
-  const deadShard = collector.shards_silent > 0;
+  // "0/0 canli" ile "6/6 canli" ayni sakinlikta okunmasin diye abonelik
+  // durumu da soruluyor (bkz. clobCell).
+  const clob = clobCell(collector);
   const quiet = collector.tokens_silent > 0;
-  const dropped = collector.dropped_total > 0;
+  // Tampondan DUSEN satirlar ve ARDISIK basarisiz yazimlar ayri arizalar,
+  // ikisi de kalici kayip (bkz. lossCell).
+  const loss = lossCell(collector);
   // Spot akisinin KESINTILERI. Sessizlik yeniden baglanmalari baska hicbir
   // hucrede gorunmez: watchdog her kesintide yeniden bagladigi icin
   // `price_silent_s` esigi asmaz ve yandaki hucre "akiyor" demeye devam eder.
@@ -37,13 +41,8 @@ function FeedStrip({ collector }) {
   const spot = spotCell(collector);
   return (
     <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-rule px-4 py-2 text-micro">
-      <span className={deadShard ? "text-warn" : "text-dim"}>
-        CLOB bağlantısı{" "}
-        <span className="num text-ink">
-          {count((collector.shards_tracked ?? 0) - (collector.shards_silent ?? 0))}/
-          {count(collector.shards_tracked ?? 0)}
-        </span>
-        {deadShard ? " · biri ölü" : " canlı"}
+      <span className={clob.warn ? "text-warn" : "text-dim"}>
+        CLOB bağlantısı <span className="num text-ink">{clob.text}</span>
       </span>
       {/* Sessiz token alarm değil: işlem görmeyen market güncelleme üretmez. */}
       <span className="text-dim">
@@ -65,9 +64,9 @@ function FeedStrip({ collector }) {
         {" sembol · "}
         {spot.note}
       </span>
-      <span className={dropped ? "text-ask" : "text-dim"}>
-        Düşen satır <span className="num text-ink">{count(collector.dropped_total)}</span>
-        {dropped ? " · kalıcı kayıp" : ""}
+      <span className={loss.warn ? "text-ask" : "text-dim"}>
+        Arşive giremeyen <span className="num text-ink">{loss.text}</span>
+        {loss.warn ? " · kalıcı kayıp" : ""}
       </span>
       <span className="text-dim">
         CLOB yeniden bağlanma{" "}

@@ -71,9 +71,27 @@ export function feedAges(health, nowMs) {
 export function spotCell(collector) {
   const tracked = collector?.price_symbols_tracked ?? 0;
   const silent = collector?.price_symbols_silent ?? 0;
-  // null = HIC OLCULMEDI. 0 ("az once konustu") ile ayni sey degil.
-  const never = collector?.price_silent_s == null;
+  // AYRIMI TASIYAN ALAN OKUNUR, ayrimi TURETEN sinyal degil.
+  // `feed_status` bu alani tam da bunun icin ekledi ("null'in kendisi
+  // tasiyamaz") ama pano hala `price_silent_s == null`'a bakiyordu:
+  // biri `_price_silent_s()`'i "None yerine 0.0 donsun" diye
+  // sadelestirdiginde -MAKUL bir sadelestirme- pano "4/4 sembol ·
+  // akiyor" yazmaya geri doner ve hicbir test dusmezdi. Alan yoksa
+  // (eski bir yanit) eski turetime dusulur.
+  const never = collector?.price_never_ticked
+    ?? (collector?.price_silent_s == null);
   const live = never ? 0 : Math.max(tracked - silent, 0);
+  // "HENUZ" SONSUZA KADAR SURMEZ. Payi gecmis bir toplayicida hic tick
+  // gelmemis olmasi baslangic degil ARIZADIR (yanlis RTDS URL'i, DNS
+  // engeli) ve toplayici bunu iki alanla soyluyor.
+  const uptime = typeof collector?.uptime_s === "number"
+    ? collector.uptime_s : null;
+  const grace = typeof collector?.price_startup_grace_s === "number"
+    ? collector.price_startup_grace_s : null;
+  // Olculer eksikse eski olcute dusulur: pay bitince toplayici butun
+  // sembolleri sessiz sayar, yani `silent > 0` da ayni seyi soyler.
+  const starting = never && uptime != null && grace != null
+    ? uptime <= grace : silent === 0;
   // SESSIZLIGI EN SESSIZ SEMBOL ANLATIR. `price_silent_s` EN TAZE
   // sembolun yasidir: uc sembol akarken dorduncusu bir saattir olu olsa
   // bile 0'a yakin kalir ve etiket onu "kac saniyedir sessiz" diye
@@ -82,13 +100,16 @@ export function spotCell(collector) {
   const silentAge = typeof collector?.price_silent_max_s === "number"
     ? collector.price_silent_max_s : null;
   const note = never
-    ? (silent > 0 ? "hiç tick gelmedi" : "henüz tick yok")
+    ? (starting ? "henüz tick yok" : "hiç tick gelmedi")
     : silent > 0
       // Olcu yayinlanmamissa SAYI UYDURULMAZ; kac sembolun sustugu yine yazilir.
       ? (silentAge == null ? `${silent} sembol sessiz`
         : `en sessizi ${span(silentAge)}dır sessiz`)
       : "akıyor";
-  return { live, tracked, note, never, silentAge, warn: silent > 0 };
+  return {
+    live, tracked, note, never, silentAge,
+    warn: silent > 0 || (never && !starting),
+  };
 }
 
 /**
@@ -126,6 +147,68 @@ export function rtdsRestartCell(collector) {
     // Sessizlik SAYILDIGI anda anlatilir; baglanti hatasi olagan bir ag
     // olayidir ve kendi basina uyari degildir.
     warn: silence > 0 || other > 0,
+  };
+}
+
+/**
+ * CLOB abonelik hucresi: `{live, tracked, streaming, text, warn}`.
+ *
+ * "0/0 canli" ILE "6/6 canli" AYNI SAKINLIKTA OKUNUYORDU. Abonelik hic
+ * acilmadiysa `shards_tracked` 0'dir ve bolme "hepsi canli" gibi gorunur;
+ * ayrimi tasiyan alan (`clob_streaming`) hicbir yerde okunmuyordu.
+ */
+export function clobCell(collector) {
+  const streaming = collector?.clob_streaming !== false;
+  const tracked = collector?.shards_tracked ?? 0;
+  const silent = collector?.shards_silent ?? 0;
+  const live = Math.max(tracked - silent, 0);
+  if (!streaming || tracked === 0) {
+    return {
+      live: 0, tracked, streaming,
+      text: "abonelik açılmadı",
+      warn: true,
+    };
+  }
+  return {
+    live, tracked, streaming,
+    text: `${live}/${tracked}` + (silent > 0 ? " · biri ölü" : " canlı"),
+    warn: silent > 0,
+  };
+}
+
+/**
+ * Arsive giremeyen veri: `{total, tables, failing, text, warn}`.
+ *
+ * IKI AYRI ARIZA, IKISI DE KALICI KAYIP: tampondan DUSEN satirlar
+ * (`dropped_rows`, tablo basina) ve ARDISIK basarisiz yazimlar
+ * (`sink_failures`, sink basina - yazim toparlaninca sifirlanir).
+ * Ikisinin de kirilimi toplayicida duruyor ve hicbiri okunmuyordu;
+ * "1240 satir" hangi tablodan kaybedildigini soylemiyordu ve suregelen
+ * bir yazim hatasi -tampon henuz tasmadiysa- panoda HIC gorunmuyordu.
+ */
+export function lossCell(collector) {
+  const total = collector?.dropped_total ?? 0;
+  const tables = Object.entries(collector?.dropped_rows ?? {})
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const failing = Object.entries(collector?.sink_failures ?? {})
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const parts = [];
+  if (total > 0) {
+    parts.push(tables.length
+      ? tables.map(([table, n]) => `${n} ${table}`).join(" · ")
+      : `${total} satır`);
+  }
+  if (failing.length) {
+    parts.push(failing
+      .map(([sink, n]) => `${sink} yazımı ${n} kez üst üste başarısız`)
+      .join(" · "));
+  }
+  return {
+    total, tables, failing,
+    text: parts.length ? parts.join(" · ") : "yok",
+    warn: total > 0 || failing.length > 0,
   };
 }
 

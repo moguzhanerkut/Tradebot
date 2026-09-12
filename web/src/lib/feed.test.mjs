@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  BOOK_STALE_S, PRICE_STALE_S, headerStatus, rtdsRestartCell, spotCell,
+  BOOK_STALE_S, PRICE_STALE_S, clobCell, headerStatus, lossCell,
+  rtdsRestartCell, spotCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
@@ -253,4 +254,93 @@ test("en sessiz sembol olcusu yoksa hucre sayi UYDURMAZ", () => {
   });
   assert.equal(cell.warn, true);
   assert.doesNotMatch(cell.note, /0 sn/);
+});
+
+// --- ayrimi TASIYAN alan, ayrimi TURETEN sinyalin yerine gecer --------
+
+test("'hic tick gelmedi' ayrimi YETKILI alandan okunur, null'dan degil", () => {
+  // `feed_status`in kendi yorumu "null'in kendisi tasiyamaz" diyor ve
+  // ayrimi tasisin diye `price_never_ticked` eklenmisti - ama pano hala
+  // `price_silent_s == null`'a bakiyordu. Somut sonuc: biri
+  // `_price_silent_s()`'i "None yerine 0.0 donsun" diye sadelestirirse
+  // pano "4/4 sembol · akiyor" yazmaya GERI DONERDI ve hicbir test
+  // dusmezdi.
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 0,
+    price_silent_s: 0.0, price_never_ticked: true,
+    uptime_s: 5, price_startup_grace_s: 60,
+  });
+  assert.equal(cell.never, true);
+  assert.equal(cell.live, 0);
+});
+
+test("tick gelmis bir besleme, olcu eksik diye 'hic tick yok' SAYILMAZ", () => {
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 1,
+    price_silent_s: null, price_never_ticked: false,
+  });
+  assert.equal(cell.never, false);
+  assert.equal(cell.live, 3);
+});
+
+test("acilis payi BITMISSE 'henuz' biter: hucre ariza der", () => {
+  // "Henuz tick yok" sonsuza kadar surmez. Payi gecmis bir toplayicida
+  // bu artik baslangic degil ARIZADIR (yanlis RTDS URL'i, DNS engeli).
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 0,
+    price_silent_s: null, price_never_ticked: true,
+    uptime_s: 600, price_startup_grace_s: 60,
+  });
+  assert.equal(cell.warn, true);
+  assert.match(cell.note, /hiç/);
+});
+
+test("acilis payi SURERKEN yeni toplayici olmus gibi gorunmez", () => {
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 0,
+    price_silent_s: null, price_never_ticked: true,
+    uptime_s: 5, price_startup_grace_s: 60,
+  });
+  assert.equal(cell.warn, false);
+  assert.match(cell.note, /henüz/);
+});
+
+// --- `feed_status`a eklenen alanlar OKUNUR ya da SILINIR ---------------
+
+test("abonelik hic acilmadiysa CLOB hucresi '0/0 canli' DEMEZ", () => {
+  // `shards_tracked` abonelik acilmadan once 0'dir; "0/0 canli" ile
+  // "6/6 canli" ayni sakinlikta okunuyordu. Ayrimi tasiyan alan
+  // `clob_streaming` idi ve hicbir yerde okunmuyordu.
+  const cell = clobCell({ clob_streaming: false, shards_tracked: 0, shards_silent: 0 });
+  assert.equal(cell.warn, true);
+  assert.doesNotMatch(cell.text, /canlı/);
+});
+
+test("abonelik acikken CLOB hucresi parcalari sayar", () => {
+  const cell = clobCell({ clob_streaming: true, shards_tracked: 6, shards_silent: 1 });
+  assert.equal(cell.live, 5);
+  assert.equal(cell.warn, true);
+});
+
+test("kayip hucresi HANGI tablonun satir kaybettigini yazar", () => {
+  // `dropped_rows` kirilimi toplayicida duruyordu ve okunmuyordu:
+  // "1240 satir" defterden mi fiyattan mi kaybedildigini soylemez.
+  const cell = lossCell({ dropped_total: 1240, dropped_rows: { books: 1200, prices: 40 } });
+  assert.match(cell.text, /books/);
+  assert.match(cell.text, /prices/);
+  assert.equal(cell.warn, true);
+});
+
+test("ARDISIK yazim hatasi, hic satir dusmemis olsa bile gorunur", () => {
+  // `sink_failures` "su anda yazamiyorum" demek ve panoda HICBIR
+  // karsiligi yoktu: tampon henuz tasmadiysa `dropped_total` 0 kalir.
+  const cell = lossCell({ dropped_total: 0, sink_failures: { price: 7 } });
+  assert.equal(cell.warn, true);
+  assert.match(cell.text, /price/);
+  assert.match(cell.text, /7/);
+});
+
+test("saglikli arsivde kayip hucresi sakin", () => {
+  const cell = lossCell({ dropped_total: 0, dropped_rows: {}, sink_failures: {} });
+  assert.equal(cell.warn, false);
 });

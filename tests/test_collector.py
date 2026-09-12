@@ -1685,3 +1685,76 @@ def test_an_unmeasured_feed_has_no_silence_number_at_all(tmp_path):
     assert st["price_silent_s"] is None
     assert st["price_silent_max_s"] is None
     archive.close()
+
+
+# ------------- `feed_status`a eklenen alan OKUNUR ya da SILINIR
+
+# Panoda KASITLI OLARAK okunmayan alanlar ve SEBEPLERI. Bir alani buraya
+# yazmak bir karardir: "bu sayi bir insanin gordugu hicbir yuzeyde
+# gorunmuyor" cumlesini imzalamak demektir.
+_UNREAD_BY_DESIGN = {
+    "silent_tokens":
+        "ORNEK liste (en fazla SILENT_TOKEN_SAMPLE tane). Panoda sayisi "
+        "(`tokens_silent`) gorunuyor; adlar /api/health'i elle okuyan "
+        "insan icin - hangi marketin sustugunu ancak token id'si soyler.",
+    "silent_price_symbols":
+        "ORNEK liste. Sayisi (`price_symbols_silent`) ve en sessizinin "
+        "yasi (`price_silent_max_s`) panoda; adlar elle teshis icin.",
+    "price_silence_threshold_s":
+        "Panonun kendi sabiti var (feed.js PRICE_STALE_S) ve ESITLIGI "
+        "`test_the_dashboard_price_threshold_matches_the_collectors` "
+        "zorluyor. Ikinci bir kaynak okumak, iki esik degeri olmasi "
+        "riskini geri getirirdi.",
+    "empty_discovery_cycles":
+        "Kesif hicbir market dondurmediginde panonun GORDUGU sey bos "
+        "market listesidir - sayinin kendisi degil, sonucu goruntuye "
+        "cikiyor. Ayrica her turda log.error atiliyor.",
+    "skipped_discovery_cycles":
+        "Ayni gerekce: baglanti bozukken kesif atlanir, market listesi "
+        "yenilenmez ve baslik zaten 'veri durdu' / 'baglanti yok' der.",
+}
+
+
+def _dashboard_sources() -> str:
+    """Panonun KAYNAK dosyalari - TEST dosyalari HARIC.
+
+    Test fixture'lari sayilsaydi bu test hicbir sey olcmezdi: onceki
+    durumda `feed.test.mjs` fixture'larinda `price_never_ticked: true`
+    geciyordu ve alan hicbir yerde OKUNMUYORDU; fixture, tuketildigi
+    IZLENIMINI yaratiyordu.
+    """
+    root = Path(__file__).resolve().parents[1] / "web" / "src"
+    return "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(root.rglob("*"))
+        if path.suffix in (".js", ".jsx", ".mjs")
+        and not path.name.endswith(".test.mjs"))
+
+
+def test_every_published_feed_status_field_is_read_by_a_surface(tmp_path):
+    """`feed_status`a eklenen her alan ya OKUNACAK ya SILINECEK.
+
+    Olculen kusur: ayrimi TASISIN diye eklenen uc alan
+    (`price_never_ticked`, `price_startup_grace_s`, `uptime_s`) panoda
+    hic okunmuyordu; pano ayrimi hala `price_silent_s == null`'dan
+    turetiyordu - yani `feed_status`'un KENDI yorumunun "null'in kendisi
+    tasiyamaz" dedigi sinyalden. Alan eklemek, bir seyin gorunur oldugu
+    IZLENIMINI yaratip hicbir sey gostermemenin en ucuz yoluydu.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    keys = set(c.feed_status())
+    archive.close()
+
+    src = _dashboard_sources()
+    unread = {k for k in keys if k not in src} - set(_UNREAD_BY_DESIGN)
+    assert not unread, (
+        f"panoda okunmayan alan(lar): {sorted(unread)}. Ya bir yuzeyde "
+        f"okuyun ya silin; kasitliysa _UNREAD_BY_DESIGN'a GEREKCESIYLE "
+        f"yazin.")
+    # Izin listesi de CURUMEZ: silinmis bir alan icin gerekce tasimak,
+    # okunmayan alan tasimak kadar yaniltici.
+    stale = set(_UNREAD_BY_DESIGN) - keys
+    assert not stale, f"artik yayinlanmayan alanlar icin gerekce var: {sorted(stale)}"
+    # Ve gerekce BOS OLAMAZ.
+    assert all(len(reason) > 40 for reason in _UNREAD_BY_DESIGN.values())
