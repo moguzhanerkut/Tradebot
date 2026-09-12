@@ -74,11 +74,21 @@ export function spotCell(collector) {
   // null = HIC OLCULMEDI. 0 ("az once konustu") ile ayni sey degil.
   const never = collector?.price_silent_s == null;
   const live = never ? 0 : Math.max(tracked - silent, 0);
+  // SESSIZLIGI EN SESSIZ SEMBOL ANLATIR. `price_silent_s` EN TAZE
+  // sembolun yasidir: uc sembol akarken dorduncusu bir saattir olu olsa
+  // bile 0'a yakin kalir ve etiket onu "kac saniyedir sessiz" diye
+  // okutuyordu - "1/4 sembol · 0 sn sessiz". Bir sayi, etiketinin
+  // sordugu sorudan baskasini cevaplamamali.
+  const silentAge = typeof collector?.price_silent_max_s === "number"
+    ? collector.price_silent_max_s : null;
   const note = never
     ? (silent > 0 ? "hiç tick gelmedi" : "henüz tick yok")
-    : (silent > 0 ? `${Math.round(collector.price_silent_s)} sn sessiz`
-      : "akıyor");
-  return { live, tracked, note, never, warn: silent > 0 };
+    : silent > 0
+      // Olcu yayinlanmamissa SAYI UYDURULMAZ; kac sembolun sustugu yine yazilir.
+      ? (silentAge == null ? `${silent} sembol sessiz`
+        : `en sessizi ${span(silentAge)}dır sessiz`)
+      : "akıyor";
+  return { live, tracked, note, never, silentAge, warn: silent > 0 };
 }
 
 /**

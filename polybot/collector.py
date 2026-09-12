@@ -478,6 +478,26 @@ class Collector:
             return None
         return time.monotonic() - max(self._price_seen.values())
 
+    def _price_silent_max_s(self) -> float | None:
+        """EN SESSIZ beklenen sembolun yasi; hic tick yoksa `None`.
+
+        `_price_silent_s` ile AYRI SORU: o "en son ne zaman tick geldi"yi
+        cevaplar ve dort sembolden biri akarken 0'a yakin kalir. Serit
+        ise o sayiyi "kac saniyedir sessiz" diye okutuyordu, yani
+        "1/4 sembol - 0 sn sessiz" yazabiliyordu: sayi, etiketinin
+        sordugu sorudan baskasini cevapliyordu.
+
+        Hic konusmamis bir sembolun yasi SUREC BASLANGICINDAN olculur -
+        bilinen en iyi alt sinir odur. `_price_seen`te olmadigi icin 0
+        saymak, olu bir sembolu akiyor gibi okuturdu.
+        """
+        if not self._price_seen:
+            return None
+        now = time.monotonic()
+        expected = symbols_for(self.config.assets) or sorted(self._price_seen)
+        return max(now - self._price_seen.get(symbol, self._started_at)
+                   for symbol in expected)
+
     def handle_book_message(self, msg, tokens=None) -> None:
         """CLOB mesajini isler. ARSIVE DEFTER YAZMAZ.
 
@@ -620,7 +640,14 @@ class Collector:
             "price_symbols_silent": len(silent_symbols),
             "silent_price_symbols": silent_symbols[:SILENT_TOKEN_SAMPLE],
             # `None` = hic tick gelmedi (olculmedi), 0.0 = az once geldi.
+            # IKI AYRI SORU, IKI AYRI SAYI: `price_silent_s` EN TAZE
+            # sembolun yasi ("besleme en son ne zaman konustu"),
+            # `price_silent_max_s` EN SESSIZ sembolunki ("en uzun
+            # susan kac saniyedir susuyor"). Tek sayiyla gosterilirse
+            # "1/4 sembol - 0 sn sessiz" gibi kendi kendini yalanlayan
+            # bir satir cikiyordu.
             "price_silent_s": self._price_silent_s(),
+            "price_silent_max_s": self._price_silent_max_s(),
             "price_silence_threshold_s": PRICE_SILENCE_S,
             # `price_silent_s` null'inin IKI okumasi vardi: "daha yeni
             # basladik" ve "bu besleme hic konusmadi". Ayrimi bu iki alan

@@ -1635,3 +1635,53 @@ def test_every_unrecognised_restart_is_logged_not_just_the_first(tmp_path, caplo
     # Kacinci oldugu da yazilmali: "yine oldu" ile "3. kez oldu" ayri.
     assert "3" in hits[-1].getMessage()
     archive.close()
+
+
+def test_the_most_silent_symbol_has_its_own_number(tmp_path):
+    """"1/4 sembol · 0 sn sessiz" yazilabiliyordu.
+
+    `price_silent_s` EN TAZE sembolun yasidir; serit ise onu sessizlik
+    SURESI diye okutuyordu. Uc sembol akarken dorduncusu bir saattir olu
+    olsa bile sayi 0 kalir - yani sayi, etiketinin sordugu sorudan BASKA
+    bir soruyu cevapliyordu.
+
+    Ikisi AYRI SORU ve ikisi de yayinlanir: "en son ne zaman tick geldi"
+    ile "en sessiz sembol kac saniyedir susuyor".
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    now = time.monotonic()
+    for symbol in ("btcusdt", "ethusdt", "solusdt", "xrpusdt"):
+        c._price_seen[symbol] = now
+    c._price_seen["xrpusdt"] = now - 3600.0
+
+    st = c.feed_status()
+    assert st["price_silent_s"] < collector.PRICE_SILENCE_S
+    assert st["price_silent_max_s"] >= 3600.0
+    archive.close()
+
+
+def test_a_symbol_that_never_ticked_counts_from_process_start(tmp_path):
+    """Hic konusmamis bir sembolun sessizligi OLCULEBILIR: sureci ayaga
+    kalktigindan beri. `_price_seen`te olmadigi icin sifir gostermek,
+    olu bir sembolu akiyor gibi okuturdu."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._started_at = time.monotonic() - 900.0
+    c._price_seen["btcusdt"] = time.monotonic()
+
+    st = c.feed_status()
+    assert st["price_silent_s"] < 1.0
+    assert st["price_silent_max_s"] >= 900.0
+    archive.close()
+
+
+def test_an_unmeasured_feed_has_no_silence_number_at_all(tmp_path):
+    """Hic tick gelmemisken iki sayi da `None`: "olculmedi" ile "0 saniye"
+    tek sayiya cokmemeli."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    st = c.feed_status()
+    assert st["price_silent_s"] is None
+    assert st["price_silent_max_s"] is None
+    archive.close()

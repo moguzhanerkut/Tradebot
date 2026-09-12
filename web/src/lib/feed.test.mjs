@@ -232,3 +232,25 @@ test("kirilim yoksa hucre yine de toplami yazar", () => {
   assert.match(cell.text, /2/);
   assert.equal(cell.warn, true);
 });
+
+test("bir sembol olurken serit '0 sn sessiz' YAZAMAZ", () => {
+  // `price_silent_s` EN TAZE sembolun yasi. Uc sembol akarken dorduncusu
+  // bir saattir olu olsa bile o sayi 0'dir; etiket ise sessizlik suresi
+  // diye okutuyordu. Sessizligi EN SESSIZ sembol anlatir.
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 3,
+    price_silent_s: 0.0, price_silent_max_s: 3600,
+  });
+  assert.equal(cell.live, 1);
+  assert.equal(cell.warn, true);
+  assert.doesNotMatch(cell.note, /^0 sn/);
+  assert.match(cell.note, /3600|60 dakika|1 saat/);
+});
+
+test("en sessiz sembol olcusu yoksa hucre sayi UYDURMAZ", () => {
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 3, price_silent_s: 0.0,
+  });
+  assert.equal(cell.warn, true);
+  assert.doesNotMatch(cell.note, /0 sn/);
+});
