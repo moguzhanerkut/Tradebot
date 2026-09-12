@@ -203,6 +203,22 @@ FRESH_BOOK_AGE_S = 2.0
 # cevirebilir - dolayisiyla gorunmeden gecmemeli.
 BUCKET_BRIER_GAP = 0.01
 
+# Model piyasadan KAC KAT daha emin olunca rapor GURULTU CIKARIR.
+#
+# BU BIR KAPI SARTI DEGIL, BIR GORUNURLUK ALETIDIR. Sigma'nin dis
+# referansi `fair_value`da (bkz. `MIN_SIGMA_REALIZED_RATIO`); buradaki
+# sayi baska bir soruyu sorar: uretilen OLASILIK, piyasanin fiyatina
+# gore ne kadar uc? Olculen bir ornekte model 0.000042, piyasa 0.035
+# diyordu - 800 KAT daha emin - ve bu hicbir yerde isaretlenmiyordu.
+#
+# NEDEN 10: modelin olculen Brier ustunlugu 0.01 mertebesinde. 10 katlik
+# bir kuyruk orani, piyasanin %3.5 dedigi bir olaya model %0.35 diyor
+# demektir - yani piyasa bir BUYUKLUK MERTEBESI yaniliyor. Boyle bir
+# iddia dogru olsaydi Brier farki 0.01'in cok ustunde olurdu; olmadigina
+# gore o kendinden eminlik BILGI DEGIL. 10, "bir buyukluk mertebesi"nin
+# kendisi; olculen canli ornek onun iki mertebe otesindeydi.
+MODEL_CONFIDENCE_RATIO_ALARM = 10.0
+
 BUCKET_FRESH = "cift_tarafli_taze"
 BUCKET_STALE = "cift_tarafli_bayat"
 # TEK TARAFLI DA YASA GORE AYRILIR. Onceki hali tek tarafli defterleri
@@ -288,6 +304,37 @@ def brier_by_bucket(
             brier_score([o.market_prob for o in rows], outcomes),
             brier_score([o.model_prob for o in rows], outcomes))
     return out
+
+
+def confidence_ratio(obs: Observation) -> float:
+    """Model, piyasadan KAC KAT daha emin - kuyruk olasiliklarinin orani.
+
+        oran = min(piyasa, 1-piyasa) / min(model, 1-model)
+
+    KESINLIGI OLCER, ANLASMAYI DEGIL. Model 0.99 ve piyasa 0.01 derken
+    oran 1.0'dir: ikisi de ayni derecede emin, yalnizca ZIT yonde. "Ayni
+    seyi mi soyluyorlar" sorusunu Brier cevapliyor; bu sayi ona
+    karismamali, yoksa tek sayi iki soruya cevap verirdi.
+
+    Model tam 0.0/1.0 derken piyasa hala belirsizse oran SONSUZDUR ve
+    oyle doner. Sonlu bir sayiya yuvarlamak, olcegin en ucundaki vakayi
+    en sakin satira cevirirdi.
+    """
+    model_tail = min(obs.model_prob, 1.0 - obs.model_prob)
+    market_tail = min(obs.market_prob, 1.0 - obs.market_prob)
+    if model_tail <= 0.0:
+        # Ikisi de kesinse oran 1: "esit derecede emin".
+        return math.inf if market_tail > 0.0 else 1.0
+    return market_tail / model_tail
+
+
+def overconfident_count(
+    observations: Sequence[Observation],
+    threshold: float = MODEL_CONFIDENCE_RATIO_ALARM,
+) -> int:
+    """Modelin piyasadan `threshold` kattan fazla emin oldugu gozlem sayisi."""
+    return sum(1 for o in observations
+               if confidence_ratio(o) > threshold)
 
 
 class GateFailure(StrEnum):
@@ -600,6 +647,30 @@ class ProofGateReport:
                      f"(esik {BUCKET_BRIER_GAP:.5f}) -> {verdict}")
         return lines
 
+    def _confidence_line(self) -> str:
+        """Modelin piyasadan KAC KAT daha emin oldugu - gorunurluk aleti.
+
+        HER ZAMAN BASILIR. Satirin YOKLUGU ile "hicbiri esigi asmadi"
+        ayni goruntuyu uretirdi ve okuyan sakin olani gorurdu; bu
+        dosyadaki her sayacin kurali ayni.
+        """
+        label = "model piyasadan daha emin"
+        if not self.observations:
+            return (f"{label}: gozlem yok "
+                    f"(esik {MODEL_CONFIDENCE_RATIO_ALARM:g}x)")
+        ratios = [confidence_ratio(o) for o in self.observations]
+        over = sum(1 for r in ratios if r > MODEL_CONFIDENCE_RATIO_ALARM)
+        biggest = max(ratios)
+        biggest_text = ("sonsuz" if math.isinf(biggest)
+                        else f"{biggest:.1f}x")
+        tail = (f"esik {MODEL_CONFIDENCE_RATIO_ALARM:g}x, "
+                f"{len(ratios)} gozlem, en buyuk oran {biggest_text}")
+        if over:
+            return (f"DIKKAT - {label}: {over} gozlem esigi ASIYOR ({tail}). "
+                    f"Bu bir kapi sarti DEGIL; modelin en kendinden emin "
+                    f"oldugu yerlerin nerede oldugunu soyler.")
+        return f"{label}: esigi asan yok - 0 gozlem ({tail})"
+
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
         head = "GECTI" if self.passed else "GECMEDI"
@@ -666,6 +737,7 @@ class ProofGateReport:
                 + "  piyasa="
                 + ("yok" if k_brier is None else f"{k_brier:.5f}")
             )
+        lines.append(self._confidence_line())
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [

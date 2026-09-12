@@ -30,11 +30,14 @@ from polybot.research.proof_gate import (
     TAIL_NORMAL,
     GateConfig,
     GateFailure,
+    MODEL_CONFIDENCE_RATIO_ALARM,
     MarketExposure,
     brier_by_bucket,
+    confidence_ratio,
     build_orders,
     main,
     null_tail_probability,
+    overconfident_count,
     pnl_null_sigma,
     quote_for,
     run_proof_gate,
@@ -894,3 +897,56 @@ def test_the_fresh_bucket_boundary_is_derived_from_the_sampling_cadence():
     from polybot.core.config import Config
 
     assert FRESH_BOOK_AGE_S == pytest.approx(2.0 / Config().book_sample_hz)
+
+
+# ---- model piyasadan KAC KAT daha emin (gorunurluk aleti, kapi sarti degil)
+
+def test_the_confidence_ratio_measures_confidence_not_agreement():
+    """Ters yonlerde ayni KESINLIK, oran 1.0 verir.
+
+    Model 0.99 / piyasa 0.01 siddetle ANLASMIYOR ama ikisi de ayni
+    derecede emin. Bu sayi "ne kadar emin" sorusunu cevaplar; "ayni seyi
+    mi soyluyorlar"i Brier cevapliyor. Tek sayida toplansalardi rapor
+    ikisini de kaybederdi.
+    """
+    assert confidence_ratio(_observation(model_prob=0.99, market_prob=0.01)) \
+        == pytest.approx(1.0)
+
+
+def test_a_model_far_more_confident_than_the_market_is_counted():
+    """Olculen ornek: model 0.000042, piyasa 0.035 - 800 kat daha emin,
+    ve hicbir yerde isaretlenmiyordu."""
+    loud = _observation(model_prob=0.000042, market_prob=0.035)
+    quiet = _observation(model_prob=0.40, market_prob=0.50)
+    assert confidence_ratio(loud) > MODEL_CONFIDENCE_RATIO_ALARM
+    assert confidence_ratio(quiet) < MODEL_CONFIDENCE_RATIO_ALARM
+    assert overconfident_count([loud, quiet]) == 1
+
+
+def test_a_certain_model_against_an_uncertain_market_is_not_silently_finite():
+    """Model tam 0.0/1.0 derken piyasa hala belirsizse oran SONSUZDUR;
+    sonlu bir sayiya yuvarlamak en uc vakayi en sakin satira cevirirdi."""
+    obs = _observation(model_prob=1.0, market_prob=0.6)
+    assert confidence_ratio(obs) == math.inf
+    assert overconfident_count([obs]) == 1
+
+
+def test_the_report_says_loudly_when_the_model_outconfides_the_market(tmp_path):
+    report = _gate_with_n_markets(tmp_path, n=24)
+    loud = tuple(_bucketed(5, sides="two_sided", age_s=0.5, market_prob=0.5,
+                           model_prob=0.0001))
+    text = replace(report, observations=loud).describe()
+    line = next(x for x in text.splitlines() if "daha emin" in x)
+    assert "5" in line
+    assert str(MODEL_CONFIDENCE_RATIO_ALARM) in line or "10" in line
+
+
+def test_the_confidence_line_is_printed_even_when_nothing_crosses(tmp_path):
+    """Sifir da BASILIR: satirin YOKLUGU ile "hicbiri asmadi" ayni
+    goruntuyu uretirdi ve okuyan sakin olani gorurdu."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    calm = tuple(_bucketed(5, sides="two_sided", age_s=0.5, market_prob=0.5,
+                           model_prob=0.45))
+    text = replace(report, observations=calm).describe()
+    line = next(x for x in text.splitlines() if "daha emin" in x)
+    assert "0 gozlem" in line
