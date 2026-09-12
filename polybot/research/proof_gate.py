@@ -150,9 +150,15 @@ BUCKET_BRIER_GAP = 0.01
 
 BUCKET_FRESH = "cift_tarafli_taze"
 BUCKET_STALE = "cift_tarafli_bayat"
-BUCKET_ONE_SIDED = "tek_tarafli"
+# TEK TARAFLI DA YASA GORE AYRILIR. Onceki hali tek tarafli defterleri
+# tek bir sayida topluyordu: 0,2 saniyelik bir defterle 29,5 saniyelik
+# bir defter ayni kovaya giriyordu - yani ayrimin var olma sebebi olan
+# karisim, bir kova asagida oldugu gibi duruyordu.
+BUCKET_ONE_SIDED_FRESH = "tek_tarafli_taze"
+BUCKET_ONE_SIDED_STALE = "tek_tarafli_bayat"
 # Rapordaki SIRA: en bilgili kotasyondan en az bilgiliye.
-BUCKET_ORDER = (BUCKET_FRESH, BUCKET_STALE, BUCKET_ONE_SIDED)
+BUCKET_ORDER = (BUCKET_FRESH, BUCKET_STALE,
+                BUCKET_ONE_SIDED_FRESH, BUCKET_ONE_SIDED_STALE)
 
 
 @dataclass(frozen=True)
@@ -175,10 +181,17 @@ class BucketBrier:
 
 
 def quote_bucket(obs: Observation) -> str:
-    """Gozlemin piyasa kotasyonunun NEREDEN geldigi."""
+    """Gozlemin piyasa kotasyonunun NEREDEN geldigi.
+
+    IKI SORU, IKI EKSEN: defterin kac tarafi var (bilgi genisligi) ve
+    kotasyon kac saniye eski (bilgi tazeligi). Ikisi tek eksene
+    indirgenirse -tek taraflilarin tamami tek kovada- yas karisimi tam
+    da olculmek istenen yerde gorunmez olur.
+    """
+    fresh = obs.book_age_s <= FRESH_BOOK_AGE_S
     if obs.book_sides != "two_sided":
-        return BUCKET_ONE_SIDED
-    return BUCKET_FRESH if obs.book_age_s <= FRESH_BOOK_AGE_S else BUCKET_STALE
+        return BUCKET_ONE_SIDED_FRESH if fresh else BUCKET_ONE_SIDED_STALE
+    return BUCKET_FRESH if fresh else BUCKET_STALE
 
 
 def brier_by_bucket(

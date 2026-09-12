@@ -619,8 +619,8 @@ def test_market_brier_is_split_by_the_source_of_the_quote():
     assert buckets["cift_tarafli_taze"].market_brier == pytest.approx(0.01)
     assert buckets["cift_tarafli_bayat"].n == 4
     assert buckets["cift_tarafli_bayat"].market_brier == pytest.approx(0.16)
-    assert buckets["tek_tarafli"].n == 2
-    assert buckets["tek_tarafli"].market_brier == pytest.approx(0.0001)
+    assert buckets["tek_tarafli_taze"].n == 2
+    assert buckets["tek_tarafli_taze"].market_brier == pytest.approx(0.0001)
 
 
 def test_the_fresh_bucket_boundary_is_the_book_sampling_cadence():
@@ -669,3 +669,35 @@ def test_bucketing_does_not_touch_the_gate_verdict(tmp_path):
     # kalmaz, yani ayristirma bir alt kume secimi DEGILDIR.
     buckets = brier_by_bucket(report.observations)
     assert sum(b.n for b in buckets.values()) == report.sample_size
+
+
+def test_one_sided_quotes_are_split_by_age_too(tmp_path):
+    """Izgara kenarindaki tek tarafli defter de TAZE/BAYAT ayrilmali.
+
+    Duzeltmenin hedefi tam bu karisimdi: 0,2 saniyelik bir defterle 29,5
+    saniyelik bir defter ayni bilgiyi TASIMAZ. Iki tarafli kotasyonlarda
+    ayrildi, tek taraflida ayrilmadi - yani ayni kusur bir kova asagida
+    yasamaya devam ediyordu.
+    """
+    obs = (_bucketed(3, sides="bid_only", age_s=0.2, market_prob=0.9)
+           + _bucketed(5, sides="ask_only", age_s=29.5, market_prob=0.6))
+    buckets = brier_by_bucket(obs)
+
+    assert buckets["tek_tarafli_taze"].n == 3
+    assert buckets["tek_tarafli_taze"].market_brier == pytest.approx(0.01)
+    assert buckets["tek_tarafli_bayat"].n == 5
+    assert buckets["tek_tarafli_bayat"].market_brier == pytest.approx(0.16)
+    assert "tek_tarafli" not in buckets
+
+
+def test_the_one_sided_freshness_boundary_is_the_two_sided_one(tmp_path):
+    """Tek sayi, iki kovada AYNI sinirla ayrilir: ikinci bir tazelik
+    tanimi, raporu okuyanin hangi sinirdan bahsedildigini bilememesi
+    demektir."""
+    obs = (_bucketed(1, sides="bid_only", age_s=FRESH_BOOK_AGE_S,
+                     market_prob=0.9)
+           + _bucketed(1, sides="bid_only", age_s=FRESH_BOOK_AGE_S + 0.01,
+                       market_prob=0.9))
+    buckets = brier_by_bucket(obs)
+    assert buckets["tek_tarafli_taze"].n == 1
+    assert buckets["tek_tarafli_bayat"].n == 1
