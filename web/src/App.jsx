@@ -8,68 +8,19 @@ import PriceChart from "./components/PriceChart";
 import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
-import { ageSeconds, clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
+import { headerStatus } from "./lib/feed";
+import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
+import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
 
 // Toplayici defteri saniyede bir orneklier; daha sik cekmek yeni satir getirmez.
 const BOOK_MS = 1000;
 const TRADES_MS = 3000;
 const PRICES_MS = 5000;
 const MARKETS_MS = 15000;
-// Son kayit bundan eskiyse akis durmus sayilir (1 Hz kadans + paylar).
-const STALE_S = 15;
 
-// Toplayici durumu: sessiz token'lar ve KALICI satir kaybi arsivden okunamaz
-// (bkz. polybot/collector.py::Collector.feed_status). Ayri surecte kosan bir
-// API bunu bilemez ve `null` doner - "sifir" degil.
-function status(health, connected, nowMs) {
-  if (!connected) {
-    return {
-      text: "bağlantı yok",
-      dot: "bg-ask",
-      detail: "Sunucu kapalı. Başlatmak için: uvicorn polybot.api.server:app_factory --factory",
-    };
-  }
-  if (health?.ok === false) {
-    return {
-      text: "arşiv kilitli",
-      dot: "bg-warn",
-      detail: "Toplayıcı arşiv dosyasını yazarken tutuyor; okuma kilidi kalkınca bağlanır.",
-    };
-  }
-  const age = ageSeconds(health?.last_book_ts ?? health?.last_price_ts, nowMs);
-  if (age == null) return { text: "arşiv boş", dot: "bg-faint", detail: null };
-  if (age > STALE_S) {
-    return {
-      text: "veri durdu",
-      dot: "bg-warn",
-      detail: `Son kayıt ${Math.round(age)} saniye önce.`,
-    };
-  }
-  const col = health?.collector;
-  // Düşen satır KALICI kayıptır: arşivde iz bırakmaz, sadece burada görünür.
-  if (col?.dropped_total > 0) {
-    return {
-      text: "satır kaybı",
-      dot: "bg-ask",
-      detail: `Arşiv tamponu ${count(col.dropped_total)} satırı kalıcı olarak düşürdü. Sink yazmıyor: disk dolu ya da DB kolu kapalı olabilir.`,
-    };
-  }
-  // "Kısmi" ile "tam" toplama ayırt edilebilmeli: son kayıt zamanı bütün
-  // token'ların MAX'ı olduğu için 48 token'ın 8'i tamamen sussa bile taze
-  // kalır ve bu satır yeşil görünürdü.
-  //
-  // Ölçüt token değil PARÇA: tek bir token'ın susması olağandır (henüz işlem
-  // görmeyen market hiç güncelleme üretmez, defteri gerçekten değişmiyordur).
-  // Bir bağlantı parçasının TAMAMEN susması ise ölü bağlantı demektir.
-  if (col?.shards_silent > 0) {
-    return {
-      text: "kısmi arşivleme",
-      dot: "bg-warn",
-      detail: `${col.shards_tracked} CLOB bağlantısının ${col.shards_silent} tanesi ${Math.round(col.silence_threshold_s ?? 30)} saniyedir tek mesaj getirmiyor. O token'lar arşivde "defter değişmedi" ile aynı şekle bürünür; toplayıcı aboneliği yeniliyor.`,
-    };
-  }
-  return { text: "arşivliyor", dot: "bg-bid", detail: null };
-}
+// Baslik durumu `lib/feed.js`e tasindi: iki beslemenin AYRI sorulmasi bir
+// karar ve bu dosyada sinanamiyordu (JSX'i `node --test` kosmuyor).
+// Bkz. web/src/lib/feed.test.mjs.
 
 /** Toplayıcının kendi sayaçları: arşivden okunamayan, ama en çok önemli olanlar. */
 function FeedStrip({ collector }) {
@@ -77,6 +28,8 @@ function FeedStrip({ collector }) {
   const deadShard = collector.shards_silent > 0;
   const quiet = collector.tokens_silent > 0;
   const dropped = collector.dropped_total > 0;
+  // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi" degil.
+  const mute = collector.price_symbols_silent > 0;
   return (
     <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-rule px-4 py-2 text-micro">
       <span className={deadShard ? "text-warn" : "text-dim"}>
@@ -94,6 +47,23 @@ function FeedStrip({ collector }) {
           {count(collector.tokens_live)}/{count(collector.tokens_tracked)}
         </span>
         {quiet ? ` · ${count(collector.tokens_silent)} sessiz` : ""}
+      </span>
+      {/* SPOT BESLEMESI AYRI BIR HUCRE. Defter sayaçları taze dururken bu
+          besleme ölebiliyor (ölçüldü: 6.990 saniye) ve modelin strike'ı,
+          spot'u ve sigma'sı yalnızca buradan geliyor — yani susarsa
+          hiçbir market fiyatlanamaz. */}
+      <span className={mute ? "text-warn" : "text-dim"}>
+        Spot beslemesi{" "}
+        <span className="num text-ink">
+          {count((collector.price_symbols_tracked ?? 0) - (collector.price_symbols_silent ?? 0))}/
+          {count(collector.price_symbols_tracked ?? 0)}
+        </span>
+        {" sembol"}
+        {collector.price_silent_s == null
+          ? " · henüz tick yok"
+          : mute
+            ? ` · ${Math.round(collector.price_silent_s)} sn sessiz`
+            : " akıyor"}
       </span>
       <span className={dropped ? "text-ask" : "text-dim"}>
         Düşen satır <span className="num text-ink">{count(collector.dropped_total)}</span>
@@ -144,12 +114,13 @@ export default function App() {
 
   // Secim slug uzerinden tutulur: liste 15 saniyede bir tazelenir ve nesne
   // kimligi degisir, secim kaymamali. Secili slug listeden dustuyse (ya da
-  // henuz secim yoksa) suren ilk markete duser - render sirasinda turetilir,
-  // efektle degil, yoksa her tazelemede fazladan bir render turu olurdu.
-  const fallback = rows.find(
-    (m) => new Date(m.range_end).getTime() > nowMs) ?? rows[0];
+  // henuz secim yoksa) GERCEKTEN SUREN markete duser - render sirasinda
+  // turetilir, efektle degil, yoksa her tazelemede fazladan bir render
+  // turu olurdu. Onceki kural "bitisi gelecekte olan ilk market" idi ve
+  // HENUZ ACILMAMIS markete dusuyordu: acilista bos grafik (bkz.
+  // lib/market.js).
   const market =
-    rows.find((m) => m.slug === slug) ?? fallback ?? null;
+    rows.find((m) => m.slug === slug) ?? pickDefault(rows, nowMs);
   const token = market ? (side === "up" ? market.token_up : market.token_down) : null;
   const symbol = market ? symbolFor(market.asset) : null;
 
@@ -162,11 +133,11 @@ export default function App() {
     symbol ? `/api/prices?limit=900&symbol=${encodeURIComponent(symbol)}` : null,
     PRICES_MS, []);
 
-  const st = status(health, connected, nowMs);
-  const remaining = market
-    ? (new Date(market.range_end).getTime() - nowMs) / 1000
-    : null;
-  const live = remaining != null && remaining > 0;
+  const st = headerStatus(health, connected, nowMs);
+  // UC HAL, UC AYRI GORUNUM. `live`/`degil` ikilisi acilmamis marketi
+  // "bitti" diye gosteriyordu.
+  const state = marketState(market, nowMs);
+  const remaining = secondsTo(market, nowMs);
   const lastPrice = prices?.length ? prices[prices.length - 1].price : null;
   const empty = health?.ok && !health.markets && !health.prices;
 
@@ -182,8 +153,12 @@ export default function App() {
         <div className="flex items-center gap-2">
           <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} aria-hidden="true" />
           <span className="text-micro text-ink">{st.text}</span>
+          {/* IKI DAMGA, IKI BESLEME. Tek bir damga (ve ustelik
+              `defter ?? fiyat` gibi bir yedekleme) fiyat beslemesinin
+              sustugunu HIC gosteremiyordu. */}
           <span className="num text-micro text-faint">
-            {clock(health?.last_book_ts ?? health?.last_price_ts)} UTC
+            defter {clock(health?.last_book_ts)} · spot{" "}
+            {clock(health?.last_price_ts)} UTC
           </span>
         </div>
       </header>
@@ -267,13 +242,17 @@ export default function App() {
                   <div className="text-right">
                     <div
                       className={`num text-[1.75rem] leading-none ${
-                        live ? "text-ink" : "text-faint"
+                        state === ENDED ? "text-faint" : "text-ink"
                       }`}
                     >
-                      {live ? mmss(remaining) : "kapandı"}
+                      {state === ENDED ? "kapandı" : mmss(remaining)}
                     </div>
                     <div className="label mt-1">
-                      {live ? "bitişe kalan" : "arşivde"}
+                      {state === LIVE
+                        ? "bitişe kalan"
+                        : state === PENDING
+                          ? "açılışa kalan"
+                          : "arşivde"}
                     </div>
                   </div>
                 </div>

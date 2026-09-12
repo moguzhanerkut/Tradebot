@@ -1,4 +1,5 @@
 import { horizon, mmss } from "../lib/format";
+import { ENDED, LIVE, PENDING, marketState, secondsTo } from "../lib/market";
 
 /**
  * Bir marketin zaman cizgisi. Dolgu range_start'tan bu ana kadar ilerler;
@@ -24,11 +25,20 @@ function Timeline({ startMs, endMs, twapS, nowMs }) {
   );
 }
 
+// UC HAL, UC AYRI SATIR. Once iki tane vardi: "canli" ya da "bitti". Aralik
+// henuz ACILMAMIS bir market ikincisine dusuyordu - yani baslamamis bir sey
+// bitmis gorunuyordu ve listede en uste o geliyordu (bkz. lib/market.js).
+const LABEL = {
+  [PENDING]: "açılmadı",
+  [ENDED]: "bitti",
+};
+
 function MarketRow({ market, selected, onSelect, nowMs }) {
   const startMs = new Date(market.range_start).getTime();
   const endMs = new Date(market.range_end).getTime();
-  const remaining = (endMs - nowMs) / 1000;
-  const live = nowMs >= startMs && nowMs < endMs;
+  const state = marketState(market, nowMs);
+  const remaining = secondsTo(market, nowMs);
+  const live = state === LIVE;
   const inTwap = live && remaining <= market.twap_window_s;
 
   return (
@@ -50,10 +60,20 @@ function MarketRow({ market, selected, onSelect, nowMs }) {
         <span
           className={
             "num text-[0.8125rem] " +
-            (!live ? "text-faint" : inTwap ? "text-pulse" : "text-dim")
+            (state === ENDED
+              ? "text-faint"
+              : state === PENDING
+                ? "text-dim"
+                : inTwap ? "text-pulse" : "text-dim")
           }
         >
-          {live ? mmss(remaining) : "bitti"}
+          {/* Acilmamis market GERI SAYAR, ama acilisa: "bitti" ile ayni
+              hucrede olsalar da ayni sey degiller, bu yuzden etiket de
+              sayinin yaninda durur. */}
+          {live ? mmss(remaining) : LABEL[state] ?? "—"}
+          {state === PENDING && remaining != null
+            ? ` ${mmss(remaining)}`
+            : ""}
         </span>
       </div>
 
