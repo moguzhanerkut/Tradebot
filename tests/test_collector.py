@@ -24,6 +24,7 @@ from polybot.collector import Collector
 from polybot.core.config import Config
 from polybot.core.types import BookLevel, BookSnapshot, Market, PriceTick
 from polybot.feed.clob_ws import OrderBook
+from polybot.feed.rtds import symbols_for
 from polybot.store.writer import Archive
 
 FIX = Path(__file__).parent / "fixtures" / "clob_capture.json"
@@ -1494,4 +1495,53 @@ def test_feed_status_counts_rtds_silence_restarts_apart_from_errors(tmp_path):
     assert st["rtds_restarts_error"] == 1
     # CLOB sayaci ayri kalmali: ucuncu bir besleme ikisine karismaz.
     assert st["clob_restarts"] == 0
+    archive.close()
+
+
+# ------------- "henuz tick yok" SONSUZA KADAR surmez: acilis payi biter
+
+def test_a_feed_that_never_ticked_becomes_loud_after_the_startup_grace(tmp_path):
+    """Hic tick getirmemis bir besleme, bir dakika sonra "henuz" degildir.
+
+    Senaryo: RTDS URL'i yanlis yapilandirilmis ya da DNS ile engellenmis.
+    Toplayici butun gun kosar, arsiv kilidini tutar, `_price_seen` bos
+    kaldigi icin `price_symbols_silent` 0 doner, `/api/health` "0 sessiz"
+    der - ve HER MARKET `no_ticks` ile duser. "Olculmedi" ile "saglikli"
+    tek duruma cokmustu ve gorunen sakin olandi.
+
+    Acilis payindan sonra bu durum ARIZADIR: butun beklenen semboller
+    sessiz sayilir.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._started_at = time.monotonic() - 10 * collector.PRICE_STARTUP_GRACE_S
+
+    st = c.feed_status()
+    assert st["price_symbols_silent"] == len(symbols_for(c.config.assets))
+    assert "btcusdt" in st["silent_price_symbols"]
+    # `price_silent_s` HALA None: "olculmedi" ile "0 saniye once konustu"
+    # ayni sayiya cokmemeli. Ayrimi tasiyan alan ayri.
+    assert st["price_silent_s"] is None
+    assert st["price_never_ticked"] is True
+    assert st["price_startup_grace_s"] == collector.PRICE_STARTUP_GRACE_S
+    archive.close()
+
+
+def test_the_startup_grace_keeps_a_fresh_collector_quiet(tmp_path):
+    """Yeni ayaga kalkmis bir toplayici, olmus bir feed gibi gorunmemeli."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    st = c.feed_status()
+    assert st["price_symbols_silent"] == 0
+    assert st["price_never_ticked"] is True
+    archive.close()
+
+
+def test_a_feed_that_has_ticked_is_not_called_never_ticked(tmp_path):
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c.handle_price(PriceTick(collector.utc_now(), "polymarket_rtds",
+                             "btcusdt", 65536.0))
+    st = c.feed_status()
+    assert st["price_never_ticked"] is False
     archive.close()

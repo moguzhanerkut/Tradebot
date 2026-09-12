@@ -50,6 +50,33 @@ export function feedAges(health, nowMs) {
 }
 
 /**
+ * Spot beslemesi hucresi: `{live, tracked, note, warn}`.
+ *
+ * OLCULMEMIS BESLEME AKAN BESLEME DEGILDIR. Eski hal `tracked - silent`
+ * yaziyordu ve hic tick gelmemis bir beslemede `silent` 0 oldugu icin
+ * "4/4 sembol · henüz tick yok" cikiyordu: sayi dort sembolun de aktigini
+ * soyluyor, ayni nefeste hic tick olmadigini yaziyordu. Bir sayi iki
+ * soruya cevap vermemeli - `price_silent_s` null iken akan sembol sayisi
+ * bilinmiyor DEGIL, SIFIR.
+ *
+ * "Henuz" da sonsuza kadar surmez: toplayici acilis payini gecmisse
+ * (`collector.price_symbols_silent` dolar, bkz. PRICE_STARTUP_GRACE_S)
+ * bu artik baslangic degil ARIZADIR ve hucre uyarir.
+ */
+export function spotCell(collector) {
+  const tracked = collector?.price_symbols_tracked ?? 0;
+  const silent = collector?.price_symbols_silent ?? 0;
+  // null = HIC OLCULMEDI. 0 ("az once konustu") ile ayni sey degil.
+  const never = collector?.price_silent_s == null;
+  const live = never ? 0 : Math.max(tracked - silent, 0);
+  const note = never
+    ? (silent > 0 ? "hiç tick gelmedi" : "henüz tick yok")
+    : (silent > 0 ? `${Math.round(collector.price_silent_s)} sn sessiz`
+      : "akıyor");
+  return { live, tracked, note, never, warn: silent > 0 };
+}
+
+/**
  * RTDS yeniden baglanmalarinin panoya cikan hali: `{text, warn}`.
  *
  * IKI SAYI, TEK HUCRE AMA TEK SAYI DEGIL. Sessizlik yeniden baglanmasi
@@ -94,16 +121,24 @@ export function headerStatus(health, connected, nowMs) {
   if (health?.ok === false) {
     // Arsiv kilitli: sayaclar okunamaz ama TOPLAYICI kendi beslemesini
     // biliyor. Kilit satiri sessizligi gizlememeli.
+    // IKI SESSIZLIK, IKI CUMLE. Olculmus sessizlik (`price_silent_s` bir
+    // sayi) ile HIC OLCULMEMIS besleme ayri seyler; eskiden ikincisi
+    // `typeof === "number"` kosuluna takilip HICBIR SEY yazdirmiyordu,
+    // yani "arsiv kilitli + feed hic baslamadi" tamamen sessiz bir
+    // panoydu - ve o pano dururken her market `no_ticks` ile duser.
     const quiet = typeof col?.price_silent_s === "number"
       && col.price_silent_s > PRICE_STALE_S;
+    const cell = spotCell(col);
+    const symbols = col?.price_symbols_silent
+      ? ` (${col.price_symbols_silent} sembol)` : "";
+    let spot = "";
+    if (quiet) spot = ` Spot beslemesi ${span(col.price_silent_s)}dır sessiz${symbols}.`;
+    else if (cell.never && cell.warn) spot = ` Spot beslemesi hiç tick getirmedi${symbols}.`;
     return {
       text: "arşiv kilitli",
       dot: "bg-warn",
       detail: "Toplayıcı arşiv dosyasını yazarken tutuyor; okuma kilidi kalkınca bağlanır."
-        + (quiet
-          ? ` Spot beslemesi ${span(col.price_silent_s)}dır sessiz`
-            + `${col.price_symbols_silent ? ` (${col.price_symbols_silent} sembol)` : ""}.`
-          : ""),
+        + spot,
     };
   }
 

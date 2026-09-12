@@ -110,6 +110,22 @@ SILENT_TOKEN_SAMPLE = 8
 # saniye normal kadansin otuz kati. Jittere ya da tek bir yeniden
 # baglanmaya takilmaz; gercek bir kesintiyi ilk yarim dakikasinda yakalar.
 PRICE_SILENCE_S = 30.0
+
+# ILK tick icin taninan acilis payi. Bundan sonra "henuz tick gelmedi"
+# artik bir baslangic hali DEGIL, bir ARIZADIR.
+#
+# NEDEN SINIR GEREKIYOR (bulgu, 2026-09-12): `_price_seen` bos oldugu
+# surece "sessiz sembol" listesi KOSULSUZ ve SONSUZA KADAR bos donuyordu.
+# Yani RTDS URL'i yanlis yapilandirilmis ya da DNS ile engellenmis bir
+# toplayici butun gun kosar, arsiv kilidini tutar, `/api/health` "0 sessiz"
+# der, serit "4/4 sembol" gosterir - ve her market `no_ticks` ile duser.
+# "Olculmedi" ile "saglikli" tek duruma cokuyordu ve gorunen sakin olandi.
+#
+# Sayi `rtds.SILENCE_TIMEOUT_S`ten TURETILIYOR, kopyalanmiyor: o sure
+# akisin kendi watchdog'unun sabridir. O kadar zaman gectiyse soket ya
+# hic kurulamamistir ya da kurulup susmus ve bir kez kopartilmistir;
+# iki halde de "henuz" savunulabilir bir okuma degildir.
+PRICE_STARTUP_GRACE_S = rtds.SILENCE_TIMEOUT_S
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -195,6 +211,11 @@ class Collector:
         # Baglanti bozuk diye arka arkaya atlanan kesif turu sayisi.
         self.skipped_discovery_cycles = 0
         self._tokens_changed = asyncio.Event()
+        # Toplayicinin ayaga kalktigi an. "Ilk tick henuz gelmedi"yi
+        # SINIRLAMAK icin var (bkz. PRICE_STARTUP_GRACE_S): sinirsiz bir
+        # "henuz", hic baslamamis bir beslemeyi sonsuza kadar saglikli
+        # gosteriyordu.
+        self._started_at = time.monotonic()
 
     # --- arsiv erisimi ---------------------------------------------------
 
@@ -415,14 +436,21 @@ class Collector:
         Olcut beklenen sembollerin TAMAMI (`config.assets`), gelmis
         olanlar degil: hic tick gelmemis bir sembol, "sessiz" sayilmaya
         en cok aday olanidir ve yalnizca gorulmuslere bakan bir sayac onu
-        hic gostermezdi. Ama ilk tick'ten ONCE hicbir sey sessiz
-        sayilmaz: yeni ayaga kalkmis bir toplayici, feed'i olmus bir
-        toplayici gibi gorunmemeli.
+        hic gostermezdi. Ama ilk tick'ten ONCE, ACILIS PAYI BOYUNCA
+        hicbir sey sessiz sayilmaz: yeni ayaga kalkmis bir toplayici,
+        feed'i olmus bir toplayici gibi gorunmemeli.
+
+        PAY BITINCE "henuz" BITER. Onceki hali `_price_seen` bos oldugu
+        surece kosulsuz bos liste donuyordu, yani hic baslamamis bir
+        besleme sonsuza kadar "0 sessiz sembol" olarak okunuyordu
+        (bkz. PRICE_STARTUP_GRACE_S).
         """
-        if not self._price_seen:
-            return []
         now = time.monotonic()
         expected = symbols_for(self.config.assets) or sorted(self._price_seen)
+        if not self._price_seen:
+            if now - self._started_at <= PRICE_STARTUP_GRACE_S:
+                return []
+            return list(expected)
         return [symbol for symbol in expected
                 if now - self._price_seen.get(symbol, 0.0) > threshold_s]
 
@@ -581,6 +609,12 @@ class Collector:
             # `None` = hic tick gelmedi (olculmedi), 0.0 = az once geldi.
             "price_silent_s": self._price_silent_s(),
             "price_silence_threshold_s": PRICE_SILENCE_S,
+            # `price_silent_s` null'inin IKI okumasi vardi: "daha yeni
+            # basladik" ve "bu besleme hic konusmadi". Ayrimi bu iki alan
+            # tasiyor; null'in kendisi tasiyamaz.
+            "price_never_ticked": not self._price_seen,
+            "price_startup_grace_s": PRICE_STARTUP_GRACE_S,
+            "uptime_s": time.monotonic() - self._started_at,
             "clob_streaming": self._clob_started_at is not None,
             "clob_restarts": self.clob_restarts,
             # SPOT AKISININ KESINTILERI. `price_silent_s` bunlari

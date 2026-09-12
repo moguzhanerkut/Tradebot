@@ -8,7 +8,7 @@ import PriceChart from "./components/PriceChart";
 import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
-import { headerStatus, rtdsRestartCell } from "./lib/feed";
+import { headerStatus, rtdsRestartCell, spotCell } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
 
@@ -32,8 +32,9 @@ function FeedStrip({ collector }) {
   // hucrede gorunmez: watchdog her kesintide yeniden bagladigi icin
   // `price_silent_s` esigi asmaz ve yandaki hucre "akiyor" demeye devam eder.
   const rtds = rtdsRestartCell(collector);
-  // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi" degil.
-  const mute = collector.price_symbols_silent > 0;
+  // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi"
+  // degil - ve olculmemis bir besleme AKIYOR sayilmaz (bkz. spotCell).
+  const spot = spotCell(collector);
   return (
     <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-rule px-4 py-2 text-micro">
       <span className={deadShard ? "text-warn" : "text-dim"}>
@@ -56,18 +57,13 @@ function FeedStrip({ collector }) {
           besleme ölebiliyor (ölçüldü: 6.990 saniye) ve modelin strike'ı,
           spot'u ve sigma'sı yalnızca buradan geliyor — yani susarsa
           hiçbir market fiyatlanamaz. */}
-      <span className={mute ? "text-warn" : "text-dim"}>
+      <span className={spot.warn ? "text-warn" : "text-dim"}>
         Spot beslemesi{" "}
         <span className="num text-ink">
-          {count((collector.price_symbols_tracked ?? 0) - (collector.price_symbols_silent ?? 0))}/
-          {count(collector.price_symbols_tracked ?? 0)}
+          {count(spot.live)}/{count(spot.tracked)}
         </span>
-        {" sembol"}
-        {collector.price_silent_s == null
-          ? " · henüz tick yok"
-          : mute
-            ? ` · ${Math.round(collector.price_silent_s)} sn sessiz`
-            : " akıyor"}
+        {" sembol · "}
+        {spot.note}
       </span>
       <span className={dropped ? "text-ask" : "text-dim"}>
         Düşen satır <span className="num text-ink">{count(collector.dropped_total)}</span>

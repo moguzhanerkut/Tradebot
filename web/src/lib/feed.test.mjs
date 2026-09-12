@@ -8,7 +8,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BOOK_STALE_S, PRICE_STALE_S, headerStatus, rtdsRestartCell } from "./feed.js";
+import {
+  BOOK_STALE_S, PRICE_STALE_S, headerStatus, rtdsRestartCell, spotCell,
+} from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
 const NOW = Date.parse("2026-09-12T12:00:00Z");
@@ -151,4 +153,53 @@ test("her 61 saniyede kesilen akis, yesil basligin arkasina saklanamaz", () => {
   const st = headerStatus(health, true, NOW);
   assert.notEqual(st.text, "arşivliyor");
   assert.match(st.detail, /7/);
+});
+
+
+// --- spot hucresi: olculmemis besleme AKAN besleme degildir --------------
+
+test("hic tick gelmemisken serit 4/4 DEMEZ", () => {
+  // Eski hal: `price_symbols_silent` 0 oldugu icin 4 - 0 = 4 yaziliyor,
+  // ayni nefeste "henuz tick yok" deniyordu. Sayi dort sembolun de
+  // aktigini soyluyordu; bir sayi iki soruya cevap vermemeli.
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 0,
+    price_silent_s: null, price_never_ticked: true,
+  });
+  assert.equal(cell.live, 0);
+  assert.equal(cell.tracked, 4);
+  assert.match(cell.note, /tick/i);
+});
+
+test("acilis payi bitince hic tick getirmemis besleme UYARI olur", () => {
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 4,
+    price_silent_s: null, price_never_ticked: true,
+  });
+  assert.equal(cell.live, 0);
+  assert.equal(cell.warn, true);
+});
+
+test("akan beslemede hucre dolu ve sakin", () => {
+  const cell = spotCell({
+    price_symbols_tracked: 4, price_symbols_silent: 0, price_silent_s: 1.2,
+  });
+  assert.equal(cell.live, 4);
+  assert.equal(cell.warn, false);
+});
+
+test("arsiv kilitliyken HIC tick gelmemis besleme de gorunur", () => {
+  // `price_silent_s` null oldugu icin kilit satiri eskiden hicbir sey
+  // yazmiyordu: arsiv kilitli + feed hic baslamamis = tamamen sessiz pano.
+  const health = {
+    ok: false,
+    detail: "kilitli",
+    collector: { price_silent_s: null, price_never_ticked: true,
+                 price_symbols_tracked: 4, price_symbols_silent: 4,
+                 shards_tracked: 6, shards_silent: 0 },
+  };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.text, "arşiv kilitli");
+  assert.match(st.detail, /spot/i);
+  assert.match(st.detail, /tick/i);
 });
