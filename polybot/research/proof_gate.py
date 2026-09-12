@@ -140,17 +140,37 @@ DEFAULT_MIN_COVERAGE = 0.80
 #   edge = sum_m E_m (x_m - p_m)          <- yalnizca maruziyet
 #   pnl  = edge + sum_m E_m (p_m - dolum fiyati) + rebate - ucret
 #
-# Yani ikisi, marketin KENDI fiyatina gore yakalanan marj + rebate -
-# ucret kadar ayrisir. O fark POZITIFSE - beklenen maker durumu: dolum
-# mid'in altinda ve rebate var - (b) kesinlikle (a)dan SIKIDIR ve fiili
-# bariyer `edge/sigma_0 >= 2.0` olur. Fark NEGATIFSE (dolum mid'in
-# ustunde) (a) baglar; sentetik fixture'in olculen kosumunda tam olarak
-# bu oluyor (t=7.738 iken kuyrugun ima ettigi t daha buyuk).
+# `p_m` KARAR ANINDAKI DEFTER MID'I (`Observation.market_prob`). Iki
+# sayi, marketin KENDI fiyatina gore yakalanan marj + rebate - ucret
+# kadar ayrisir ve HANGISININ BAGLADIGI O FARKIN ISARETINE, yani
+# KOSUMA baglidir:
 #
-# ISARET GARANTI DEGIL, bu yuzden iki sayi da HER ZAMAN basiliyor ve
-# kapi IKISINI birden ariyor. "2.0 tek bir bardir" cumlesi eksikti:
-# 2.0 IKI FARKLI ORANIN bariyeridir ve hangisinin bagladigi kosuma
-# gore degisir. Bkz. tests/research/test_proof_gate.py,
+#   fark > 0 (pnl > edge): dolum mid'in IYI tarafinda. (b) (a)dan SIKI,
+#                          fiili bariyer `edge/sigma_0 >= 2.0`.
+#   fark < 0 (pnl < edge): dolum mid'in KOTU tarafinda. (a) baglar,
+#                          kuyruk bari GEVSEKTIR.
+#
+# IKINCISI ISTISNA DEGIL, OLAGAN HAL - VE BU OLCULDU. `quote_for`
+# modelin fiyatindan `margin` kadar geride durup defteri IYILESTIREN bir
+# fiyat koyuyor; marketin fiyatina karsi kenari olan bir model mid'in
+# ICINDEN kote eder ve mid'in OTE tarafinda dolar. Sentetik kosumda 600
+# emrin 600'U mid'in `pnl < edge` tarafindaydi, ve olculen kosum:
+#
+#   pnl = 15.0
+#   t (pnl/sigma_0)                  = 7.73821725552934
+#   kuyruk                           = 4.742868785536874e-15  [normal]
+#   kuyrugun ima ettigi t            = 7.7459666924148...
+#   -> BAGLAYAN: t-stat; kuyruk bari daha GEVSEK.
+#
+# ISARET YINE DE GARANTI DEGIL (rebate ters yone iter), bu yuzden iki
+# sayi da HER ZAMAN basiliyor ve kapi IKISINI birden ariyor. "2.0 tek
+# bir bardir" cumlesi eksikti; "pnl > edge oldugu icin kuyruk kesinlikle
+# daha siki" cumlesi ise YANLISTI.
+#
+# KUYRUK ESIGI AYRI BIR KNOB DEGIL - DOGRULANDI:
+#   normal_tail(2.0) == 0.022750131948179216 == report.shadow_pnl_tail_alpha
+#
+# Bkz. tests/research/test_proof_gate.py,
 # `test_at_scale_the_tail_bar_is_measured_on_the_EDGE_not_the_pnl` ve
 # `test_the_two_bars_of_condition_three_are_not_the_same_number`.
 MIN_PNL_T_STAT = 2.0

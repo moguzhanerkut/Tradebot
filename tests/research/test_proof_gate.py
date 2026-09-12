@@ -1201,12 +1201,18 @@ def test_at_scale_the_tail_bar_is_measured_on_the_EDGE_not_the_pnl():
 
 
 def test_the_two_bars_of_condition_three_are_not_the_same_number(tmp_path):
-    """Gercek bir kosumda `t` ile kuyrugun ima ettigi `t` AYRISIR.
+    """Gercek bir kosumda `t` ile kuyrugun ima ettigi `t` AYRISIR - ve
+    BU KOSUMDA BAGLAYAN `t`DIR.
 
-    Aradaki fark tam olarak marketin KENDI fiyatina gore yakalanan marj
-    + rebate - ucrettir; isareti kosuma gore degisir ve SIKI OLANI
-    baglar. `MIN_PNL_T_STAT`in gerekcesi bir donem 2.0'i tek bir "bar"
-    diye sunuyordu - bu test o cumlenin gercegini kilitliyor.
+    Aradaki fark tam olarak `sum E_m (p_m - dolum) + rebate - ucret`;
+    isareti kosuma gore degisir ve SIKI OLANI baglar. `MIN_PNL_T_STAT`in
+    gerekcesi bir donem 2.0'i tek bir "bar" diye sunuyordu, sonra da
+    "`pnl > edge` oldugu icin kuyruk KESINLIKLE daha siki" diyordu -
+    ikincisi de YANLISTI ve bu test o cumlenin gercegini kilitliyor:
+    kotasyon modelin fiyatindan `margin` geride ama defteri IYILESTIREN
+    bir fiyata konuyor, yani kenari olan bir model mid'in ICINDEN kote
+    eder ve mid'in OTE tarafinda dolar. Bu kosumda 600 emrin 600'u mid'in
+    `pnl < edge` tarafindaydi.
 
     Iki sayi da rapora AYRI alanlarda giriyor; bu test ikisinin ayni
     sayiya cokmedigini zorluyor."""
@@ -1216,13 +1222,25 @@ def test_the_two_bars_of_condition_three_are_not_the_same_number(tmp_path):
     assert report.shadow_pnl_t is not None
     assert report.shadow_pnl_tail is not None
     # Kuyrugun esigi `t` esiginin ZATEN IMA ETTIGI sayi - ayri bir knob
-    # yok.
-    assert report.shadow_pnl_tail_alpha == pytest.approx(
-        normal_tail(MIN_PNL_T_STAT))
+    # yok. Deger de ADIYLA kilitli: sessizce degisirse bu satir duser.
+    assert report.shadow_pnl_tail_alpha == normal_tail(MIN_PNL_T_STAT)
+    assert report.shadow_pnl_tail_alpha == 0.022750131948179216
     # Ama olculen iki sayi ayni degil: `t` ile kuyrugun `t`si ayrisir.
     implied = normal_tail(report.shadow_pnl_t)
     assert implied > 0.0
     assert abs(report.shadow_pnl_tail / implied - 1.0) > 1e-6
+    # VE HANGISININ BAGLADIGI YAZILI - yon sinanmasaydi "ayrisiyorlar"
+    # cumlesi iki ZIT gercegi de karsilardi.
+    #
+    # `normal_tail` kesin azalan, yani kuyruk KUCULDUKCE ima ettigi `t`
+    # BUYUR. Olculen kuyruk `normal_tail(t)`den KUCUKSE `edge/sigma >
+    # pnl/sigma`, yani (b) sarti (a)dan daha RAHAT saglaniyor ve
+    # BAGLAYAN (a)dir - "pnl > edge oldugu icin kuyruk daha siki"
+    # cumlesinin TERSI. Bu kosumda olan budur.
+    assert report.shadow_pnl_tail < implied, (
+        f"kuyruk={report.shadow_pnl_tail} >= t'nin ima ettigi {implied}: "
+        f"bu kosumda `edge > pnl` ve kuyruk barinin GEVSEK oldugu iddiasi "
+        f"tutmuyor")
     # Ve rapor IKISINI DE basar - tek sayi basilsaydi hangi barin
     # bagladigi gorunmezdi.
     text = report.describe()
