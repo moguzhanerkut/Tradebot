@@ -1932,20 +1932,133 @@ _UNREAD_BY_DESIGN = {
 }
 
 
-def _dashboard_sources() -> str:
-    """Panonun KAYNAK dosyalari - TEST dosyalari HARIC.
+# Regex literalinin BASLAYABILECEGI konumlar: bir operandin
+# beklendigi yerler. `a / b` bolme, `(/ab/)` regex - ayirt edilmezse
+# regex icindeki bir tirnak, tarayicinin dize durumunu bozar.
+_JS_REGEX_PRECEDING = set("([{,;:=!&|?+-*%~^<>")
+
+
+def _strip_js_comments(source: str) -> str:
+    """JS kaynagindan YORUMLARI ayiklar; DIZELERI BILEREK BIRAKIR.
+
+    NEDEN YORUMLAR: alan-kapsama taramasi ham metinde `k not in src`
+    bakiyordu, yani YORUMDAKI bir alan adi testi GECIRIYORDU. Bugun
+    `status_schema` ilk olarak `feed.js`teki YORUMLA esliyor (gercek
+    okuma asagida); o okuma silinse test YESIL kalirdi - yani test,
+    docstring'inin iddia ettigi seyi ZORLAMIYORDU.
+
+    NEDEN DIZELER DEGIL - VE BU BIR EKSIKLIK DEGIL, OLCULMUS BIR
+    GERCEK: pano alanlarin bir kismini DIZE ANAHTARIYLA okuyor
+    (`measured(collector, "status_schema")`). Dizeleri de ayiklamak
+    GERCEK okumalari gorunmez kilar ve test, okunan bir alani
+    "okunmuyor" diye yanlis suclardi. Dolayisiyla testin iddiasi
+    sudur ve bundan fazlasi DEGILDIR: her alan adi, YORUM OLMAYAN bir
+    yerde gecmeli. Bir dizede gecen ad hala "okundu" sayilir.
+
+    Sablon literalleri (`...`) butunuyle dize sayilir: icindeki
+    `${...}` parcalarina girilmez. Bu da ayni yonde muhafazakardir -
+    ad KALIR, yani test bir seyi yanlislikla "okunmuyor" diye
+    suclamaz.
+    """
+    out: list[str] = []
+    i, n = 0, len(source)
+    prev = ""                      # son ANLAMLI (bosluk disi) karakter
+    while i < n:
+        c = source[i]
+        if c == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and source[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
+                i += 1
+            i += 2
+            out.append(" ")
+            continue
+        if c in "\"'`":
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    out.append(source[i:i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                i += 1
+                if source[i - 1] == quote:
+                    break
+            prev = quote
+            continue
+        if c == "/" and (prev == "" or prev in _JS_REGEX_PRECEDING):
+            out.append(c)
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    out.append(source[i:i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                i += 1
+                if source[i - 1] in ("/", "\n"):
+                    break
+            prev = "/"
+            continue
+        out.append(c)
+        if not c.isspace():
+            prev = c
+        i += 1
+    return "".join(out)
+
+
+def _dashboard_sources(*, strip_comments: bool = True) -> str:
+    """Panonun KAYNAK dosyalari - TEST dosyalari HARIC, YORUMSUZ.
 
     Test fixture'lari sayilsaydi bu test hicbir sey olcmezdi: onceki
     durumda `feed.test.mjs` fixture'larinda `price_never_ticked: true`
     geciyordu ve alan hicbir yerde OKUNMUYORDU; fixture, tuketildigi
-    IZLENIMINI yaratiyordu.
+    IZLENIMINI yaratiyordu. Ayni gerekce YORUMLAR icin de gecerli -
+    bkz. `_strip_js_comments`.
     """
     root = Path(__file__).resolve().parents[1] / "web" / "src"
-    return "\n".join(
+    raw = "\n".join(
         path.read_text(encoding="utf-8")
         for path in sorted(root.rglob("*"))
         if path.suffix in (".js", ".jsx", ".mjs")
         and not path.name.endswith(".test.mjs"))
+    return _strip_js_comments(raw) if strip_comments else raw
+
+
+def test_a_field_name_that_only_appears_in_a_comment_is_not_a_read():
+    """Tarama YORUMLARI ayiklar, DIZELERI birakir.
+
+    Ayiklamasaydi bir alani SILMEK testi yesil birakirdi: adi bir
+    yorumda geciyorsa "okunuyor" sayilirdi."""
+    src = (
+        '// status_schema burada yalnizca YORUMDA geciyor\n'
+        '/* price_silent_s blok yorumda */\n'
+        'const v = measured(collector, "uptime_s");\n'
+        'const u = "http://example.com/x";\n'
+        'const w = API.replace(/^http["\']/, "ws");\n'
+        'const q = total / count;\n'
+    )
+    stripped = _strip_js_comments(src)
+    assert "status_schema" not in stripped
+    assert "price_silent_s" not in stripped
+    # Gercek okuma bir DIZE anahtari: kalmak ZORUNDA.
+    assert '"uptime_s"' in stripped
+    # Dize icindeki `//` bir yorum DEGIL.
+    assert "http://example.com/x" in stripped
+    # Regex literali dize durumunu bozmadi, bolme de yanlis okunmadi.
+    assert "total / count" in stripped
+
+
+def test_the_dashboard_scan_really_strips_something():
+    """Ayiklayici gercek kaynakta CALISIYOR: hicbir sey ayiklamayan bir
+    ayiklayici, testin iddiasini sessizce eski haline dondururdu."""
+    raw = _dashboard_sources(strip_comments=False)
+    assert len(_dashboard_sources()) < len(raw)
 
 
 def test_every_published_feed_status_field_is_read_by_a_surface(tmp_path):
@@ -1963,6 +2076,8 @@ def test_every_published_feed_status_field_is_read_by_a_surface(tmp_path):
     keys = set(c.feed_status())
     archive.close()
 
+    # YORUMSUZ kaynak: bir alanin adi yalnizca yorumda geciyorsa o alan
+    # OKUNMUYOR demektir (bkz. `_strip_js_comments`).
     src = _dashboard_sources()
     unread = {k for k in keys if k not in src} - set(_UNREAD_BY_DESIGN)
     assert not unread, (
