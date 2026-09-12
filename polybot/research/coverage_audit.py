@@ -26,9 +26,26 @@ HER AILE KENDI AKISINDA OLCULUR. Bu dosyanin ilk yazimi, DEFTER
 akisindan dusen bir marketi SPOT boslugu ile "aciklanmis" sayiyordu -
 yani tek bir olcum iki ayri soruya cevap veriyordu ve cevap her zaman
 "evet" cikiyordu. Artik fiyat ailesi spot boslugu ile, defter ailesi
-defter boslugu ile olculuyor; ikisi ayri alanlarda ve ikisi de her
-markette basiliyor. Kendi akisinda OLCULEBILIR bir bosluk bulunmayan
-market, iddianin TUTMADIGI yerdir ve gurultulu yazilir.
+defter boslugu ile olculuyor. HER MARKETTE TEK BIR OLCU BASILIR ve o
+olcu, hukmu VEREN olcudur; yaninda hangi AKISTA ve hangi ARALIKTA
+olculdugu yazar. (Bir donem iki olcu birden basiliyordu - okuyan "dogru
+akista mi olculdu" diye sorabilsin diye - ama ikisinin de etiketi yoktu
+ve hangisinin karari verdigi satirdan okunamiyordu.) Kendi akisinda
+OLCULEBILIR bir bosluk bulunmayan market, iddianin TUTMADIGI yerdir ve
+gurultulu yazilir.
+
+HER SEBEP KENDI ARALIGINDA OLCULUR. Bunun ikinci yarisi daha inceydi
+ve canli arsivde olculerek bulundu: akisi dogru sectikten sonra da arac
+TEK bir spot araligini - [karar - vol_lookback_s, karar] - her sebep
+icin kullaniyordu. Ama `no_strike` o araliga BAKMAZ; strike yalnizca
+`range_start` ONCESINDEKI tick'lerden cikar ve 15 dakikalik bir
+markette karar ani acilistan bes dakika sonradir. Besleme tam acilis
+aninda dirilen dort market (epoch 1789158600) karar penceresinde 601
+tick ve 1,0 s bosluk gosterdi; arac "ACIKLANAMADI" yazdi ve tavan
+iddiasini olmadigi kadar kotu gosterdi. Artik sebep -> (aile, aralik)
+ESLEMESI tabloda (`REASON_WINDOWS`): yeni bir sebep eklenirken aralik
+SECILMEK zorunda, tabloda olmayan sebep gurultulu duser, ve olculen
+aralik her rapor satirinda adiyla yazilir.
 
 SURUKLENME KORUMASI. Bu modul sebepleri kapinin kendi yollarindan alir
 (`calibration._book_top`, `fair_value_from_inputs`), ama market
@@ -90,78 +107,242 @@ FAMILY_OTHER = "feed_disi"
 # diyemezler - ne kadar buyuk bir bosluk olcersek olcelim.
 GAP_FAMILIES = frozenset({FAMILY_PRICE, FAMILY_BOOK})
 
-# Sebep -> aile. Bilinmeyen bir sebep `feed_disi` sayilir ve ACIKLANAMAZ
-# olarak raporlanir: taninmayan bir etiketi "feed boslugu" varsaymak,
-# iddiayi kendi kendine dogrulatmak olurdu.
-_PRICE_REASONS = frozenset({
-    "no_ticks", "no_spot", "stale_spot", "bad_spot_price",
-    "no_strike", "bad_strike", "stale_strike",
-    "sparse_window", "no_observed_ticks", "bad_observed_price",
-    "zero_sigma", "bad_sigma", "vol_unavailable", "sigma_far_from_realized",
-    "mixed_symbols", "symbol_mismatch", "unknown_symbol",
+# --- HANGI AKIS
+FEED_SPOT = "spot"
+FEED_BOOK = "defter"
+FEED_NONE = "-"
+
+# --- HANGI ARALIK
+#
+# HER SEBEP KENDI ARALIGINDA OLCULUR. Bu dosyanin ikinci yazimi TEK bir
+# spot araligi kullaniyordu - [karar - vol_lookback_s, karar] - ve bu
+# aralikta olculen boslukla STRIKE hakkinda hukum veriyordu. Oysa
+# `conventions.strike_from_ticks` yalnizca `range_start`'tan ONCEKI
+# tick'lere bakar; 15 dakikalik bir markette karar ani acilistan bes
+# dakika SONRADIR. Canli arsivde bunun tam olarak ne yaptigi olculdu:
+# dort sembolde birden (epoch 1789158600) besleme tam acilis aninda
+# dirildi, karar penceresinde 601 tick ve 1,0 s bosluk vardi - yani
+# "acilis oncesi bombos" gercegi "karar penceresi capacik" olcusuyle
+# sinandi ve dort market de ACIKLANAMADI yazildi.
+#
+# Her aralik ayri bir ISIMDIR ve rapor satirinda basilir: iki farkli
+# aralik ayni etiketle basilirsa okuyan hangisinin olculdugunu
+# soyleyemez - kusurun kendisi budur.
+WINDOW_STRIKE = "acilis"        # [range_start - W, range_start]
+WINDOW_SPOT = "karar_spot"      # [karar - W, karar]
+WINDOW_VOL = "vol"              # [karar - vol_lookback_s, karar]
+WINDOW_SETTLEMENT = "kapanis"   # [range_end - W, min(karar, range_end)]
+WINDOW_SPAN = "tum_okuma"       # fiyatlamanin okudugu ARALIGIN TAMAMI
+WINDOW_BOOK = "defter_karar"    # [karar - max_book_staleness_s, karar]
+WINDOW_NONE = "yok"             # bir akis araligina BAGLI DEGIL
+
+_WINDOW_FEEDS = MappingProxyType({
+    WINDOW_STRIKE: FEED_SPOT,
+    WINDOW_SPOT: FEED_SPOT,
+    WINDOW_VOL: FEED_SPOT,
+    WINDOW_SETTLEMENT: FEED_SPOT,
+    WINDOW_SPAN: FEED_SPOT,
+    WINDOW_BOOK: FEED_BOOK,
+    WINDOW_NONE: FEED_NONE,
 })
-_BOOK_REASONS = frozenset({
-    str(ExcludeReason.NO_BOOK), str(ExcludeReason.STALE_BOOK),
+
+# SEBEP -> (AILE, ARALIK). Tek tablo, cunku ikisi ayri sozluklerde
+# dursaydi yeni bir sebep AILESINI secip ARALIGINI secmeden eklenebilir
+# ve sessizce bir varsayilana duserdi. Burada aralik, sebebi ureten
+# KORUMANIN gercekten baktigi araliktir; bir sebep eklerken sorulacak
+# soru "bu koruma hangi tick'lere bakiyor" sorusudur.
+#
+# Tabloda OLMAYAN bir sebep `feed_disi` + `yok` sayilir, yani HICBIR
+# ZAMAN aciklanmaz ve raporda gurultulu durur. Sessiz bir varsayilan
+# aralik, olculmemis bir seyi olculmus gibi gosterirdi.
+REASON_WINDOWS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    # Strike `range_start`'tan ONCEKI tick'lerden cikar (bkz.
+    # `conventions.strike_from_ticks`): karar ani bu aralikta DEGILDIR.
+    "no_strike": (FAMILY_PRICE, WINDOW_STRIKE),
+    "bad_strike": (FAMILY_PRICE, WINDOW_STRIKE),
+    "stale_strike": (FAMILY_PRICE, WINDOW_STRIKE),
+    # Spot KARAR aninda okunur ve tazeligi `window_s` ile sinanir
+    # (`fair_value_from_inputs`: spot_age_s > staleness_s).
+    "stale_spot": (FAMILY_PRICE, WINDOW_SPOT),
+    "no_spot": (FAMILY_PRICE, WINDOW_SPOT),
+    "bad_spot_price": (FAMILY_PRICE, WINDOW_SPOT),
+    # Sigma yalnizca [karar - vol_lookback_s, karar] tick'lerinden.
+    "zero_sigma": (FAMILY_PRICE, WINDOW_VOL),
+    "bad_sigma": (FAMILY_PRICE, WINDOW_VOL),
+    "vol_unavailable": (FAMILY_PRICE, WINDOW_VOL),
+    "sigma_far_from_realized": (FAMILY_PRICE, WINDOW_VOL),
+    # Gozlenen TWAP penceresi: `range_end` ONCESI, karar aninda genelde
+    # HENUZ ACILMAMISTIR - o zaman aralik olculemez ve bu ayri bir
+    # hukumdur (bkz. VERDICT_UNMEASURABLE).
+    "sparse_window": (FAMILY_PRICE, WINDOW_SETTLEMENT),
+    "no_observed_ticks": (FAMILY_PRICE, WINDOW_SETTLEMENT),
+    "bad_observed_price": (FAMILY_PRICE, WINDOW_SETTLEMENT),
+    # Fiyatlamaya HIC tick gitmedi: okunan araligin TAMAMI bos.
+    "no_ticks": (FAMILY_PRICE, WINDOW_SPAN),
+    # Fiyat ailesinden ama bir SESSIZLIKLE ilgisi yok: akis calisiyordu,
+    # gonderdigi tick baska bir varligindi. Olculecek aralik YOKTUR ve
+    # bu marketler bir feed boslugu ile aciklanamaz.
+    "mixed_symbols": (FAMILY_PRICE, WINDOW_NONE),
+    "symbol_mismatch": (FAMILY_PRICE, WINDOW_NONE),
+    "unknown_symbol": (FAMILY_PRICE, WINDOW_NONE),
+    # Defter akisi kendi araliginda olculur (`_book_top` bayatlik esigi).
+    str(ExcludeReason.NO_BOOK): (FAMILY_BOOK, WINDOW_BOOK),
+    str(ExcludeReason.STALE_BOOK): (FAMILY_BOOK, WINDOW_BOOK),
+    # Defter VARDI, kullanilamadi: bu bir bosluk degil.
+    str(ExcludeReason.ONE_SIDED_BOOK): (FAMILY_BOOK_CONTENT, WINDOW_NONE),
+    str(ExcludeReason.BAD_BOOK_PRICE): (FAMILY_BOOK_CONTENT, WINDOW_NONE),
+    # Akisla ILGISIZ: sonuc toplayici ve sema.
+    str(ExcludeReason.NO_RESOLUTION): (FAMILY_OTHER, WINDOW_NONE),
+    str(ExcludeReason.BAD_OUTCOME): (FAMILY_OTHER, WINDOW_NONE),
+    str(ExcludeReason.DUPLICATE_MARKET_ID): (FAMILY_OTHER, WINDOW_NONE),
+    str(ExcludeReason.NO_FAIR_VALUE): (FAMILY_OTHER, WINDOW_NONE),
 })
-_BOOK_CONTENT_REASONS = frozenset({
-    str(ExcludeReason.ONE_SIDED_BOOK), str(ExcludeReason.BAD_BOOK_PRICE),
-})
+
+
+def _check_reason_windows() -> None:
+    """Tablo, aile ile AKIS arasindaki sozu tutuyor mu? (import aninda)
+
+    Bir defter sebebine spot araligi verilirse arac, dususu YANLIS
+    akista olcer - bu dosyanin ilk yaziminin defektiydi ve o zaman
+    testle yakalanmisti. Simdi eslemenin kendisi, tek tek sebepler
+    yerine burada sinaniyor: yeni bir satir yanlis akisa baglanirsa
+    modul IMPORT EDILEMEZ.
+    """
+    allowed = {
+        FAMILY_PRICE: (FEED_SPOT, FEED_NONE),
+        FAMILY_BOOK: (FEED_BOOK,),
+        FAMILY_BOOK_CONTENT: (FEED_NONE,),
+        FAMILY_OTHER: (FEED_NONE,),
+    }
+    for reason, (family, window) in REASON_WINDOWS.items():
+        if window not in _WINDOW_FEEDS:
+            raise ValueError(f"{reason!r}: tanimsiz aralik {window!r}")
+        if family not in allowed:
+            raise ValueError(f"{reason!r}: tanimsiz aile {family!r}")
+        feed = _WINDOW_FEEDS[window]
+        if feed not in allowed[family]:
+            raise ValueError(
+                f"{reason!r}: {family} ailesi {allowed[family]} akisinda "
+                f"olculur, {window!r} araligi {feed!r} akisindadir")
+
+
+_check_reason_windows()
 
 
 def reason_family(reason: str) -> str:
-    if reason in _BOOK_REASONS:
-        return FAMILY_BOOK
-    if reason in _BOOK_CONTENT_REASONS:
-        return FAMILY_BOOK_CONTENT
-    if reason in _PRICE_REASONS:
-        return FAMILY_PRICE
-    return FAMILY_OTHER
+    return REASON_WINDOWS.get(reason, (FAMILY_OTHER, WINDOW_NONE))[0]
 
 
-def is_explained(
-    family: str, spot_gap_s: float, book_gap_s: float,
-    threshold: float = FEED_GAP_S,
-) -> bool:
-    """Bu dusus, KENDI akisindaki bir boslukla aciklaniyor mu?
+def reason_window(reason: str) -> str:
+    """Bu sebep HANGI aralikta olculur? Tabloda yoksa: hicbirinde."""
+    return REASON_WINDOWS.get(reason, (FAMILY_OTHER, WINDOW_NONE))[1]
 
-    HER AILE KENDI OLCUSUNE BAKAR. Ilk yazim defter ailesini de SPOT
-    boslugu ile sinayordu: tek bir olcum iki ayri soruya cevap veriyor
-    ve cevap her zaman "evet" cikiyordu - yani arac, sinamasi gereken
-    iddiayi dogruluyordu.
+
+def window_feed(window: str) -> str:
+    return _WINDOW_FEEDS[window]
+
+
+def window_bounds(
+    window: str,
+    *,
+    range_start: datetime,
+    range_end: datetime,
+    decided: datetime,
+    window_s: float | None,
+    vol_lookback_s: float,
+    book_staleness_s: float,
+) -> tuple[datetime, datetime] | None:
+    """Araligin [lo, hi] sinirlari; OLCULEMIYORSA `None`.
+
+    `None` bir sifir DEGILDIR: "bu sebebe bagli bir aralik yok" ya da
+    "aralik bu markette hic acilmadi" demektir ve rapora ayri bir hukum
+    olarak girer. Sifir dondurulseydi olculemeyen bir market
+    "bosluksuz", yani iddianin tutmadigi yer gibi okunurdu.
     """
-    if family == FAMILY_PRICE:
-        return spot_gap_s >= threshold
-    if family == FAMILY_BOOK:
-        return book_gap_s >= threshold
-    # defter_icerik ve feed_disi: bir kesintiden gelmiyorlar.
-    return False
+    if window == WINDOW_NONE:
+        return None
+    if window == WINDOW_VOL:
+        return decided - timedelta(seconds=vol_lookback_s), decided
+    if window == WINDOW_BOOK:
+        return decided - timedelta(seconds=book_staleness_s), decided
+    # Kalan araliklarin hepsi TWAP penceresine bagli; pencere yoksa
+    # (bad_window) olculemezler.
+    if not window_s or window_s <= 0:
+        return None
+    if window == WINDOW_STRIKE:
+        return range_start - timedelta(seconds=window_s), range_start
+    if window == WINDOW_SPOT:
+        return decided - timedelta(seconds=window_s), decided
+    if window == WINDOW_SETTLEMENT:
+        lo = range_end - timedelta(seconds=window_s)
+        hi = min(decided, range_end)
+        return (lo, hi) if hi > lo else None      # pencere ACILMAMIS
+    if window == WINDOW_SPAN:
+        return min(range_start - timedelta(seconds=window_s),
+                   decided - timedelta(seconds=vol_lookback_s)), decided
+    raise ValueError(f"aralik sinirlari tanimsiz: {window!r}")
+
+
+# Bir dususun DORT hali. Ucu de "aciklanamadi"dir ama ayri isler:
+VERDICT_EXPLAINED = "aciklandi"
+VERDICT_OFF_FEED = "kesinti_disi"      # sebep bir kesintiden gelmiyor
+VERDICT_NO_GAP = "bosluksuz"           # olculdu, bosluk yok
+VERDICT_UNMEASURABLE = "olculemedi"    # olculebilir aralik yok
+
+
+def verdict_for(
+    family: str, window: str, max_gap_s: float | None,
+    threshold: float = FEED_GAP_S,
+) -> str:
+    """Bu dusus, sebebin KENDI araligindaki bir boslukla aciklaniyor mu?
+
+    HER SEBEP KENDI AKISINDA VE KENDI ARALIGINDA OLCULUR. Ilk yazim
+    defter ailesini SPOT boslugu ile sinayordu; ikinci yazim spot
+    ailesinin TAMAMINI karar penceresiyle sinayordu. Ikisi de ayni
+    kusurdu: tek bir olcum iki ayri soruya cevap veriyordu.
+    """
+    if family not in GAP_FAMILIES:
+        return VERDICT_OFF_FEED
+    if window == WINDOW_NONE or max_gap_s is None:
+        return VERDICT_UNMEASURABLE
+    return VERDICT_EXPLAINED if max_gap_s >= threshold else VERDICT_NO_GAP
 
 
 @dataclass(frozen=True)
 class DroppedMarket:
-    """Dusen tek bir market: sebebi VE kendi penceresindeki spot boslugu."""
+    """Dusen tek bir market: sebebi, SEBEBIN ARALIGI ve o aralikta olculen
+    bosluk."""
     market_id: str
     slug: str
     decided_at: datetime
     reason: str
     family: str
-    spot_ticks: int
-    max_spot_gap_s: float
-    book_snapshots: int
-    max_book_gap_s: float
-    explained: bool
+    feed: str
+    window: str
+    # Olculemeyen aralikta ikisi de `None` - SIFIR DEGIL.
+    observations: int | None
+    max_gap_s: float | None
+    verdict: str
+
+    @property
+    def explained(self) -> bool:
+        return self.verdict == VERDICT_EXPLAINED
 
     def line(self) -> str:
-        # IKI OLCU DE HER MARKETTE BASILIR, hangi aile olursa olsun:
-        # okuyanin "bu dusus dogru akista mi olculdu" sorusunu
-        # sorabilmesi icin ikisinin de gorunmesi gerekiyor.
+        # HANGI ARALIGIN olculdugu HER SATIRDA yazilir. Onceki bicim
+        # "bosluk=1.0s" yaziyor ve hangi araligi olctugunu soylemiyordu;
+        # iki farkli aralik ayni etiketle basiliyordu.
+        if self.max_gap_s is None:
+            measure = "OLCULEMEDI - bu sebebe bagli aralik yok".ljust(41)
+        else:
+            measure = (f"gozlem={self.observations:<5} "
+                       f"bosluk={self.max_gap_s:7.1f}s").ljust(41)
+        verdict = ("aciklandi" if self.explained
+                   else f"ACIKLANAMADI({self.verdict})")
         return (f"    {self.slug:<34} {self.reason:<26} "
                 f"{self.family:<14} "
-                f"spot(tick={self.spot_ticks:<5} bosluk="
-                f"{self.max_spot_gap_s:7.1f}s) "
-                f"defter(goruntu={self.book_snapshots:<5} bosluk="
-                f"{self.max_book_gap_s:7.1f}s)  "
-                + ("aciklandi" if self.explained else "ACIKLANAMADI"))
+                f"olcum={self.feed:>6}/{self.window:<13} "
+                f"{measure}  {verdict}")
 
 
 @dataclass(frozen=True)
@@ -171,26 +352,47 @@ class CoverageAudit:
     dropped: tuple[DroppedMarket, ...]
     by_reason: Mapping[str, int]
     by_family: Mapping[str, int]
-    explained: int
-    # ACIKLANAMAYAN IKI AYRI SEKILDE OLUR VE AYRI SAYILIR. Ilk yazimda
-    # ikisi tek `unexplained` sayacinda topluyordu ve o sayac, ikisinin
+    # ACIKLANAMAYAN UC AYRI SEKILDE OLUR VE AYRI SAYILIR. Ilk yazimda
+    # hepsi tek `unexplained` sayacinda topluyordu ve o sayac, ucunun
     # de yanlis olabilecegi tek bir cumleyi besliyordu:
     #   kesinti disi: sebep bir KESINTIDEN gelmiyor (sonuc toplayici,
     #                 sema, ya da defter vardi ama kullanilamadi)
-    #   bosluksuz   : sebep bir kesinti ailesinden AMA KENDI akisinda
-    #                 olculebilir bir bosluk YOK - iddianin TUTMADIGI yer
-    # Ikisini duzeltmek ayri islerdir: birincisi tavani baska bir
-    # sebeple aciklamak, ikincisi iddiayi geri almak.
-    unexplained_off_feed: int
-    unexplained_no_gap: int
+    #   bosluksuz   : sebep bir kesinti ailesinden, KENDI araliginda
+    #                 OLCULDU ve bosluk cikmadi - iddianin TUTMADIGI yer
+    #   olculemedi  : sebep bir kesinti ailesinden AMA bagli oldugu
+    #                 aralik olculemiyor (pencere hic acilmamis, ya da
+    #                 sebep bir sessizlikle ilgili degil) - iddianin hic
+    #                 SINANMADIGI yer
+    # Ucunu duzeltmek ayri islerdir: birincisi tavani baska bir sebeple
+    # aciklamak, ikincisi iddiayi geri almak, ucuncusu olcumu duzeltmek.
+    by_verdict: Mapping[str, int]
+    # Hangi aralikta kac market olculdu. Iki farkli aralik ayni etiketle
+    # basilmasin diye aralik adlari burada da gorunur.
+    by_window: Mapping[str, int]
     # Kapinin KENDI sayimi (sebep -> adet) ve bu audit ile FARKI.
     gate_counts: Mapping[str, int]
     mismatch: Mapping[str, tuple[int, int]]
     feed_gap_s: float
 
     @property
+    def explained(self) -> int:
+        return self.by_verdict.get(VERDICT_EXPLAINED, 0)
+
+    @property
+    def unexplained_off_feed(self) -> int:
+        return self.by_verdict.get(VERDICT_OFF_FEED, 0)
+
+    @property
+    def unexplained_no_gap(self) -> int:
+        return self.by_verdict.get(VERDICT_NO_GAP, 0)
+
+    @property
+    def unexplained_unmeasurable(self) -> int:
+        return self.by_verdict.get(VERDICT_UNMEASURABLE, 0)
+
+    @property
     def unexplained(self) -> int:
-        return self.unexplained_off_feed + self.unexplained_no_gap
+        return len(self.dropped) - self.explained
 
     @property
     def coverage(self) -> float | None:
@@ -216,10 +418,17 @@ class CoverageAudit:
                 lines.append(f"    {reason:<26} {mine} / {theirs}")
         else:
             lines.append("audit sayimi kapinin sayimiyla birebir uyusuyor")
-        lines.append(f"aile dagilimi (spot bosluk esigi {self.feed_gap_s:g}s):")
+        lines.append(f"aile dagilimi (bosluk esigi {self.feed_gap_s:g}s):")
         for family in (FAMILY_PRICE, FAMILY_BOOK, FAMILY_BOOK_CONTENT,
                        FAMILY_OTHER):
             lines.append(f"    {family:<12} {self.by_family.get(family, 0)}")
+        # HANGI ARALIK KAC KEZ OLCULDU. Tek bir "spot boslugu" satiri,
+        # acilis penceresinde olculen bir dususle karar penceresinde
+        # olculen bir dususu ayni sayiya toplardi.
+        lines.append("olculen aralik dagilimi (akis/aralik):")
+        for window, count in sorted(self.by_window.items(),
+                                    key=lambda kv: (-kv[1], kv[0])):
+            lines.append(f"    {window:<22} {count}")
         lines.append("sebep dagilimi:")
         for reason, count in sorted(self.by_reason.items(),
                                     key=lambda kv: (-kv[1], kv[0])):
@@ -240,13 +449,25 @@ class CoverageAudit:
         if self.unexplained_no_gap:
             lines.append(
                 f"DIKKAT - {self.unexplained_no_gap} market bir kesinti "
-                f"ailesinden dustu AMA KENDI akisinda "
+                f"ailesinden dustu, SEBEBIN KENDI ARALIGINDA olculdu AMA "
                 f"{self.feed_gap_s:g}s'lik bir bosluk BULUNMADI. Iddia tam "
                 f"bu marketlerde TUTMUYOR: sebep akisin sessizliginde degil "
                 f"baska yerde.")
-        elif not self.dropped:
+        if self.unexplained_unmeasurable:
+            lines.append(
+                f"DIKKAT - {self.unexplained_unmeasurable} market bir "
+                f"kesinti ailesinden dustu AMA sebebinin bagli oldugu "
+                f"aralik OLCULEMEDI (pencere hic acilmamis, ya da sebep bir "
+                f"sessizlikle ilgili degil). Bu marketlerde iddia tutmuyor "
+                f"DEGIL - hic SINANMADI; ikisi ayri islerdir.")
+        if not self.dropped:
             lines.append("dusen market yok - iddia edilecek bir tavan da yok.")
-        else:
+        elif not self.unexplained:
+            # SART `unexplained`E BAGLI. Onceki bicimde bu satir
+            # `unexplained_no_gap`in `else` dalindaydi, yani YALNIZCA
+            # kesinti disi dusen marketler oldugunda hem "DIKKAT ... BIR
+            # KESINTIDEN GELMEYEN" hem de "aciklanamayan market yok"
+            # basiliyordu - ayni kosumda birbirini yalanlayan iki satir.
             lines.append(
                 "aciklanamayan market yok: tavan iddiasi bu kosumda TUTUYOR.")
         return "\n".join(lines)
@@ -333,31 +554,48 @@ def audit_coverage(
             decided = data.decisions.get(
                 market_id,
                 range_end - timedelta(seconds=config.decision_lead_s))
-            symbols = symbols_for([asset])
-            ticks = data.ticks.get(symbols[0], ()) if symbols else ()
-            count, gap = _max_gap_s(
-                ticks, decided - timedelta(seconds=config.vol_lookback_s),
-                decided)
-            snapshots, book_gap = _book_gap_s(
-                archive, row[7],
-                decided - timedelta(seconds=config.max_book_staleness_s),
-                decided)
             family = reason_family(reason)
-            explained = is_explained(family, gap, book_gap)
+            window = reason_window(reason)
+            feed = window_feed(window)
+            # SEBEBIN KENDI ARALIGI. Onceki yazim her sebep icin TEK bir
+            # araligi - karar penceresini - olcuyordu ve strike hakkinda
+            # o aralikla hukum veriyordu; strike o araliga BAKMAZ.
+            bounds = window_bounds(
+                window,
+                range_start=range_start, range_end=range_end,
+                decided=decided, window_s=row[6],
+                vol_lookback_s=config.vol_lookback_s,
+                book_staleness_s=config.max_book_staleness_s,
+            )
+            count: int | None = None
+            gap: float | None = None
+            if bounds is not None:
+                lo, hi = bounds
+                if feed == FEED_BOOK:
+                    count, gap = _book_gap_s(archive, row[7], lo, hi)
+                else:
+                    symbols = symbols_for([asset])
+                    ticks = data.ticks.get(symbols[0], ()) if symbols else ()
+                    count, gap = _max_gap_s(ticks, lo, hi)
+            verdict = verdict_for(family, window, gap)
             by_reason[reason] = by_reason.get(reason, 0) + 1
             dropped.append(DroppedMarket(
                 market_id=market_id, slug=slug, decided_at=decided,
-                reason=reason, family=family, spot_ticks=count,
-                max_spot_gap_s=gap, book_snapshots=snapshots,
-                max_book_gap_s=book_gap, explained=explained))
+                reason=reason, family=family, feed=feed, window=window,
+                observations=count, max_gap_s=gap, verdict=verdict))
     finally:
         fv_log.removeHandler(capture)
         fv_log.setLevel(previous_level)
         fv_log.propagate = previous_propagate
 
     by_family: dict[str, int] = {}
+    by_verdict: dict[str, int] = {}
+    by_window: dict[str, int] = {}
     for d in dropped:
         by_family[d.family] = by_family.get(d.family, 0) + 1
+        by_verdict[d.verdict] = by_verdict.get(d.verdict, 0) + 1
+        key = f"{d.feed}/{d.window}"
+        by_window[key] = by_window.get(key, 0) + 1
 
     gate_counts = dict(obs_set.excluded)
     mismatch = {
@@ -371,12 +609,8 @@ def audit_coverage(
         dropped=tuple(dropped),
         by_reason=MappingProxyType(by_reason),
         by_family=MappingProxyType(by_family),
-        explained=sum(1 for d in dropped if d.explained),
-        unexplained_off_feed=sum(
-            1 for d in dropped if d.family not in GAP_FAMILIES),
-        unexplained_no_gap=sum(
-            1 for d in dropped
-            if d.family in GAP_FAMILIES and not d.explained),
+        by_verdict=MappingProxyType(by_verdict),
+        by_window=MappingProxyType(by_window),
         gate_counts=MappingProxyType(gate_counts),
         mismatch=MappingProxyType(mismatch),
         feed_gap_s=FEED_GAP_S,

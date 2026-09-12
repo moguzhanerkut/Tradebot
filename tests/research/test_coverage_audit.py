@@ -8,21 +8,40 @@ cumledir.
 """
 from datetime import timedelta
 
+from polybot.core.types import PriceTick
 from polybot.research.calibration import ResearchConfig
 from polybot.research.coverage_audit import (
     FAMILY_BOOK,
     FAMILY_BOOK_CONTENT,
     FAMILY_OTHER,
     FAMILY_PRICE,
+    FEED_BOOK,
     FEED_GAP_S,
+    FEED_NONE,
+    FEED_SPOT,
+    GAP_FAMILIES,
+    REASON_WINDOWS,
+    VERDICT_EXPLAINED,
+    VERDICT_NO_GAP,
+    VERDICT_OFF_FEED,
+    VERDICT_UNMEASURABLE,
+    WINDOW_NONE,
+    WINDOW_SPOT,
+    WINDOW_STRIKE,
     audit_coverage,
-    is_explained,
     main,
     reason_family,
+    reason_window,
+    verdict_for,
+    window_feed,
 )
 from tests.research.synthetic import (
+    BASE_PRICE,
+    SOURCE,
+    SYMBOL,
     MarketPlan,
     build_archive,
+    decision_at,
     last_range_end,
     market_for,
 )
@@ -108,9 +127,13 @@ def test_a_price_feed_outage_is_explained_and_its_gap_is_MEASURED(tmp_path):
     dropped = [d for d in audit.dropped if d.market_id == market.market_id]
     assert len(dropped) == 1
     assert dropped[0].family == FAMILY_PRICE
-    assert dropped[0].max_spot_gap_s >= FEED_GAP_S
+    # Spot KARAR aninda okunur: `stale_spot`in bagli oldugu aralik
+    # [karar - W, karar]'dir, vol penceresi DEGIL.
+    assert dropped[0].reason == "stale_spot"
+    assert dropped[0].window == WINDOW_SPOT
+    assert dropped[0].max_gap_s >= FEED_GAP_S
     assert dropped[0].explained is True
-    assert f"{dropped[0].max_spot_gap_s:7.1f}s" in audit.describe()
+    assert f"{dropped[0].max_gap_s:7.1f}s" in audit.describe()
 
 
 def test_the_audit_count_is_compared_against_the_gate_s_own_count(tmp_path):
@@ -135,6 +158,18 @@ def test_an_unknown_reason_is_not_assumed_to_be_a_feed_gap():
     assert reason_family("bambaska_bir_sebep") == FAMILY_OTHER
 
 
+def test_an_unmapped_reason_does_NOT_fall_into_a_default_window():
+    """Eslemede karsiligi olmayan sebep GURULTULU duser.
+
+    Sessiz bir varsayilan aralik, yeni bir sebebin OLCULMEDIGI halde
+    olculmus gorunmesini saglardi - ve hangi aralikta olculdugunu kimse
+    secmemis olurdu.
+    """
+    assert reason_window("bambaska_bir_sebep") == WINDOW_NONE
+    assert window_feed(WINDOW_NONE) == FEED_NONE
+    assert verdict_for(FAMILY_OTHER, WINDOW_NONE, None) == VERDICT_OFF_FEED
+
+
 def test_the_cli_exits_nonzero_when_a_drop_is_unexplained(tmp_path, capsys):
     archive = build_archive(tmp_path, _plans(4))
     archive.query(
@@ -154,16 +189,19 @@ def test_the_cli_refuses_to_invent_an_archive(tmp_path):
         main(["--data-dir", str(tmp_path / "yok")])
 
 
-def test_the_two_ways_of_being_unexplained_are_counted_separately(tmp_path):
-    """Ilk yazimda ikisi tek `unexplained` sayacinda topluyordu.
+def test_the_ways_of_being_unexplained_are_counted_separately(tmp_path):
+    """Ilk yazimda hepsi tek `unexplained` sayacinda topluyordu.
 
       kesinti disi: sebep bir KESINTIDEN gelmiyor (sonuc toplayici,
                     sema, ya da defter vardi ama kullanilamadi)
-      bosluksuz   : sebep bir kesinti ailesinden AMA kendi akisinda
-                    olculebilir bir bosluk YOK
+      bosluksuz   : sebep bir kesinti ailesinden, KENDI araliginda
+                    olculdu, bosluk yok
+      olculemedi  : sebep bir kesinti ailesinden AMA bagli oldugu aralik
+                    olculemiyor (pencere hic acilmamis, ya da sebep bir
+                    sessizlikle ilgili degil)
 
-    Ikisini duzeltmek ayri islerdir: birincisi tavani baska bir sebeple
-    aciklamak, ikincisi iddiayi geri almak.
+    Ucunu duzeltmek ayri islerdir: birincisi tavani baska bir sebeple
+    aciklamak, ikincisi iddiayi geri almak, ucuncusu olcumu duzeltmek.
     """
     archive = build_archive(tmp_path, _plans(6))
     archive.query(
@@ -187,19 +225,118 @@ def test_each_family_is_measured_in_ITS_OWN_feed():
 
     Tek bir olcum iki ayri soruya cevap veriyordu ve cevap her zaman
     "evet" cikiyordu - yani arac, sinamasi gereken iddiayi dogruluyordu.
+    Artik bu, tek tek sebeplerde degil ESLEME TABLOSUNDA sinaniyor:
+    tablodaki her sebep, KENDI ailesinin akisinda olculen bir aralikla
+    eslesmek zorunda.
     """
-    # Spot akisi capacik ama defter suskun: defter dususu ACIKLANIR,
-    # ayni sayilarla bir FIYAT dususu aciklanMAZ.
-    assert is_explained(FAMILY_BOOK, spot_gap_s=0.1, book_gap_s=60.0) is True
-    assert is_explained(FAMILY_PRICE, spot_gap_s=0.1, book_gap_s=60.0) is False
-    # Ters yon: spot suskun, defter capacik.
-    assert is_explained(FAMILY_PRICE, spot_gap_s=60.0, book_gap_s=0.1) is True
-    assert is_explained(FAMILY_BOOK, spot_gap_s=60.0, book_gap_s=0.1) is False
+    for reason, (family, window) in REASON_WINDOWS.items():
+        feed = window_feed(window)
+        if family == FAMILY_BOOK:
+            assert feed == FEED_BOOK, reason
+        elif family == FAMILY_PRICE:
+            # FEED_NONE: fiyat ailesinden ama bir SESSIZLIKLE ilgisi
+            # olmayan sebepler (sembol karisikligi) - bunlar da hicbir
+            # zaman "aciklandi" sayilmaz.
+            assert feed in (FEED_SPOT, FEED_NONE), reason
+        else:
+            assert feed == FEED_NONE, reason
+    # Ve bir bosluk olcusu, yalnizca KENDI ailesini aciklar.
+    assert verdict_for(FAMILY_BOOK, "defter", 60.0) == VERDICT_EXPLAINED
+    assert verdict_for(FAMILY_PRICE, WINDOW_STRIKE, 0.1) == VERDICT_NO_GAP
 
 
 def test_a_usable_free_book_that_was_simply_unusable_is_not_a_gap():
     """`one_sided_book` bir KESINTI DEGIL: akis calisiyordu, gonderdigi
     sey yetmedi. Ne kadar buyuk bosluk olcersek olcelim aciklanmaz."""
     assert reason_family("one_sided_book") == FAMILY_BOOK_CONTENT
-    assert is_explained(FAMILY_BOOK_CONTENT, spot_gap_s=600.0,
-                        book_gap_s=600.0) is False
+    assert reason_window("one_sided_book") == WINDOW_NONE
+    assert verdict_for(FAMILY_BOOK_CONTENT, WINDOW_NONE, 600.0) == (
+        VERDICT_OFF_FEED)
+
+
+def test_a_gap_family_reason_with_NO_measurable_window_is_its_own_verdict():
+    """UC AYRI ACIKLANAMAMA HALI, UC AYRI SAYAC.
+
+    "olculdu, bosluk yok" ile "olculecek aralik YOK" ayni sey degil:
+    birincisi iddianin TUTMADIGI yer, ikincisi hic sinanMADIGI yer.
+    Tek sayacta toplansalardi, olculemeyen bir sebep "iddia tutmadi"
+    diye okunurdu.
+    """
+    assert verdict_for(FAMILY_PRICE, WINDOW_STRIKE, None) == (
+        VERDICT_UNMEASURABLE)
+    assert verdict_for(FAMILY_PRICE, WINDOW_NONE, None) == VERDICT_UNMEASURABLE
+    assert FAMILY_PRICE in GAP_FAMILIES
+
+
+def _fill_ticks(archive, lo, hi, step_s=1):
+    """[lo, hi] araligini `step_s` saniyede bir tick ile DOLDURUR."""
+    count = int((hi - lo).total_seconds() // step_s)
+    for i in range(count + 1):
+        archive.write_price(PriceTick(
+            lo + timedelta(seconds=i * step_s), SOURCE, SYMBOL, BASE_PRICE))
+    archive.flush()
+
+
+def _delete_prices(archive, lo, hi):
+    archive.query(
+        f"DELETE FROM prices WHERE ts >= TIMESTAMPTZ '{lo.isoformat()}' "
+        f"AND ts <= TIMESTAMPTZ '{hi.isoformat()}'")
+
+
+def test_a_strike_reason_is_measured_in_the_window_the_STRIKE_reads(tmp_path):
+    """ACILIS ONCESI bos, KARAR penceresi TEMIZ: `no_strike` ACIKLANIR.
+
+    Canli arsivde tam bu epizot vardi: dort sembolde birden, besleme tam
+    acilis aninda dirildi - acilis sonrasi 601 tick ve 1,0 saniyelik
+    bosluk, acilis oncesi hicbir sey. Arac karar penceresini olcup
+    STRIKE hakkinda hukum veriyordu ve "ACIKLANAMADI" yaziyordu; oysa
+    strike'in baktigi aralik bombostu.
+    """
+    archive = build_archive(tmp_path, _plans(6))
+    market = market_for(4)
+    # Strike'in BAKTIGI aralik: [range_start - W, range_start].
+    _delete_prices(archive,
+                   market.range_start - timedelta(seconds=60),
+                   market.range_start)
+    # Karar penceresi TEMIZ: saniyede bir tick (601 tick, 1,0 s bosluk).
+    _fill_ticks(archive, decision_at(market) - timedelta(seconds=600),
+                decision_at(market))
+    try:
+        audit = audit_coverage(archive, _config(6))
+    finally:
+        archive.close()
+    dropped = [d for d in audit.dropped if d.market_id == market.market_id]
+    assert len(dropped) == 1
+    assert dropped[0].reason == "no_strike"
+    assert dropped[0].window == WINDOW_STRIKE
+    assert dropped[0].feed == FEED_SPOT
+    assert dropped[0].max_gap_s >= FEED_GAP_S
+    assert dropped[0].explained is True
+    # Rapor satiri HANGI araligin olculdugunu yazar.
+    assert WINDOW_STRIKE in audit.describe()
+
+
+def test_a_spot_reason_is_measured_in_the_window_the_SPOT_reads(tmp_path):
+    """Ters yon: ACILIS ONCESI temiz, KARAR penceresi bos.
+
+    Ayni esleme tersine de calismali; yoksa "her sebebi acilis
+    penceresinde olc" da tek arali bir cokusten ibaret olurdu.
+    """
+    archive = build_archive(tmp_path, _plans(6))
+    market = market_for(4)
+    decided = decision_at(market)
+    # Acilis penceresi TEMIZ.
+    _fill_ticks(archive, market.range_start - timedelta(seconds=60),
+                market.range_start)
+    # Karar penceresi BOS: acilistan karar anina hicbir tick yok.
+    _delete_prices(archive, market.range_start + timedelta(seconds=1), decided)
+    try:
+        audit = audit_coverage(archive, _config(6))
+    finally:
+        archive.close()
+    dropped = [d for d in audit.dropped if d.market_id == market.market_id]
+    assert len(dropped) == 1
+    assert dropped[0].reason == "stale_spot"
+    assert dropped[0].window == WINDOW_SPOT
+    assert dropped[0].max_gap_s >= FEED_GAP_S
+    assert dropped[0].explained is True
