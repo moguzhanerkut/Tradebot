@@ -203,3 +203,11 @@ test("arsiv kilitliyken HIC tick gelmemis besleme de gorunur", () => {
   assert.match(st.detail, /spot/i);
   assert.match(st.detail, /tick/i);
 });
+
+test("taninmayan bir yeniden baglanma sebebi de hucrede gorunur", () => {
+  const cell = rtdsRestartCell({
+    rtds_restarts_silence: 0, rtds_restarts_error: 0, rtds_restarts_other: 2,
+  });
+  assert.match(cell.text, /2/);
+  assert.equal(cell.warn, true);
+});

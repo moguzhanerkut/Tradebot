@@ -1565,3 +1565,26 @@ def test_the_dashboard_price_threshold_matches_the_collectors(tmp_path):
     match = re.search(r"export const PRICE_STALE_S = ([0-9.]+);", src)
     assert match, "feed.js icinde PRICE_STALE_S bulunamadi"
     assert float(match.group(1)) == collector.PRICE_SILENCE_S
+
+
+def test_an_unknown_restart_reason_reaches_the_dashboard_too(tmp_path, caplog):
+    """Taninmayan bir yeniden baglanma sebebi SAYILIR ve GORUNUR.
+
+    Bu dalganin kendi kusuru: sayaci sebebe gore ayirmak, taninmayan bir
+    sebebi `feed_status`'un disinda birakmisti. Yani `rtds.stream`e yeni
+    bir yeniden baglanma sebebi eklenip burasi guncellenmezse akis
+    kesilirken pano iki sifir gosterecekti - tam da duzeltilen kusurun
+    sekli.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    with caplog.at_level(logging.ERROR):
+        c.handle_rtds_restart("izgarada-olmayan-sebep")
+
+    st = c.feed_status()
+    assert st["rtds_restarts_other"] == 1
+    assert st["rtds_restarts_silence"] == 0
+    assert st["rtds_restarts_error"] == 0
+    assert any("izgarada-olmayan-sebep" in r.getMessage()
+               for r in caplog.records)
+    archive.close()

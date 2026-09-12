@@ -418,7 +418,8 @@ class Collector:
         if reason not in self.rtds_restarts:
             # Bilinmeyen sebep SESSIZCE bir kovaya atilmaz: yeni bir
             # yeniden baglanma sebebi eklenip burasi guncellenmezse sayilar
-            # dogru gorunurken bir ariza sinifi gorunmez olurdu.
+            # dogru gorunurken bir ariza sinifi gorunmez olurdu. Kendi
+            # kovasinda sayilir VE `rtds_restarts_other` ile panoya cikar.
             log.error("RTDS yeniden baglanma sebebi taninmadi: %r", reason)
             self.rtds_restarts[reason] = 0
         self.rtds_restarts[reason] += 1
@@ -624,6 +625,12 @@ class Collector:
                 rtds.RESTART_SILENCE, 0),
             "rtds_restarts_error": self.rtds_restarts.get(
                 rtds.RESTART_ERROR, 0),
+            # Taninmayan sebeplerin TOPLAMI. Iki bilinen kovanin disinda
+            # kalan her sey buraya dusuyor: aksi halde yeni bir yeniden
+            # baglanma sebebi eklendiginde pano iki sifir gosterirdi.
+            "rtds_restarts_other": sum(
+                n for reason, n in self.rtds_restarts.items()
+                if reason not in (rtds.RESTART_SILENCE, rtds.RESTART_ERROR)),
             # Her sessizlik-yeniden-baglanmasi EN AZ bu kadar sessizlik
             # demek; panonun kaybi sure cinsinden yazabilmesi icin burada.
             "rtds_silence_threshold_s": rtds.SILENCE_TIMEOUT_S,

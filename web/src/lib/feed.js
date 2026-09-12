@@ -94,13 +94,18 @@ export function spotCell(collector) {
 export function rtdsRestartCell(collector) {
   const silence = collector?.rtds_restarts_silence ?? 0;
   const error = collector?.rtds_restarts_error ?? 0;
+  // Taninmayan sebep de GORUNUR: toplayiciya yeni bir yeniden baglanma
+  // sebebi eklendiginde bu hucre iki sifir gostermemeli.
+  const other = collector?.rtds_restarts_other ?? 0;
   return {
     silence,
     error,
-    text: `${silence} sessizlik · ${error} hata`,
+    other,
+    text: `${silence} sessizlik · ${error} hata`
+      + (other ? ` · ${other} bilinmeyen` : ""),
     // Sessizlik SAYILDIGI anda anlatilir; baglanti hatasi olagan bir ag
     // olayidir ve kendi basina uyari degildir.
-    warn: silence > 0,
+    warn: silence > 0 || other > 0,
   };
 }
 
@@ -187,13 +192,16 @@ export function headerStatus(health, connected, nowMs) {
   // sessizlik. Yukaridaki iki kontrol de bunu goremez, cunku her kesintide
   // yeniden bağlanılıyor ve ölçülen sessizlik eşiği hiç aşmıyor. Sayaç
   // sıfırdan büyükse akış KESİLİYOR demektir ve o süre arşive yazılmamıştır.
-  const rtdsSilence = col?.rtds_restarts_silence ?? 0;
-  if (rtdsSilence > 0) {
+  // Serit hucresiyle AYNI fonksiyondan okunur: iki yuzey ayni sayaca
+  // farkli cevap vermemeli.
+  const cuts = rtdsRestartCell(col);
+  if (cuts.warn) {
     const each = Math.round(col?.rtds_silence_threshold_s ?? 60);
     return {
       text: "spot akışı kesiliyor",
       dot: "bg-warn",
-      detail: `Spot beslemesi sessizlikten ${rtdsSilence} kez yeniden bağlandı`
+      detail: `Spot beslemesi sessizlikten ${cuts.silence} kez yeniden bağlandı`
+        + (cuts.other ? `, ${cuts.other} kez tanınmayan bir sebeple` : "")
         + ` (her kesinti en az ${each} saniye veri kaybı).`
         + " Soket açık kalıp yayın kesildiğinde tek belirti budur:"
         + " anlık sessizlik ölçüsü her yeniden bağlanmada sıfırlanır.",
