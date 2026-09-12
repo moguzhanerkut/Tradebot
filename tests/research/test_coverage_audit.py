@@ -21,24 +21,32 @@ from polybot.research.coverage_audit import (
     FEED_SPOT,
     GAP_FAMILIES,
     REASON_WINDOWS,
+    UNMEASURABLE_NO_TWAP_WINDOW,
+    UNMEASURABLE_NO_WINDOW,
+    UNMEASURABLE_UNMAPPED,
+    UNMEASURABLE_WINDOW_NOT_OPEN,
     VERDICT_EXPLAINED,
     VERDICT_NO_GAP,
     VERDICT_OFF_FEED,
     VERDICT_UNMEASURABLE,
     WINDOW_NONE,
+    WINDOW_SETTLEMENT,
     WINDOW_SPOT,
     WINDOW_STRIKE,
+    WINDOW_UNMAPPED,
     audit_coverage,
     main,
     reason_family,
     reason_window,
     verdict_for,
+    window_bounds,
     window_feed,
 )
 from tests.research.synthetic import (
     BASE_PRICE,
     SOURCE,
     SYMBOL,
+    T0,
     MarketPlan,
     build_archive,
     decision_at,
@@ -165,9 +173,42 @@ def test_an_unmapped_reason_does_NOT_fall_into_a_default_window():
     olculmus gorunmesini saglardi - ve hangi aralikta olculdugunu kimse
     secmemis olurdu.
     """
-    assert reason_window("bambaska_bir_sebep") == WINDOW_NONE
-    assert window_feed(WINDOW_NONE) == FEED_NONE
+    # "eslenmemis" ile "bir araliga bagli degil" AYRI etiketler: ilki
+    # bir EKSIKLIK (kimse secmemis), ikincisi bir SECIM (bu sebep bir
+    # sessizlikten gelmiyor). Tek etikete cokerlerse, eslenmemis bir
+    # sebep bilincle eslenmis bir sebeple ayni satiri basardi.
+    assert reason_window("bambaska_bir_sebep") == WINDOW_UNMAPPED
+    assert window_feed(WINDOW_UNMAPPED) == FEED_NONE
     assert verdict_for(FAMILY_OTHER, WINDOW_NONE, None) == VERDICT_OFF_FEED
+    # Ve eslenmemis sebep "kesinti disi" DIYE SAYILMAZ: bilinmiyor.
+    assert verdict_for(FAMILY_OTHER, WINDOW_UNMAPPED, None) == (
+        VERDICT_UNMEASURABLE)
+    assert window_bounds(
+        WINDOW_UNMAPPED, range_start=T0, range_end=T0, decided=T0,
+        window_s=60.0, vol_lookback_s=600.0, book_staleness_s=30.0,
+    ) == UNMEASURABLE_UNMAPPED
+
+
+def test_the_three_ways_of_being_UNMEASURABLE_are_named_separately():
+    """Olculememek uc ayri gercek; tek metin ucunu de yalanlar.
+
+    Eslenmemis bir sebep (insan isi), penceresi bilinmeyen bir market
+    (sema isi) ve daha ACILMAMIS bir pencere (hicbir is degil, olagan)
+    ayni satiri basarsa okuyan hangisiyle ugrastigini bilemez.
+    """
+    common = dict(vol_lookback_s=600.0, book_staleness_s=30.0)
+    start = T0 + timedelta(seconds=900)
+    assert window_bounds(
+        WINDOW_NONE, range_start=start, range_end=start, decided=start,
+        window_s=60.0, **common) == UNMEASURABLE_NO_WINDOW
+    assert window_bounds(
+        WINDOW_STRIKE, range_start=start, range_end=start, decided=start,
+        window_s=None, **common) == UNMEASURABLE_NO_TWAP_WINDOW
+    # Karar ani kapanis penceresinden ONCE: pencere hic acilmadi.
+    assert window_bounds(
+        WINDOW_SETTLEMENT, range_start=T0, range_end=start,
+        decided=start - timedelta(seconds=90), window_s=60.0,
+        **common) == UNMEASURABLE_WINDOW_NOT_OPEN
 
 
 def test_the_cli_exits_nonzero_when_a_drop_is_unexplained(tmp_path, capsys):

@@ -135,6 +135,12 @@ WINDOW_SETTLEMENT = "kapanis"   # [range_end - W, min(karar, range_end)]
 WINDOW_SPAN = "tum_okuma"       # fiyatlamanin okudugu ARALIGIN TAMAMI
 WINDOW_BOOK = "defter_karar"    # [karar - max_book_staleness_s, karar]
 WINDOW_NONE = "yok"             # bir akis araligina BAGLI DEGIL
+# ...ve "tabloda HIC YOK". `yok` ile ayni sey DEGIL: birincisi bir
+# SECIMDIR (bu sebep bir sessizlikten gelmiyor), ikincisi bir
+# EKSIKLIKTIR (kimse secmemis). Tek etikete cokerlerse yeni bir sebep
+# eklenip eslenmedigi zaman rapor, bilincle eslenmis bir sebeple ayni
+# satiri basardi.
+WINDOW_UNMAPPED = "eslenmemis"
 
 _WINDOW_FEEDS = MappingProxyType({
     WINDOW_STRIKE: FEED_SPOT,
@@ -144,6 +150,7 @@ _WINDOW_FEEDS = MappingProxyType({
     WINDOW_SPAN: FEED_SPOT,
     WINDOW_BOOK: FEED_BOOK,
     WINDOW_NONE: FEED_NONE,
+    WINDOW_UNMAPPED: FEED_NONE,
 })
 
 # SEBEP -> (AILE, ARALIK). Tek tablo, cunku ikisi ayri sozluklerde
@@ -152,9 +159,11 @@ _WINDOW_FEEDS = MappingProxyType({
 # KORUMANIN gercekten baktigi araliktir; bir sebep eklerken sorulacak
 # soru "bu koruma hangi tick'lere bakiyor" sorusudur.
 #
-# Tabloda OLMAYAN bir sebep `feed_disi` + `yok` sayilir, yani HICBIR
-# ZAMAN aciklanmaz ve raporda gurultulu durur. Sessiz bir varsayilan
-# aralik, olculmemis bir seyi olculmus gibi gosterirdi.
+# Tabloda OLMAYAN bir sebep `feed_disi` + `eslenmemis` duser: hicbir
+# zaman aciklanmaz, hukmu `olculemedi` olur (kesinti disi DEGIL - o bir
+# secimdir, bu bir eksikliktir) ve raporda kendi adiyla gurultulu
+# durur. Sessiz bir varsayilan aralik, olculmemis bir seyi olculmus
+# gibi gosterirdi.
 REASON_WINDOWS: Mapping[str, tuple[str, str]] = MappingProxyType({
     # Strike `range_start`'tan ONCEKI tick'lerden cikar (bkz.
     # `conventions.strike_from_ticks`): karar ani bu aralikta DEGILDIR.
@@ -229,17 +238,35 @@ def _check_reason_windows() -> None:
 _check_reason_windows()
 
 
+_UNMAPPED = (FAMILY_OTHER, WINDOW_UNMAPPED)
+
+
 def reason_family(reason: str) -> str:
-    return REASON_WINDOWS.get(reason, (FAMILY_OTHER, WINDOW_NONE))[0]
+    return REASON_WINDOWS.get(reason, _UNMAPPED)[0]
 
 
 def reason_window(reason: str) -> str:
-    """Bu sebep HANGI aralikta olculur? Tabloda yoksa: hicbirinde."""
-    return REASON_WINDOWS.get(reason, (FAMILY_OTHER, WINDOW_NONE))[1]
+    """Bu sebep HANGI aralikta olculur? Tabloda yoksa: `eslenmemis`.
+
+    "Eslenmemis" ile "bir araliga bagli degil" AYRI etiketlerdir; bkz.
+    `WINDOW_UNMAPPED`.
+    """
+    return REASON_WINDOWS.get(reason, _UNMAPPED)[1]
 
 
 def window_feed(window: str) -> str:
     return _WINDOW_FEEDS[window]
+
+
+# OLCULEMEME SEBEPLERI - hepsi ayri bir gercek ve rapor satirinda
+# ayri ayri yazilir. Tek bir "olculemedi" metni uc ayri arizayi ayni
+# cumleye cokertirdi: eslenmemis bir sebep (insan isi), penceresi
+# bilinmeyen bir market (Gamma/sema isi) ve daha acilmamis bir pencere
+# (hicbir isi yok, bu normaldir) ayni satiri basardi.
+UNMEASURABLE_UNMAPPED = "sebep_eslenmemis"
+UNMEASURABLE_NO_WINDOW = "sebep_bir_araliga_bagli_degil"
+UNMEASURABLE_NO_TWAP_WINDOW = "twap_penceresi_bilinmiyor"
+UNMEASURABLE_WINDOW_NOT_OPEN = "pencere_acilmamis"
 
 
 def window_bounds(
@@ -251,16 +278,19 @@ def window_bounds(
     window_s: float | None,
     vol_lookback_s: float,
     book_staleness_s: float,
-) -> tuple[datetime, datetime] | None:
-    """Araligin [lo, hi] sinirlari; OLCULEMIYORSA `None`.
+) -> tuple[datetime, datetime] | str:
+    """Araligin [lo, hi] sinirlari; OLCULEMIYORSA SEBEBI (str).
 
-    `None` bir sifir DEGILDIR: "bu sebebe bagli bir aralik yok" ya da
-    "aralik bu markette hic acilmadi" demektir ve rapora ayri bir hukum
-    olarak girer. Sifir dondurulseydi olculemeyen bir market
-    "bosluksuz", yani iddianin tutmadigi yer gibi okunurdu.
+    Sebep bir sifir DEGILDIR ve tek bir `None` de degildir: olculememek
+    uc ayri gercektir (bkz. UNMEASURABLE_*) ve ucu de rapora kendi
+    adiyla girer. Sifir dondurulseydi olculemeyen bir market
+    "bosluksuz", yani iddianin tutmadigi yer gibi okunurdu; tek bir
+    `None` dondurulseydi uc ariza tek cumleye cokerdi.
     """
+    if window == WINDOW_UNMAPPED:
+        return UNMEASURABLE_UNMAPPED
     if window == WINDOW_NONE:
-        return None
+        return UNMEASURABLE_NO_WINDOW
     if window == WINDOW_VOL:
         return decided - timedelta(seconds=vol_lookback_s), decided
     if window == WINDOW_BOOK:
@@ -268,7 +298,7 @@ def window_bounds(
     # Kalan araliklarin hepsi TWAP penceresine bagli; pencere yoksa
     # (bad_window) olculemezler.
     if not window_s or window_s <= 0:
-        return None
+        return UNMEASURABLE_NO_TWAP_WINDOW
     if window == WINDOW_STRIKE:
         return range_start - timedelta(seconds=window_s), range_start
     if window == WINDOW_SPOT:
@@ -276,7 +306,9 @@ def window_bounds(
     if window == WINDOW_SETTLEMENT:
         lo = range_end - timedelta(seconds=window_s)
         hi = min(decided, range_end)
-        return (lo, hi) if hi > lo else None      # pencere ACILMAMIS
+        # Karar ani kapanis penceresinden ONCEDIR: pencere bu markette
+        # hic acilmadi, yani olculecek bir sey yok - bir bosluk degil.
+        return (lo, hi) if hi > lo else UNMEASURABLE_WINDOW_NOT_OPEN
     if window == WINDOW_SPAN:
         return min(range_start - timedelta(seconds=window_s),
                    decided - timedelta(seconds=vol_lookback_s)), decided
@@ -301,6 +333,12 @@ def verdict_for(
     ailesinin TAMAMINI karar penceresiyle sinayordu. Ikisi de ayni
     kusurdu: tek bir olcum iki ayri soruya cevap veriyordu.
     """
+    if window == WINDOW_UNMAPPED:
+        # ESLENMEMIS SEBEP "kesinti disi" DEGILDIR. Kimse bu sebebin
+        # hangi araliga bagli oldugunu secmedi, yani ailesi de bir
+        # varsayimdir; "bir kesintiden gelmiyor" demek, yapilmamis bir
+        # secimi yapilmis gibi gostermek olurdu.
+        return VERDICT_UNMEASURABLE
     if family not in GAP_FAMILIES:
         return VERDICT_OFF_FEED
     if window == WINDOW_NONE or max_gap_s is None:
@@ -319,9 +357,11 @@ class DroppedMarket:
     family: str
     feed: str
     window: str
-    # Olculemeyen aralikta ikisi de `None` - SIFIR DEGIL.
+    # Olculemeyen aralikta ikisi de `None` - SIFIR DEGIL - ve NEDEN
+    # olculemedigi `unmeasurable` alaninda ADIYLA durur.
     observations: int | None
     max_gap_s: float | None
+    unmeasurable: str | None
     verdict: str
 
     @property
@@ -333,7 +373,7 @@ class DroppedMarket:
         # "bosluk=1.0s" yaziyor ve hangi araligi olctugunu soylemiyordu;
         # iki farkli aralik ayni etiketle basiliyordu.
         if self.max_gap_s is None:
-            measure = "OLCULEMEDI - bu sebebe bagli aralik yok".ljust(41)
+            measure = f"OLCULEMEDI: {self.unmeasurable}".ljust(41)
         else:
             measure = (f"gozlem={self.observations:<5} "
                        f"bosluk={self.max_gap_s:7.1f}s").ljust(41)
@@ -425,7 +465,7 @@ class CoverageAudit:
         # HANGI ARALIK KAC KEZ OLCULDU. Tek bir "spot boslugu" satiri,
         # acilis penceresinde olculen bir dususle karar penceresinde
         # olculen bir dususu ayni sayiya toplardi.
-        lines.append("olculen aralik dagilimi (akis/aralik):")
+        lines.append("secilen aralik dagilimi (akis/aralik):")
         for window, count in sorted(self.by_window.items(),
                                     key=lambda kv: (-kv[1], kv[0])):
             lines.append(f"    {window:<22} {count}")
@@ -569,7 +609,10 @@ def audit_coverage(
             )
             count: int | None = None
             gap: float | None = None
-            if bounds is not None:
+            unmeasurable: str | None = None
+            if isinstance(bounds, str):
+                unmeasurable = bounds
+            else:
                 lo, hi = bounds
                 if feed == FEED_BOOK:
                     count, gap = _book_gap_s(archive, row[7], lo, hi)
@@ -582,7 +625,8 @@ def audit_coverage(
             dropped.append(DroppedMarket(
                 market_id=market_id, slug=slug, decided_at=decided,
                 reason=reason, family=family, feed=feed, window=window,
-                observations=count, max_gap_s=gap, verdict=verdict))
+                observations=count, max_gap_s=gap,
+                unmeasurable=unmeasurable, verdict=verdict))
     finally:
         fv_log.removeHandler(capture)
         fv_log.setLevel(previous_level)
