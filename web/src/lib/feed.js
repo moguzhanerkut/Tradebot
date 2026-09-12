@@ -162,12 +162,13 @@ export function clobCell(collector) {
   const tracked = collector?.shards_tracked ?? 0;
   const silent = collector?.shards_silent ?? 0;
   const live = Math.max(tracked - silent, 0);
-  if (!streaming || tracked === 0) {
-    return {
-      live: 0, tracked, streaming,
-      text: "abonelik açılmadı",
-      warn: true,
-    };
+  // IKI AYRI ARIZA, IKI AYRI CUMLE: soketin hic acilmamasi ile kesfin
+  // hic market dondurmemesi ayni sey degil ve ayri insanlarin isi.
+  if (!streaming) {
+    return { live: 0, tracked, streaming, text: "abonelik açılmadı", warn: true };
+  }
+  if (tracked === 0) {
+    return { live: 0, tracked, streaming, text: "izlenecek market yok", warn: true };
   }
   return {
     live, tracked, streaming,

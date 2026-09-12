@@ -502,3 +502,15 @@ test("arsiv kilitliyken kesinti sayaci HALA sorulur", () => {
   assert.match(st.detail, /7/);
   assert.match(st.detail, /kilid|kilit/i);
 });
+
+test("'abonelik acilmadi' ile 'izlenecek market yok' AYRI yazilir", () => {
+  // Bu dalganin kendi diffinde cikan cokusme: `clob_streaming:false`
+  // (soket hic acilmadi) ile `shards_tracked:0` (kesif hic market
+  // dondurmedi) tek bir cumleye cokuyordu. Iki ayri ariza, iki ayri
+  // insanin isi.
+  const kapali = clobCell({ clob_streaming: false, shards_tracked: 0 });
+  const marketsiz = clobCell({ clob_streaming: true, shards_tracked: 0 });
+  assert.notEqual(kapali.text, marketsiz.text);
+  assert.equal(kapali.warn, true);
+  assert.equal(marketsiz.warn, true);
+});
