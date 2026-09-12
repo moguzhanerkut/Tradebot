@@ -5,6 +5,7 @@ KOLON EKLEMEZ. Buraya bir kolon eklendiginde eski bir `polybot.duckdb` sessizce
 eski semayla acilmaya devam eder ve yazim "kolon yok" diye patlar. Sema
 degistiginde arsiv dosyasi silinip bastan toplanir (README, Arsiv basligi).
 """
+from polybot.core.types import Market
 
 SCHEMA = [
     """
@@ -165,15 +166,13 @@ def market_row(row) -> dict:
     return dict(zip(MARKET_COLUMNS, row))
 
 
-def market_from_row(row):
+def market_from_row(row) -> Market:
     """`MARKET_SELECT` satirindan `Market`.
 
     `resolution_source` NULL ise bos dize: `Market` alani `str` ve
     `None` tasimasi, "kaynak yok" ile "kaynak bilinmiyor"u ayni sekle
     sokardi.
     """
-    from polybot.core.types import Market
-
     values = market_row(row)
     return Market(
         market_id=values["market_id"], slug=values["slug"],

@@ -1317,9 +1317,19 @@ def _numeric_module_constants(module) -> dict[str, object]:
     gibi sayilirdi. Deger yine CANLI modulden okunur, yani takma adlar
     (`PRICE_TICK = CLOB_PRICE_TICK`) da gorunur.
 
-    Sayisal esleme (`FEE_RATES`) ANAHTAR ANAHTAR acilir: onay listesi
-    zaten `shadow.fees.FEE_RATES[crypto]` adini kullaniyor ve yeni bir
-    kategori eklendiginde o da damgasiz kalmamali.
+    OZEL (`_` ile baslayan) SKALERLER DE SAYILIR - kendi diffimde
+    bulunan sessizlik: ilk yazimda yalnizca acik adlar taraniyordu ve
+    `shadow.engine._PRICE_TOL` (1e-9, defter seviyelerinin ESIT
+    sayildigi tolerans) iki listenin de disinda kaliyordu. "Hicbir
+    sayisal modul sabiti kapsam disi kalamaz" cumlesi o haliyle YANLIS
+    GUVENCEYDI: alt cizgi bir knob'u knob olmaktan cikarmaz.
+
+    Sayisal ESLEME yalnizca ACIK adlarda acilir (`FEE_RATES` ->
+    `shadow.fees.FEE_RATES[crypto]`): onay listesi zaten bu adi
+    kullaniyor ve yeni bir ucret kategorisi damgasiz kalmamali. Ozel
+    esleme DISARIDA cunku damganin KENDI defterleri
+    (`_CERTIFIED_MODULE_THRESHOLDS`) sayisal eslemedir ve kendi kendini
+    otuz satir halinde sayardi - bu kasitli ve BILINEN bir sinir.
     """
     import ast
     from collections.abc import Mapping
@@ -1335,8 +1345,7 @@ def _numeric_module_constants(module) -> dict[str, object]:
             targets = [node.target.id]
         else:
             continue
-        names.extend(t for t in targets
-                     if t.isupper() and not t.startswith("_"))
+        names.extend(t for t in targets if t.lstrip("_").isupper())
 
     def numeric(value) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -1346,8 +1355,8 @@ def _numeric_module_constants(module) -> dict[str, object]:
         value = getattr(module, name)
         if numeric(value):
             found[name] = value
-        elif (isinstance(value, Mapping) and value
-                and all(numeric(v) for v in value.values())):
+        elif (not name.startswith("_") and isinstance(value, Mapping)
+                and value and all(numeric(v) for v in value.values())):
             for key, item in value.items():
                 found[f"{name}[{key}]"] = item
     return found
@@ -1500,3 +1509,32 @@ def test_a_walk_forward_that_never_entered_the_loop_is_not_called_clean(tmp_path
                 if "dilim" in x and ("HIC girilmedi" in x
                                      or "dusen dilim yok" in x))
     assert "HIC girilmedi" in line
+
+
+def test_every_TAIL_name_is_in_the_canonical_tuple():
+    """Yeni bir kuyruk yontemi `TAIL_METHODS`e GIRMEK ZORUNDA.
+
+    Kendi diffimde bulunan sessizlik: `coverage_audit`in bayat
+    sayimlarini duzeltip yapisal onlem koyarken, AYNI KUSURUN
+    `proof_gate`teki ornekleri kapsam disinda kalmisti - yani onlem,
+    kapsamadigi dosya hakkinda yanlis guvence veriyordu. Olculen:
+    `GateFailure` docstring'i "dordu birden" diyordu ve ON IKI kod
+    vardi; modul basligi "DORT AYRI SEBEP" diyordu; kuyruk yontemleri
+    blogu "DORT AYRI AD" diyordu (bu sonuncusu O AN dogruydu, ama elle
+    tutuldugu icin ayni sekilde bayatlayabilirdi).
+    """
+    import ast
+    from pathlib import Path
+
+    import polybot.research.proof_gate as pg
+
+    tree = ast.parse(Path(pg.__file__).read_text(encoding="utf-8"))
+    declared = {t.id for node in tree.body if isinstance(node, ast.Assign)
+                for t in node.targets
+                if isinstance(t, ast.Name) and t.id.startswith("TAIL_")
+                and t.id != "TAIL_METHODS"}
+    values = {getattr(pg, name) for name in declared}
+    assert values == set(pg.TAIL_METHODS), (
+        f"yalnizca sabitte {sorted(values - set(pg.TAIL_METHODS))}, "
+        f"yalnizca tuple'da {sorted(set(pg.TAIL_METHODS) - values)}")
+    assert len(set(pg.TAIL_METHODS)) == len(pg.TAIL_METHODS)

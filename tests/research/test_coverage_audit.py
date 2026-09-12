@@ -676,36 +676,55 @@ def test_every_FAMILY_name_is_in_the_canonical_tuple():
     assert set(GAP_FAMILIES) <= set(FAMILIES)
 
 
-def test_the_module_never_spells_out_how_many_of_these_there_are():
-    """Bu dosyanin prosasi bir ENUMERASYON SAYISI yazamaz.
+def test_these_modules_never_spell_out_how_many_of_these_there_are():
+    """Bu dosyalarin prosasi bir ENUMERASYON SAYISI yazamaz.
 
-    Elle tutulan sayilar burada BES AYRI YERDE curumustu: aile sayisi,
-    olculememe sebepleri (iki yerde), hukum sayisi ve "olculemedi"
-    satirinin tasidigi gercek sayisi. Hicbiri bir testle bagli degildi,
-    cunku bir yorumu hicbir test okumuyordu.
+    Elle tutulan sayilar `coverage_audit`te BES AYRI YERDE curumustu:
+    aile sayisi, olculememe sebepleri (iki yerde), hukum sayisi ve
+    "olculemedi" satirinin tasidigi gercek sayisi. Hicbiri bir testle
+    bagli degildi, cunku bir yorumu hicbir test okumuyordu.
+
+    KENDI DIFFIMDE BULUNAN SESSIZLIK: onlem ilk yazildiginda YALNIZCA
+    `coverage_audit`i kapsiyordu ve AYNI KUSUR `proof_gate`te de vardi -
+    yani onlem, kapsamadigi dosya hakkinda yanlis guvence veriyordu.
+    Olculdu: `GateFailure` docstring'i "dordu birden" diyordu ve ON IKI
+    kod vardi; modul basligi "DORT AYRI SEBEP" diyordu. Ikisi de
+    duzeltildi ve dosya kapsama alindi.
 
     Kural: sayiyi YAZMA, KUMEYI ADLANDIR (`UNMEASURABLE_REASONS`,
-    `VERDICTS`, `FAMILIES`). Bu test o kurali zorluyor.
+    `VERDICTS`, `FAMILIES`, `GateFailure`, `TAIL_METHODS`).
 
-    KAPSAM: yalnizca `coverage_audit.py` ve yalnizca sayi sozcugu bir
-    ENUMERASYON ISMININ (`hal`, `ad`, `sekil`, `ariza`, `gercek`,
-    `aile`, `sayac`, `hukum`) hemen onunde dururken. "bes dakika",
-    "dort sembolde birden" gibi OLCULMUS olgular kapsam disi ve oyle
-    kalmali - onlar curumez, cunku bir kumeyi saymiyorlar. "iki" de
-    kapsam disi: bu dosyanin prosasi ikili ayrimlari ("iki ayri soru")
-    surekli kuruyor ve onlar bir enumerasyonun boyu degil.
+    KAPSAM VE KAPSAM DISI - ikisi de yazili:
+      - Kapsanan dosyalar: `coverage_audit.py`, `proof_gate.py`.
+      - KAPSAM DISI: `calibration.py` ve `collector.py`. Ikisinde de bu
+        bicimde uc sayim var (`market_prob` "uc ayri yoldan",
+        `WalkForwardResult` "UC AYRI SEBEPLE", `feed_status` "uc ayri
+        ariza") ve UCU DE bu dalgada olculdu: o an DOGRUYDULAR. Ama elle
+        tutuluyorlar, yani bu testin susmasi onlarin dogru kalacagini
+        GARANTI ETMEZ.
+      - Yalnizca sayi sozcugu bir ENUMERASYON ISMININ hemen onunde
+        dururken. "bes dakika", "dort sembolde birden" gibi OLCULMUS
+        olgular kapsam disi ve oyle kalmali - onlar curumez, cunku bir
+        kumeyi saymiyorlar. "iki" de kapsam disi: bu prosalar ikili
+        ayrimlari ("iki ayri soru") surekli kuruyor ve onlar bir
+        enumerasyonun boyu degil.
     """
-    text = Path(coverage_audit.__file__).read_text(encoding="utf-8")
+    import polybot.research.proof_gate as proof_gate
+
     pattern = re.compile(
         r"\b(uc|dort|bes|alti|yedi|sekiz)\b(\s+ayri)?\s+"
         r"(hal|hali|ad|adi|sekil|sekilde|ariza|gercek|gercektir|gercegi"
-        r"|aile|sayac|hukum|hukmu)\b",
+        r"|aile|sayac|hukum|hukmu|sebep|sebeple)\b",
         re.IGNORECASE)
-    hits = [m.group(0) for m in pattern.finditer(text)]
+    hits = {}
+    for module in (coverage_audit, proof_gate):
+        text = Path(module.__file__).read_text(encoding="utf-8")
+        found = [m.group(0) for m in pattern.finditer(text)]
+        if found:
+            hits[module.__name__] = found
     assert not hits, (
         f"prosada elle yazilmis enumerasyon sayisi: {hits}. Sayiyi "
-        f"yazmayin, kumeyi adlandirin (`UNMEASURABLE_REASONS`, "
-        f"`VERDICTS`, `FAMILIES`).")
+        f"yazmayin, kumeyi adlandirin.")
 
 
 def test_every_UNMEASURABLE_reason_is_reachable_and_named_separately():

@@ -12,7 +12,9 @@ saatlik veri var; durust cikti "GECMEDI - YETERSIZ VERI: N / 500"dir.
 "Elimizdeki 24 marketle iyi gorunuyor" DEMEZ. Kendi projesini pohpohlayan
 bir kapi, hic kapi olmamasindan kotudur: ondan sonraki adim gercek para.
 
-DORT AYRI "GECMEDI" DORT AYRI SEBEP DONDURUR. `passed=False` tek basina
+HER "GECMEDI" KENDI SEBEBINI DONDURUR (tam kume: `GateFailure`). Prosaya
+bir SAYI yazilmaz: bu satir bir donem sebep sayisini ELLE yaziyordu ve o
+sayi, kodun urettigi ad sayisinin UCTE BIRIYDI. `passed=False` tek basina
 "veri yetersiz" ile "model piyasaya yenildi" ile "maliyetten sonra
 zarar" ile "walk-forward tutmadi" arasindaki farki silerdi; ve bu proje
 boyunca ON BIR kez bulunan defektin sekli tam olarak budur - beklenmedik
@@ -220,7 +222,8 @@ EXACT_TAIL_MAX_MARKETS = 40
 # yontem yine ADIYLA raporlanir - sessizce normal yaklasima dusulmez.
 EXACT_TAIL_NODE_BUDGET = 2_000_000
 
-# KUYRUGUN NASIL BULUNDUGU - DORT AYRI CEVAP, DORT AYRI AD.
+# KUYRUGUN NASIL BULUNDUGU - HER CEVAP AYRI BIR AD (tam kume:
+# `TAIL_METHODS`).
 #
 # Ilk yazimda uc ayri gerceklik tek bir "normal" etiketine cokuyordu:
 # (a) market sayisi sinirin ustunde, normal yaklasim BILEREK kullanildi;
@@ -232,6 +235,12 @@ TAIL_EXACT = "tam"
 TAIL_NORMAL = "normal"
 TAIL_NORMAL_BUDGET = "normal (tam kuyruk butceyi asti)"
 TAIL_UNMEASURED = "olculemedi (net pozisyonlu market yok)"
+
+# KUYRUK YONTEMLERININ TAM KUMESI - prosaya bir SAYI yerine bu AD
+# yazilir. Bir `TAIL_*` sabiti eklenip buraya yazilmazsa test duser.
+TAIL_METHODS = (
+    TAIL_EXACT, TAIL_NORMAL, TAIL_NORMAL_BUDGET, TAIL_UNMEASURED,
+)
 
 # --- piyasa Brier'inin KOVALARI -----------------------------------------
 #
@@ -400,7 +409,12 @@ def overconfident_count(
 
 
 class GateFailure(StrEnum):
-    """`passed=False`in SEBEBI - dordu birden ayri ayri sayilir."""
+    """`passed=False`in SEBEBI - HER BIRI ayri ayri sayilir.
+
+    Sayi yazilmaz: bu docstring bir donem "dordu birden" diyordu ve o
+    sirada asagida ON IKI kod duruyordu. Kume buyudugunde prosa
+    bayatliyor ve yeni kod ekleyecek olan ilk buraya bakiyor.
+    """
     INSUFFICIENT_DATA = "insufficient_data"
     LOW_COVERAGE = "low_coverage"
     # Gozlem tarafinin degil SIMULASYON tarafinin kapsamasi. Ayri kod:
@@ -1281,6 +1295,11 @@ def _live_module_thresholds() -> dict[str, object]:
             shadow_engine.DEFAULT_MAX_BOOK_STALENESS_S,
         "shadow.engine.DEFAULT_ADVERSE_HORIZON_S":
             shadow_engine.DEFAULT_ADVERSE_HORIZON_S,
+        # OZEL (`_`) AMA YINE DE BIR ESIK. Ilk yazimda tarama yalnizca
+        # ACIK sabitlere bakiyordu ve bu, "hicbir sayisal modul sabiti
+        # kapsam disi kalamaz" cumlesini YANLIS GUVENCEYE cevirmisti:
+        # alt cizgi bir knob'u knob olmaktan cikarmaz.
+        "shadow.engine._PRICE_TOL": shadow_engine._PRICE_TOL,
         "shadow.fees.FEE_RATES[crypto]": shadow_fees.FEE_RATES.get("crypto"),
         "shadow.fees.MAKER_REBATE_RATES[crypto]":
             shadow_fees.MAKER_REBATE_RATES.get("crypto"),
@@ -1338,6 +1357,9 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S": 5.0,
     "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S": 30.0,
     "shadow.engine.DEFAULT_ADVERSE_HORIZON_S": 60.0,
+    # Defter seviyelerinin ESIT sayildigi fiyat toleransi. Buyutulurse
+    # ayri seviyeler tek seviyeye coker ve dolumlar sessizce degisir.
+    "shadow.engine._PRICE_TOL": 1e-09,
     "shadow.fees.FEE_RATES[crypto]": 0.07,
     "shadow.fees.MAKER_REBATE_RATES[crypto]": 0.20,
     "fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO": 0.25,

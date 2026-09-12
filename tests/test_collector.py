@@ -2018,6 +2018,40 @@ def test_the_dashboard_scan_really_strips_something():
     assert len(_dashboard_sources()) < len(raw)
 
 
+def test_no_comment_text_SURVIVES_the_scan_of_the_real_sources():
+    """GERCEK kaynakta hicbir yorum metni ayiklanmadan KALMAMALI.
+
+    KENDI DIFFIMDE BULUNAN SESSIZLIK. `<` ve `>` regex listesinden
+    cikarilinca JSX deligi kapandi, ama yeni bir risk acildi: `<`/`>`
+    ONUNDE duran GERCEK bir regex literali artik BOLME sayilir, ve
+    icindeki bir tirnak tarayicinin dize durumunu bozarsa ayiklama
+    KACIRIR. Kacirma SESSIZ yondur - `test_the_dashboard_scan_really_
+    strips_something` "bir sey ayiklandi" der ve gecer, alan-kapsama
+    testi de fazla metin gorunce SUSAR.
+
+    Bugun kaynakta oyle bir literal YOK (tarandi: tek regex literali
+    `api.js`teki `.replace(/^http/, "ws")` ve onunde `(` var), ama
+    "bugun yok" bir onlem degil. Bu test o kacirmayi GURULTULU yapiyor:
+    `DEGIL` sozcugu bu kod tabaninda YALNIZCA yorumlarda geciyor
+    (olculdu: ham kaynakta 18, ayiklanmis kaynakta 0), yani bir tanesi
+    bile hayatta kalirsa tarayici kacirmis demektir.
+
+    Isaret sozcugu KAYBOLURSA da bu test duser (alt sinir) - o da
+    gurultuludur ve isaretin guncellenmesini ister; sessizce hicbir sey
+    olcmeyen bir teste donmez.
+    """
+    raw = _dashboard_sources(strip_comments=False)
+    stripped = _dashboard_sources()
+    marker = "DEGIL"
+    assert raw.count(marker) >= 10, (
+        f"isaret sozcugu {marker!r} kaynakta neredeyse kalmamis "
+        f"({raw.count(marker)}); bu testin olcecegi bir sey kalmadi - "
+        f"yorumlarda GECEN ve kodda GECMEYEN baska bir isaret secin.")
+    assert stripped.count(marker) == 0, (
+        f"{stripped.count(marker)} yorum metni ayiklanmadan GECTI: "
+        f"tarayici bir dize ya da regex literalinde kilitlenmis olmali.")
+
+
 def test_every_published_feed_status_field_is_read_by_a_surface(tmp_path):
     """`feed_status`a eklenen her alan ya OKUNACAK ya SILINECEK.
 
