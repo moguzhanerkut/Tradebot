@@ -63,11 +63,27 @@ guven" seklinin aynisi. Bu yuzden:
     bir esigin gectigine guvenmek zorunda kalmamali.
 
 
-PENCERE MARKET'IN KENDISINDENDIR (C5). `market.twap_window_s`
-Polymarket'in `cryptoMarketConfig` alanindan gelir ve otoriterdir.
-`clock.twap_window_for(horizon_s)` sabit tablosu BURADA KULLANILMAZ: ufuk
-tablosu bir varsayimdir, market alani bir olcumdur, ve ikisi ayrildiginda
-tablo sessizce kazanirdi.
+PENCERE MARKET'IN ALANINDAN OKUNUR - AMA O ALAN HER ZAMAN BIR OLCUM
+DEGILDIR (C5). Bu modul `market.twap_window_s`i kullanir ve
+`clock.twap_window_for(horizon_s)` sabit tablosunu KENDISI CAGIRMAZ.
+Ama `gamma.market_from_event` alani soyle doldurur:
+
+    twap_window_s = lookback if lookback is not None else twap_window_for(horizon_s)
+
+yani market `cryptoMarketConfig` yayinlamadiysa buraya gelen sayi TAM DA
+O TABLODAN gelir. "Bu pencere olculmustur" GUVENCESI VERILEMEZ; verilseydi
+varsayilan pencereyle fiyatlanan bir market, olculmus pencereyle
+fiyatlanan bir marketten ayirt edilemezdi - ve varyans pencereye
+bolundugu icin fark her fiyata sessizce girerdi.
+
+AYRIM `Market.twap_lookback_s` ALANINDA DURUR: `None` ise pencere
+VARSAYILDI (konfig yoktu), degilse market kendi penceresini yayinladi.
+Varsayimin SEBEBI `Market.twap_window_reason` (bkz. `gamma.TWAP_*`), ve
+kosum basina sayimlari `feed_status.twap_window_measured` /
+`twap_window_assumed` verir - canli olcumde 24 olculmus / 0 varsayilmis.
+Ufuk tablosu bir varsayimdir, market alani bir olcumdur ve ikisi bu
+alanda AYIRT EDILEBILIR durur; ayirt edilemeselerdi tablo sessizce
+kazanirdi.
 """
 import logging
 import math
@@ -306,7 +322,12 @@ def _accepts_irregular_ticks(vol_model: VolModel) -> bool:
 
 
 def _window_seconds(market: Market, at: datetime) -> float | None:
-    """Market'in otoriter TWAP penceresi; kullanilamazsa `None` (C5)."""
+    """Market'in TWAP penceresi; kullanilamazsa `None` (C5).
+
+    "Otoriter" DEMEK DEGIL: alan olculmus de olabilir varsayilmis da
+    (bkz. modul docstring'i C5 ve `Market.twap_lookback_s`). Burada
+    yalnizca KULLANILABILIR olup olmadigi sinanir.
+    """
     window_s = market.twap_window_s
     if window_s is None:
         _skip(market, at, "bad_window", "twap_window_s yok")
