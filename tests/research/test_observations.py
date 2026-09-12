@@ -538,6 +538,41 @@ def test_dropped_walk_forward_folds_are_counted_not_silently_skipped(tmp_path):
     assert len(result.folds) != result.folds_requested
 
 
+def test_a_fold_whose_TEST_slice_is_too_small_is_counted_not_hidden(tmp_path):
+    """`NOT_ENOUGH_TEST` ERISILEBILIR OLMAK ZORUNDA.
+
+    Dalga 3A'dan beri bu dal ERISILEMEZDI: on kontrol `block >=
+    min_test` istiyordu ve her dilimin test boyu en az `block`tur, yani
+    dal hicbir girdiyle calismiyordu. Sayac raporda duruyordu ve
+    okuyana "test boyu OLCULUYOR" diyordu - olcmeyen bir alet.
+
+    Artik `min_test` TEK YERDE, dilimin KENDI test boyunda uygulaniyor:
+
+        32 gozlem, 2 dilim (blocks=3, block=10), min_test=11
+          dilim 0 -> test 10 < 11  -> NOT_ENOUGH_TEST, SAYILIR
+          dilim 1 -> test 12 >= 11 -> kosar
+
+    On kontrol bunu yutsaydi tek bir dilim bile kosmazdi ve rapor
+    "walk-forward KURULAMADI" derdi: kosabilen bir dilim, kosamayan bir
+    kardesi yuzunden kaybolurdu.
+    """
+    config = _config(32, folds=2, min_train=5, min_test=11)
+    archive = build_archive(tmp_path, _plans(32))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+
+    assert result.folds_requested == 2
+    assert result.folds_dropped[FoldDropReason.NOT_ENOUGH_TEST] == 1
+    assert len(result.folds) == 1
+    assert result.folds[0].test_size >= config.min_test
+    # Kosum TUMDEN reddedilmedi: "hic sinanmadi" ile "bir dilim
+    # sinanamadi" ayri gerceklerdir.
+    assert WalkForwardFailure.NOT_RUN not in [c for c, _ in result.failures]
+
+
 def test_a_fully_built_walk_forward_drops_nothing(tmp_path):
     config = _config(30, folds=2, min_train=5, min_test=5)
     archive = build_archive(tmp_path, _plans(30))

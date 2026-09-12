@@ -940,11 +940,13 @@ class FoldDropReason(StrEnum):
     sayisini basiyordu; "4 dilim istendi, 3'u kostu" ile "3 dilim
     yapilandirildi" AYNI satiri uretiyordu.
 
-    `NOT_ENOUGH_TEST` BUGUN ERISILEMEZ ve bu bilerek boyle yaziliyor:
-    `walk_forward_from_data`in on kontrolu `block >= min_test`i garanti
-    eder ve her dilimin test boyu en az `block`tur. Sayac yine de var,
-    cunku kaldirilirsa blok aritmetigi degistiginde dilimler YENIDEN
-    sessizce duserdi - ve bu modulun tamiri tam olarak buydu.
+    `NOT_ENOUGH_TEST` BIR DONEM ERISILEMEZDI ve bu, ayni ailenin sessiz
+    bir uyesiydi: on kontrol `block >= min_test` istiyordu, her dilimin
+    test boyu en az `block` oldugu icin dal hicbir girdiyle
+    calismiyordu - yani sayac raporda "test boyu OLCULUYOR" diyor ama
+    hicbir sey olcmuyordu. `min_test` ARTIK TEK YERDE, dilimin kendi
+    test boyunda uygulaniyor (bkz. `walk_forward_from_data`); dal
+    erisilebilir ve sayac gercek bir sayidir.
     """
     NOT_ENOUGH_TRAIN = "yetersiz_egitim"
     NOT_ENOUGH_TEST = "yetersiz_test"
@@ -1132,14 +1134,25 @@ def walk_forward_from_data(
     selection_chosen: Candidate | None = None
     blocks = config.folds + 1
     block = n // blocks if blocks else 0
-    if block < max(1, config.min_test) or block * blocks < config.min_train + config.min_test:
+    # ON KONTROL VERI YETERLILIGINI SORAR, DILIM GECERLILIGINI DEGIL.
+    # Eskiden burada `block < max(1, min_test)` de vardi ve o kosul
+    # `min_test`i IKINCI kez, dilim disinda uyguluyordu: dilim icindeki
+    # `test_size < min_test` dali boylece hicbir girdiyle
+    # calisamiyordu - `NOT_ENOUGH_TEST` sayaci "olculuyor" izlenimi
+    # veren ama olcmeyen bir aletti. Ustelik kosul GEREGINDEN GENISTI:
+    # son dilimin test dilimi `block`tan buyuktur, yani min_test'i
+    # saglayabilen bir dilim, saglayamayan kardesleri yuzunden
+    # kosturulmadan atiliyordu. Simdi `min_test` TEK YERDE, dilimin
+    # kendi test boyunda uygulanir; dusen dilim SEBEBIYLE sayilir ve
+    # hic dilim kalmazsa asagidaki NOT_RUN dali zaten konusur.
+    if block < 1 or block * blocks < config.min_train + config.min_test:
         failures.append((
             str(WalkForwardFailure.NOT_RUN),
             f"walk-forward KURULAMADI: {n} gozlem, {config.folds} dilim icin "
             f"en az {config.min_train + config.min_test} gozlem gerekiyor "
-            f"(dilim basina >= {config.min_test} test). Bu, modelin ornek "
-            f"disinda tutmadigi anlamina GELMEZ - hic sinanmadigi anlamina "
-            f"gelir."
+            f"(min_train={config.min_train} + min_test={config.min_test}). "
+            f"Bu, modelin ornek disinda tutmadigi anlamina GELMEZ - hic "
+            f"sinanmadigi anlamina gelir."
         ))
     else:
         for i in range(config.folds):
@@ -1152,8 +1165,9 @@ def walk_forward_from_data(
                 continue
             test_size = test_end_idx - train_end_idx
             if test_size < config.min_test:
-                # Bkz. `FoldDropReason`: bugun erisilemez, sayac bilerek
-                # duruyor.
+                # `min_test`IN TEK UYGULAMA YERI. Ornek disi olcum, test
+                # dilimi kucuk oldugunda gurultuye bogulur; dilim
+                # dusurulur ve SEBEBIYLE sayilir.
                 _count(dropped_folds, FoldDropReason.NOT_ENOUGH_TEST)
                 continue
             scored = []
