@@ -172,8 +172,18 @@ EXACT_TAIL_MAX_MARKETS = 40
 # yontem yine ADIYLA raporlanir - sessizce normal yaklasima dusulmez.
 EXACT_TAIL_NODE_BUDGET = 2_000_000
 
+# KUYRUGUN NASIL BULUNDUGU - DORT AYRI CEVAP, DORT AYRI AD.
+#
+# Ilk yazimda uc ayri gerceklik tek bir "normal" etiketine cokuyordu:
+# (a) market sayisi sinirin ustunde, normal yaklasim BILEREK kullanildi;
+# (b) tam kuyruk denendi ve BUTCE ASILDI, normal yaklasima DUSULDU;
+# (c) hicbir markette net pozisyon yok, kuyruk HIC hesaplanmadi ama alan
+# yine "yontem=normal" yaziyordu. Ucu de raporda ayni cumleyi
+# uretiyordu ve insanin okudugu surum en sakin olandi.
 TAIL_EXACT = "tam"
 TAIL_NORMAL = "normal"
+TAIL_NORMAL_BUDGET = "normal (tam kuyruk butceyi asti)"
+TAIL_UNMEASURED = "olculemedi (net pozisyonlu market yok)"
 
 # --- piyasa Brier'inin KOVALARI -----------------------------------------
 #
@@ -877,8 +887,13 @@ class ProofGateReport:
                 f"    DIKKAT - {wf.folds_dropped_total} dilim KURULAMADI: "
                 f"{detail}. Kismen kosmus bir walk-forward, tam kosmus biri "
                 f"gibi OKUNMAMALI.")
+        elif not wf.folds:
+            # "Dilim dongusune HIC girilmedi" ile "her dilim kuruldu"
+            # ayni satiri uretmemeli: ikisi de sifir dusen dilim sayar.
+            lines.append("    dilim dongusune HIC girilmedi "
+                         "(on kontrol gecilemedi) - dusen dilim de yok")
         else:
-            lines.append("    dusen dilim yok")
+            lines.append("    dusen dilim yok, istenen her dilim kuruldu")
         # ADAYLARIN BRIER'I VE URETTIKLERI SIGMA'NIN OLCEGI YAN YANA.
         # Brier tek basina basildiginda secim kuralinin sigma'yi
         # kucultmeye verdigi odul gorunmez (bkz.
@@ -1070,12 +1085,15 @@ def null_tail_probability(
             terms.append((v_down, 1.0 - p, v_up, p))
 
     if not terms or variance <= 0.0:
-        return None, TAIL_NORMAL
+        return None, TAIL_UNMEASURED
+    method = TAIL_NORMAL
     if len(terms) <= max_exact_markets:
         try:
             return _exact_tail(terms, node_budget), TAIL_EXACT
         except _TailBudgetExceeded:
-            pass
+            # DENENDI VE BASARILAMADI - "sinirin ustundeydi, bilerek
+            # normal kullandik" ile ayni etiketi TASIMAZ.
+            method = TAIL_NORMAL_BUDGET
     # NORMAL YAKLASIM, AYNI SORUNUN. D = sum E_m (X_m - x_m) toplaminin
     # ortalamasi -G, standart sapmasi sigma_0; aranan P(D >= 0).
     #
@@ -1087,7 +1105,7 @@ def null_tail_probability(
     # sansla verebilir miydi" diye. Ikisi rapora AYRI alanlarda girer.
     edge = sum(e.exposure * (e.outcome - e.market_prob)
                for e in exposures.values())
-    return normal_tail(edge / math.sqrt(variance)), TAIL_NORMAL
+    return normal_tail(edge / math.sqrt(variance)), method
 
 
 def _exact_tail(

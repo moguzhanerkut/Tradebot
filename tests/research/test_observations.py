@@ -604,3 +604,17 @@ def test_walk_forward_publishes_a_score_for_every_candidate(tmp_path):
     assert {s.candidate for s in result.selection_scores} \
         == set(result.candidates)
     assert result.selection_bias
+
+
+def test_a_bias_that_cannot_be_shown_is_not_reported_as_absence_of_bias():
+    """"Secim en dusuk sigma'yi SECMEDI" ile "sectigi en dusuktu ama
+    adaylar zaten ayrismiyor" AYRI sonuclardir; ikincisi yanliligin
+    OLCULEMEDIGI durumdur ve "yanlilik yok" diye okunamaz."""
+    tight = [_score(30.0, 0.18, 0.600), _score(60.0, 0.19, 0.610)]
+    verdict = selection_bias_verdict(tight, tight[0].candidate)
+    assert verdict.startswith("OLCULEMEDI")
+    assert "yanlilik YOK" not in verdict
+
+    other = [_score(30.0, 0.20, 0.604), _score(60.0, 0.18, 0.803)]
+    assert selection_bias_verdict(other, other[1].candidate).startswith(
+        "yanlilik YOK")

@@ -8,23 +8,27 @@ bir cumledir; burada YENIDEN URETILEBILIR hale geliyor.
 
 UC AYRI AILE, UC AYRI SAYAC. "Feed boslugu" tek bir sey degil:
 
-    fiyat_feed : spot akisindaki bosluk (RTDS). `no_ticks`, `stale_spot`,
-                 `no_strike`, `sparse_window`, `zero_sigma`, ...
-    defter_feed: CLOB defter akisindaki bosluk. `no_book`, `stale_book`,
-                 `one_sided_book`, ...
-    feed_disi  : akisla ILGISIZ. `no_resolution` (sonuc toplayici),
-                 `bad_outcome`, `duplicate_market_id` (sema/Gamma).
+    fiyat_feed   : spot akisindaki bosluk (RTDS). `no_ticks`,
+                   `stale_spot`, `no_strike`, `sparse_window`, ...
+    defter_feed  : CLOB defter akisindaki bosluk. `no_book`,
+                   `stale_book`.
+    defter_icerik: defter VAR ama kullanilamaz - `one_sided_book`,
+                   `bad_book_price`. Bu bir BOSLUK DEGIL; akis
+                   calisiyordu ve gonderdigi sey yetmedi.
+    feed_disi    : akisla ILGISIZ. `no_resolution` (sonuc toplayici),
+                   `bad_outcome`, `duplicate_market_id` (sema/Gamma).
 
-Ucu tek "feed boslugu" kovasinda toplansaydi, sonuc toplayicinin
+Hepsi tek "feed boslugu" kovasinda toplansaydi, sonuc toplayicinin
 gecikmesi bir ag arizasi gibi okunur ve tavan iddiasi yanlis SEBEBE
-baglanirdi. Bu yuzden aile basina ayri sayilir ve `feed_disi` olan her
-market ACIKLANAMAMIS sayilir.
+baglanirdi.
 
-OLCU DE RAPORLANIR, yalnizca etiket degil: her dusen marketin KENDI
-karar penceresindeki en buyuk spot boslugu saniye cinsinden yazilir.
-"fiyat_feed" ailesinden bir sebeple dusen ama penceresinde OLCULEBILIR
-bir bosluk BULUNMAYAN market, iddianin TUTMADIGI yerdir ve gurultulu
-yazilir.
+HER AILE KENDI AKISINDA OLCULUR. Bu dosyanin ilk yazimi, DEFTER
+akisindan dusen bir marketi SPOT boslugu ile "aciklanmis" sayiyordu -
+yani tek bir olcum iki ayri soruya cevap veriyordu ve cevap her zaman
+"evet" cikiyordu. Artik fiyat ailesi spot boslugu ile, defter ailesi
+defter boslugu ile olculuyor; ikisi ayri alanlarda ve ikisi de her
+markette basiliyor. Kendi akisinda OLCULEBILIR bir bosluk bulunmayan
+market, iddianin TUTMADIGI yerdir ve gurultulu yazilir.
 
 SURUKLENME KORUMASI. Bu modul sebepleri kapinin kendi yollarindan alir
 (`calibration._book_top`, `fair_value_from_inputs`), ama market
@@ -78,7 +82,13 @@ FEED_GAP_S = 5.0
 
 FAMILY_PRICE = "fiyat_feed"
 FAMILY_BOOK = "defter_feed"
+FAMILY_BOOK_CONTENT = "defter_icerik"
 FAMILY_OTHER = "feed_disi"
+
+# Bir BOSLUK ile aciklanabilecek aileler. Otekiler (defter icerigi,
+# feed disi) bir kesintiden gelmez ve "feed boslugu ile aciklandi"
+# diyemezler - ne kadar buyuk bir bosluk olcersek olcelim.
+GAP_FAMILIES = frozenset({FAMILY_PRICE, FAMILY_BOOK})
 
 # Sebep -> aile. Bilinmeyen bir sebep `feed_disi` sayilir ve ACIKLANAMAZ
 # olarak raporlanir: taninmayan bir etiketi "feed boslugu" varsaymak,
@@ -92,6 +102,8 @@ _PRICE_REASONS = frozenset({
 })
 _BOOK_REASONS = frozenset({
     str(ExcludeReason.NO_BOOK), str(ExcludeReason.STALE_BOOK),
+})
+_BOOK_CONTENT_REASONS = frozenset({
     str(ExcludeReason.ONE_SIDED_BOOK), str(ExcludeReason.BAD_BOOK_PRICE),
 })
 
@@ -99,9 +111,30 @@ _BOOK_REASONS = frozenset({
 def reason_family(reason: str) -> str:
     if reason in _BOOK_REASONS:
         return FAMILY_BOOK
+    if reason in _BOOK_CONTENT_REASONS:
+        return FAMILY_BOOK_CONTENT
     if reason in _PRICE_REASONS:
         return FAMILY_PRICE
     return FAMILY_OTHER
+
+
+def is_explained(
+    family: str, spot_gap_s: float, book_gap_s: float,
+    threshold: float = FEED_GAP_S,
+) -> bool:
+    """Bu dusus, KENDI akisindaki bir boslukla aciklaniyor mu?
+
+    HER AILE KENDI OLCUSUNE BAKAR. Ilk yazim defter ailesini de SPOT
+    boslugu ile sinayordu: tek bir olcum iki ayri soruya cevap veriyor
+    ve cevap her zaman "evet" cikiyordu - yani arac, sinamasi gereken
+    iddiayi dogruluyordu.
+    """
+    if family == FAMILY_PRICE:
+        return spot_gap_s >= threshold
+    if family == FAMILY_BOOK:
+        return book_gap_s >= threshold
+    # defter_icerik ve feed_disi: bir kesintiden gelmiyorlar.
+    return False
 
 
 @dataclass(frozen=True)
@@ -114,12 +147,20 @@ class DroppedMarket:
     family: str
     spot_ticks: int
     max_spot_gap_s: float
+    book_snapshots: int
+    max_book_gap_s: float
     explained: bool
 
     def line(self) -> str:
+        # IKI OLCU DE HER MARKETTE BASILIR, hangi aile olursa olsun:
+        # okuyanin "bu dusus dogru akista mi olculdu" sorusunu
+        # sorabilmesi icin ikisinin de gorunmesi gerekiyor.
         return (f"    {self.slug:<34} {self.reason:<26} "
-                f"{self.family:<12} tick={self.spot_ticks:<6} "
-                f"en buyuk bosluk={self.max_spot_gap_s:7.1f}s  "
+                f"{self.family:<14} "
+                f"spot(tick={self.spot_ticks:<5} bosluk="
+                f"{self.max_spot_gap_s:7.1f}s) "
+                f"defter(goruntu={self.book_snapshots:<5} bosluk="
+                f"{self.max_book_gap_s:7.1f}s)  "
                 + ("aciklandi" if self.explained else "ACIKLANAMADI"))
 
 
@@ -131,11 +172,25 @@ class CoverageAudit:
     by_reason: Mapping[str, int]
     by_family: Mapping[str, int]
     explained: int
-    unexplained: int
+    # ACIKLANAMAYAN IKI AYRI SEKILDE OLUR VE AYRI SAYILIR. Ilk yazimda
+    # ikisi tek `unexplained` sayacinda topluyordu ve o sayac, ikisinin
+    # de yanlis olabilecegi tek bir cumleyi besliyordu:
+    #   kesinti disi: sebep bir KESINTIDEN gelmiyor (sonuc toplayici,
+    #                 sema, ya da defter vardi ama kullanilamadi)
+    #   bosluksuz   : sebep bir kesinti ailesinden AMA KENDI akisinda
+    #                 olculebilir bir bosluk YOK - iddianin TUTMADIGI yer
+    # Ikisini duzeltmek ayri islerdir: birincisi tavani baska bir
+    # sebeple aciklamak, ikincisi iddiayi geri almak.
+    unexplained_off_feed: int
+    unexplained_no_gap: int
     # Kapinin KENDI sayimi (sebep -> adet) ve bu audit ile FARKI.
     gate_counts: Mapping[str, int]
     mismatch: Mapping[str, tuple[int, int]]
     feed_gap_s: float
+
+    @property
+    def unexplained(self) -> int:
+        return self.unexplained_off_feed + self.unexplained_no_gap
 
     @property
     def coverage(self) -> float | None:
@@ -162,7 +217,8 @@ class CoverageAudit:
         else:
             lines.append("audit sayimi kapinin sayimiyla birebir uyusuyor")
         lines.append(f"aile dagilimi (spot bosluk esigi {self.feed_gap_s:g}s):")
-        for family in (FAMILY_PRICE, FAMILY_BOOK, FAMILY_OTHER):
+        for family in (FAMILY_PRICE, FAMILY_BOOK, FAMILY_BOOK_CONTENT,
+                       FAMILY_OTHER):
             lines.append(f"    {family:<12} {self.by_family.get(family, 0)}")
         lines.append("sebep dagilimi:")
         for reason, count in sorted(self.by_reason.items(),
@@ -174,11 +230,20 @@ class CoverageAudit:
         lines.append(
             f"SONUC: {self.explained} / {len(self.dropped)} dusen market "
             f"feed boslugu ile ACIKLANDI")
-        if self.unexplained:
+        if self.unexplained_off_feed:
             lines.append(
-                f"DIKKAT - {self.unexplained} market ACIKLANAMADI. Kapsama "
-                f"tavani bu marketler icin feed boslugu ile GEREKCELENDIRILEMEZ; "
-                f"iddia bu kosumda TUTMUYOR.")
+                f"DIKKAT - {self.unexplained_off_feed} market BIR KESINTIDEN "
+                f"GELMEYEN bir sebeple dustu (sonuc toplayici, sema, ya da "
+                f"defter vardi ama kullanilamadi). Bu marketler icin kapsama "
+                f"tavani feed boslugu ile GEREKCELENDIRILEMEZ; tavanin baska "
+                f"bir aciklamasi olmali.")
+        if self.unexplained_no_gap:
+            lines.append(
+                f"DIKKAT - {self.unexplained_no_gap} market bir kesinti "
+                f"ailesinden dustu AMA KENDI akisinda "
+                f"{self.feed_gap_s:g}s'lik bir bosluk BULUNMADI. Iddia tam "
+                f"bu marketlerde TUTMUYOR: sebep akisin sessizliginde degil "
+                f"baska yerde.")
         elif not self.dropped:
             lines.append("dusen market yok - iddia edilecek bir tavan da yok.")
         else:
@@ -199,6 +264,23 @@ def _max_gap_s(
     edges = [lo, *(t.ts for t in inside), hi]
     biggest = max((b - a).total_seconds() for a, b in zip(edges, edges[1:]))
     return len(inside), biggest
+
+
+def _book_gap_s(
+    archive: Archive, token_id: str, lo: datetime, hi: datetime
+) -> tuple[int, float]:
+    """Defter akisindaki EN BUYUK kesintisiz bosluk (uclar DAHIL).
+
+    Spot boslugunun ikizi ve AYRI OLMAK ZORUNDA: defterden dusen bir
+    marketi spot boslugu ile aciklamak, cevabi bilinen bir soru sormaktir.
+    """
+    rows = archive.query_params(
+        "SELECT DISTINCT ts FROM books WHERE token_id = ? "
+        "AND ts >= ? AND ts <= ? ORDER BY ts", [token_id, lo, hi])
+    stamps = [r[0] for r in rows]
+    edges = [lo, *stamps, hi]
+    return len(stamps), max(
+        (b - a).total_seconds() for a, b in zip(edges, edges[1:]))
 
 
 def audit_coverage(
@@ -256,16 +338,18 @@ def audit_coverage(
             count, gap = _max_gap_s(
                 ticks, decided - timedelta(seconds=config.vol_lookback_s),
                 decided)
+            snapshots, book_gap = _book_gap_s(
+                archive, row[7],
+                decided - timedelta(seconds=config.max_book_staleness_s),
+                decided)
             family = reason_family(reason)
-            # ACIKLANDI = sebep bir feed ailesinden VE penceresinde
-            # olculebilir bir bosluk var. Yalnizca etikete bakmak,
-            # iddiayi kendi kendine dogrulatirdi.
-            explained = family != FAMILY_OTHER and gap >= FEED_GAP_S
+            explained = is_explained(family, gap, book_gap)
             by_reason[reason] = by_reason.get(reason, 0) + 1
             dropped.append(DroppedMarket(
                 market_id=market_id, slug=slug, decided_at=decided,
                 reason=reason, family=family, spot_ticks=count,
-                max_spot_gap_s=gap, explained=explained))
+                max_spot_gap_s=gap, book_snapshots=snapshots,
+                max_book_gap_s=book_gap, explained=explained))
     finally:
         fv_log.removeHandler(capture)
         fv_log.setLevel(previous_level)
@@ -288,7 +372,11 @@ def audit_coverage(
         by_reason=MappingProxyType(by_reason),
         by_family=MappingProxyType(by_family),
         explained=sum(1 for d in dropped if d.explained),
-        unexplained=sum(1 for d in dropped if not d.explained),
+        unexplained_off_feed=sum(
+            1 for d in dropped if d.family not in GAP_FAMILIES),
+        unexplained_no_gap=sum(
+            1 for d in dropped
+            if d.family in GAP_FAMILIES and not d.explained),
         gate_counts=MappingProxyType(gate_counts),
         mismatch=MappingProxyType(mismatch),
         feed_gap_s=FEED_GAP_S,

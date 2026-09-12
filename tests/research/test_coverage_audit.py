@@ -11,10 +11,12 @@ from datetime import timedelta
 from polybot.research.calibration import ResearchConfig
 from polybot.research.coverage_audit import (
     FAMILY_BOOK,
+    FAMILY_BOOK_CONTENT,
     FAMILY_OTHER,
     FAMILY_PRICE,
     FEED_GAP_S,
     audit_coverage,
+    is_explained,
     main,
     reason_family,
 )
@@ -150,3 +152,54 @@ def test_the_cli_refuses_to_invent_an_archive(tmp_path):
 
     with pytest.raises(FileNotFoundError):
         main(["--data-dir", str(tmp_path / "yok")])
+
+
+def test_the_two_ways_of_being_unexplained_are_counted_separately(tmp_path):
+    """Ilk yazimda ikisi tek `unexplained` sayacinda topluyordu.
+
+      kesinti disi: sebep bir KESINTIDEN gelmiyor (sonuc toplayici,
+                    sema, ya da defter vardi ama kullanilamadi)
+      bosluksuz   : sebep bir kesinti ailesinden AMA kendi akisinda
+                    olculebilir bir bosluk YOK
+
+    Ikisini duzeltmek ayri islerdir: birincisi tavani baska bir sebeple
+    aciklamak, ikincisi iddiayi geri almak.
+    """
+    archive = build_archive(tmp_path, _plans(6))
+    archive.query(
+        f"DELETE FROM resolutions WHERE market_id = '{market_for(1).market_id}'")
+    token = market_for(2).token_up
+    archive.query(f"DELETE FROM books WHERE token_id = '{token}'")
+    try:
+        audit = audit_coverage(archive, _config(6))
+    finally:
+        archive.close()
+    # no_resolution: bir kesintiden gelmiyor.
+    assert audit.unexplained_off_feed == 1
+    # no_book: kendi akisinda gercek bir bosluk var -> aciklandi.
+    assert audit.unexplained_no_gap == 0
+    assert audit.explained == 1
+    assert "BIR KESINTIDEN" in audit.describe()
+
+
+def test_each_family_is_measured_in_ITS_OWN_feed():
+    """Ilk yazim DEFTER ailesini de SPOT boslugu ile siniyordu.
+
+    Tek bir olcum iki ayri soruya cevap veriyordu ve cevap her zaman
+    "evet" cikiyordu - yani arac, sinamasi gereken iddiayi dogruluyordu.
+    """
+    # Spot akisi capacik ama defter suskun: defter dususu ACIKLANIR,
+    # ayni sayilarla bir FIYAT dususu aciklanMAZ.
+    assert is_explained(FAMILY_BOOK, spot_gap_s=0.1, book_gap_s=60.0) is True
+    assert is_explained(FAMILY_PRICE, spot_gap_s=0.1, book_gap_s=60.0) is False
+    # Ters yon: spot suskun, defter capacik.
+    assert is_explained(FAMILY_PRICE, spot_gap_s=60.0, book_gap_s=0.1) is True
+    assert is_explained(FAMILY_BOOK, spot_gap_s=60.0, book_gap_s=0.1) is False
+
+
+def test_a_usable_free_book_that_was_simply_unusable_is_not_a_gap():
+    """`one_sided_book` bir KESINTI DEGIL: akis calisiyordu, gonderdigi
+    sey yetmedi. Ne kadar buyuk bosluk olcersek olcelim aciklanmaz."""
+    assert reason_family("one_sided_book") == FAMILY_BOOK_CONTENT
+    assert is_explained(FAMILY_BOOK_CONTENT, spot_gap_s=600.0,
+                        book_gap_s=600.0) is False

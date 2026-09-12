@@ -1024,13 +1024,21 @@ def selection_bias_verdict(
             f"basabasin ustundeyse daha kucuk sigma HER ZAMAN daha dusuk "
             f"Brier verir - yani kural dogrulugu degil kendinden eminligi "
             f"odullendiriyor OLABILIR. Bu olcum hangisi oldugunu SOYLEMEZ.")
-    return (
-        f"secilen aday ({chosen.label()}) en dusuk sigma oranini "
-        f"uretmiyor ya da adaylar arasi fark esigin altinda "
-        f"(en dusuk {lowest.sigma_realized_ratio:.3f} = "
-        f"{lowest.candidate.label()}, en yuksek "
-        f"{highest.sigma_realized_ratio:.3f}, aralik {spread:.1%}, esik "
-        f"{SELECTION_BIAS_TOL:.0%})")
+    # IKI AYRI SAKIN SONUC, IKI AYRI CUMLE. Ilk yazimda ikisi "...ya
+    # da..." ile tek cumlede duruyordu: "secim en dusuk sigma'yi
+    # SECMEDI" ile "sectigi en dusuktu ama adaylar zaten ayrismiyor"
+    # bambaska seyler ve ikincisi yanliligin OLCULEMEDIGI durumdur.
+    context = (f"en dusuk {lowest.sigma_realized_ratio:.3f} = "
+               f"{lowest.candidate.label()}, en yuksek "
+               f"{highest.sigma_realized_ratio:.3f} = "
+               f"{highest.candidate.label()}, aralik {spread:.1%}, esik "
+               f"{SELECTION_BIAS_TOL:.0%}")
+    if lowest.candidate != chosen:
+        return (f"yanlilik YOK: secilen aday ({chosen.label()}) izgaradaki "
+                f"en dusuk sigma oranini URETMIYOR ({context})")
+    return (f"OLCULEMEDI: secilen aday en dusuk orani uretiyor ama adaylar "
+            f"arasi fark esigin ALTINDA - bu veride yanlilik ne "
+            f"gosterilebilir ne de dislanabilir ({context})")
 
 
 @dataclass(frozen=True)

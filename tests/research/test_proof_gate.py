@@ -28,6 +28,8 @@ from polybot.research.proof_gate import (
     MIN_PNL_T_STAT,
     TAIL_EXACT,
     TAIL_NORMAL,
+    TAIL_NORMAL_BUDGET,
+    TAIL_UNMEASURED,
     GateConfig,
     GateFailure,
     MODEL_CONFIDENCE_RATIO_ALARM,
@@ -1129,3 +1131,44 @@ def test_an_uncertified_module_constant_is_stamped_as_such(monkeypatch):
         lambda: {**pg._CERTIFIED_MODULE_THRESHOLDS, "yeni.ESIK": 7})
     stamped = pg._non_default_thresholds(GateConfig())
     assert "ONAY LISTESINDE YOK" in stamped["yeni.ESIK"]
+
+
+# ---- KENDI DIFFIMDE BULUNAN SESSIZLIKLER --------------------------------
+
+def test_an_unmeasurable_tail_is_not_labelled_with_a_method_it_never_used():
+    """Net pozisyonu olan market yokken kuyruk HIC hesaplanmaz.
+
+    Ilk yazimda bu durum `yontem=normal` yaziyordu: "normal yaklasimi
+    kullandim" ile "hicbir sey hesaplayamadim" ayni satiri uretiyordu ve
+    insanin gordugu surum sakin olandi.
+    """
+    exposures = {
+        "a": MarketExposure(exposure=0.0, market_prob=0.5, outcome=1),
+    }
+    tail, method = null_tail_probability(exposures)
+    assert tail is None
+    assert method == TAIL_UNMEASURED
+
+
+def test_a_budget_exhausted_exact_tail_says_so_instead_of_saying_normal():
+    """"Sinirin ustundeydi, bilerek normal kullandim" ile "tam kuyrugu
+    denedim ve BASARAMADIM" ayni etiketi tasimamali."""
+    exposures = {
+        f"m{i}": MarketExposure(exposure=1.0 + i, market_prob=0.5,
+                                outcome=i % 2)
+        for i in range(30)
+    }
+    tail, method = null_tail_probability(exposures, node_budget=1)
+    assert method == TAIL_NORMAL_BUDGET
+    assert tail is not None
+
+
+def test_a_walk_forward_that_never_entered_the_loop_is_not_called_clean(tmp_path):
+    """0 dilim kostu, 0 dilim dustu - ama sebep "her sey yolunda" DEGIL."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert report.walk_forward.folds == ()
+    assert dict(report.walk_forward.folds_dropped) == {}
+    line = next(x for x in report.describe().splitlines()
+                if "dilim" in x and ("HIC girilmedi" in x
+                                     or "dusen dilim yok" in x))
+    assert "HIC girilmedi" in line
