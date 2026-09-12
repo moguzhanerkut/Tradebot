@@ -49,6 +49,7 @@ from polybot.research.calibration import (
     ResearchConfig,
     ResearchData,
     WalkForwardResult,
+    brier_score,
     load_research_data,
     observations_for,
     reliability_curve,
@@ -121,6 +122,97 @@ DEFAULT_MIN_COVERAGE = 0.80
 # hacminde hicbir seyin gecmemesi demek olurdu; daha dusugu "pozitif" ile
 # "sifirdan ayirt edilebilir sekilde pozitif" arasindaki farki silerdi.
 MIN_PNL_T_STAT = 2.0
+
+# --- piyasa Brier'inin KOVALARI -----------------------------------------
+#
+# "Piyasa Brier'i" tek bir sayi ama TEK BIR SORUYA cevap vermiyor:
+# icindeki kotasyonlarin bir kismi karar aninin kendi defterinden, bir
+# kismi ayni pencerede 29,5 saniyeye kadar bayat bir goruntuden, bir
+# kismi izgara kenarindaki tek tarafli bir defterden geliyor
+# (bkz. `calibration._book_top`). Bayat bir teklif daha az bilgilidir;
+# karistiklarinda 1. sart modele YAPAY bir ustunluk verebilir ve raporu
+# okuyan hicbir sey bunu goremez. Kapinin GECME KOSULU bundan
+# etkilenmiyor - ayrisan yalnizca RAPOR.
+#
+# TAZELIK SINIRI defter ornekleme kadansindan turer: defterler 1 Hz
+# arsivleniyor (`config.book_sample_hz`), yani karar aninin kendi
+# goruntusu en fazla bir periyot + jitter kadar eski olabilir. Bunun
+# ustu, "o anin defteri" degil "o pencerede bulunabilen en yeni defter"
+# demektir.
+FRESH_BOOK_AGE_S = 2.0
+
+# Kovalar arasindaki piyasa Brier farki bunu asarsa rapor ACIKCA
+# "AYRISIYOR" yazar. Sayi keyfi degil: 2026-09-12 kosumunda kapinin 1.
+# kosulu 0.12326 ile 0.11312 arasinda karara bagliydi, yani 0.0101'lik
+# bir fark. Bu buyuklukteki bir kova farki tek basina o kosulun isaretini
+# cevirebilir - dolayisiyla gorunmeden gecmemeli.
+BUCKET_BRIER_GAP = 0.01
+
+BUCKET_FRESH = "cift_tarafli_taze"
+BUCKET_STALE = "cift_tarafli_bayat"
+BUCKET_ONE_SIDED = "tek_tarafli"
+# Rapordaki SIRA: en bilgili kotasyondan en az bilgiliye.
+BUCKET_ORDER = (BUCKET_FRESH, BUCKET_STALE, BUCKET_ONE_SIDED)
+
+
+@dataclass(frozen=True)
+class BucketBrier:
+    """Tek bir kotasyon kovasinin sayilari. `n` HER ZAMAN yaninda durur.
+
+    Bir kovanin Brier'i tek basina alintilanabilir bir satir; 6 gozlemlik
+    bir kova ile 400 gozlemlik bir kova ayni cumleye benzer.
+    """
+    n: int
+    market_brier: float | None
+    model_brier: float | None
+
+    @property
+    def edge(self) -> float | None:
+        """model - piyasa. Negatif = model o kovada piyasayi yeniyor."""
+        if self.market_brier is None or self.model_brier is None:
+            return None
+        return self.model_brier - self.market_brier
+
+
+def quote_bucket(obs: Observation) -> str:
+    """Gozlemin piyasa kotasyonunun NEREDEN geldigi."""
+    if obs.book_sides != "two_sided":
+        return BUCKET_ONE_SIDED
+    return BUCKET_FRESH if obs.book_age_s <= FRESH_BOOK_AGE_S else BUCKET_STALE
+
+
+def brier_by_bucket(
+    observations: Sequence[Observation]
+) -> dict[str, BucketBrier]:
+    """Piyasa (ve model) Brier'i kotasyonun KAYNAGINA gore ayrilmis.
+
+    Kovalar gozlemleri BOLER, secmez: her gozlem tam olarak bir kovaya
+    duser ve `n`lerin toplami ornegin tamamidir. Bir alt kume secimi
+    olsaydi bu fonksiyonun kendisi, olcmek icin var oldugu carpitmanin
+    kaynagi olurdu.
+    """
+    groups: dict[str, list[Observation]] = {}
+    for obs in observations:
+        groups.setdefault(quote_bucket(obs), []).append(obs)
+    out: dict[str, BucketBrier] = {}
+    for name in BUCKET_ORDER:
+        rows = groups.pop(name, [])
+        if rows:
+            outcomes = [o.outcome for o in rows]
+            out[name] = BucketBrier(
+                len(rows),
+                brier_score([o.market_prob for o in rows], outcomes),
+                brier_score([o.model_prob for o in rows], outcomes))
+    for name, rows in sorted(groups.items()):
+        # Taninmayan bir kova SESSIZCE dusmez: `book_sides`e yeni bir
+        # deger eklenip burasi guncellenmezse o gozlemler raporda hic
+        # gorunmezdi ve `n`lerin toplami ornegi tutmazdi.
+        outcomes = [o.outcome for o in rows]
+        out[name] = BucketBrier(
+            len(rows),
+            brier_score([o.market_prob for o in rows], outcomes),
+            brier_score([o.model_prob for o in rows], outcomes))
+    return out
 
 
 class GateFailure(StrEnum):
@@ -361,6 +453,42 @@ class ProofGateReport:
                 + f"  (defter yasi medyan {median:.1f}s, "
                 f"en buyuk {ages[-1]:.1f}s)")
 
+    def _bucket_lines(self) -> list[str]:
+        """Piyasa Brier'ini TEKLIFIN KAYNAGINA gore ayiran rapor satirlari.
+
+        `Brier piyasa` satiri uc ayri kotasyon turunu tek sayida
+        topluyor (anlik iki tarafli defter, ayni penceredeki bayat
+        goruntu, izgara kenarindaki tek tarafli defter). Bayat teklif
+        daha az bilgilidir; karisim 1. sarti modelin lehine egebilir.
+        Kapinin kosullari DEGISMEZ, yalnizca okuyan kisi hangi kovadan
+        ne ciktigini gorur.
+        """
+        if not self.observations:
+            return ["piyasa Brier'i kovaya gore: gozlem yok"]
+        buckets = brier_by_bucket(self.observations)
+        lines = [f"piyasa Brier'i kovaya gore (taze = defter yasi <= "
+                 f"{FRESH_BOOK_AGE_S:g}s):"]
+        for name, stat in buckets.items():
+            market = ("yok" if stat.market_brier is None
+                      else f"{stat.market_brier:.5f}")
+            model = ("yok" if stat.model_brier is None
+                     else f"{stat.model_brier:.5f}")
+            edge = ("yok" if stat.edge is None else f"{stat.edge:+.5f}")
+            lines.append(f"    {name:<20} n={stat.n:<6} piyasa={market}"
+                         f"  model={model}  model-piyasa={edge}")
+        measured = [b.market_brier for b in buckets.values()
+                    if b.market_brier is not None]
+        if len(measured) < 2:
+            lines.append("    (tek kova - karsilastirilacak fark yok)")
+            return lines
+        spread = max(measured) - min(measured)
+        verdict = ("KOVALAR AYRISIYOR: piyasa tarafi tek bir sayiyla "
+                   "ozetlenemez" if spread >= BUCKET_BRIER_GAP
+                   else "kovalar arasi fark esigin altinda")
+        lines.append(f"    kovalar arasi piyasa Brier farki {spread:.5f} "
+                     f"(esik {BUCKET_BRIER_GAP:.5f}) -> {verdict}")
+        return lines
+
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
         head = "GECTI" if self.passed else "GECMEDI"
@@ -418,6 +546,7 @@ class ProofGateReport:
             # defterden geldigi RAPORDA durmali: aksi halde "piyasa
             # Brier'i" satiri, nasil olculdugu gorunmeden okunur.
             self._quote_line(),
+            *self._bucket_lines(),
         ]
         for name, (m_brier, k_brier) in sorted(self.per_convention.items()):
             lines.append(

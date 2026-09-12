@@ -15,14 +15,18 @@ calistirdiktan sonra insanin gercekten tuttugunu DOGRULAR. Hicbir sayi
 bir kosumun ciktisindan okunmamistir.
 """
 import math
+from dataclasses import replace
 
 import pytest
 
 from polybot.research.calibration import Observation, ResearchConfig
 from polybot.research.proof_gate import (
+    BUCKET_BRIER_GAP,
     DEFAULT_QUOTE_SIZE,
+    FRESH_BOOK_AGE_S,
     GateConfig,
     GateFailure,
+    brier_by_bucket,
     build_orders,
     main,
     pnl_null_sigma,
@@ -587,3 +591,81 @@ def test_cli_refuses_to_invent_an_archive(tmp_path):
     uydurup "0 market" dememeli - dosya yoksa GURULTULU patlamali."""
     with pytest.raises(FileNotFoundError):
         main(["--data-dir", str(tmp_path / "yok")])
+
+
+# ------------- piyasa Brier'i TEKLIFIN KAYNAGINA gore ayrilir -------------
+
+def _bucketed(n, *, sides, age_s, market_prob, model_prob=0.5, outcome=1):
+    return [_observation(market_id=f"{sides}-{age_s}-{i}", book_sides=sides,
+                         book_age_s=age_s, market_prob=market_prob,
+                         model_prob=model_prob, outcome=outcome)
+            for i in range(n)]
+
+
+def test_market_brier_is_split_by_the_source_of_the_quote():
+    """Anlik teklif ile 29,5 saniye bayat teklif AYNI SAYIYA girmemeli.
+
+    Bayat bir piyasa teklifi daha az bilgilidir; ikisi karistiginda
+    "piyasa Brier'i" satiri modele YAPAY bir ustunluk verebilir ve bunu
+    okuyan hicbir sey goremez. Kapinin GECME KOSULU degismiyor - yalnizca
+    rapor, hangi kovadan ne cikti diye soruyor.
+    """
+    obs = (_bucketed(4, sides="two_sided", age_s=0.5, market_prob=0.9)
+           + _bucketed(4, sides="two_sided", age_s=25.0, market_prob=0.6)
+           + _bucketed(2, sides="bid_only", age_s=0.5, market_prob=0.99))
+    buckets = brier_by_bucket(obs)
+
+    assert buckets["cift_tarafli_taze"].n == 4
+    assert buckets["cift_tarafli_taze"].market_brier == pytest.approx(0.01)
+    assert buckets["cift_tarafli_bayat"].n == 4
+    assert buckets["cift_tarafli_bayat"].market_brier == pytest.approx(0.16)
+    assert buckets["tek_tarafli"].n == 2
+    assert buckets["tek_tarafli"].market_brier == pytest.approx(0.0001)
+
+
+def test_the_fresh_bucket_boundary_is_the_book_sampling_cadence():
+    """Sinir defter ornekleme kadansindan gelir; kova sinirinda taze sayilir."""
+    obs = (_bucketed(1, sides="two_sided", age_s=FRESH_BOOK_AGE_S,
+                     market_prob=0.9)
+           + _bucketed(1, sides="two_sided", age_s=FRESH_BOOK_AGE_S + 0.01,
+                       market_prob=0.9))
+    buckets = brier_by_bucket(obs)
+    assert buckets["cift_tarafli_taze"].n == 1
+    assert buckets["cift_tarafli_bayat"].n == 1
+
+
+def test_the_report_names_the_buckets_and_says_when_they_diverge(tmp_path):
+    """Kovalar arasinda anlamli fark varsa rapor bunu ACIKCA yazar."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    mixed = tuple(_bucketed(30, sides="two_sided", age_s=0.5, market_prob=0.95)
+                  + _bucketed(30, sides="two_sided", age_s=25.0,
+                              market_prob=0.5))
+    text = replace(report, observations=mixed).describe()
+
+    assert "cift_tarafli_taze" in text
+    assert "cift_tarafli_bayat" in text
+    # 0.0025 ile 0.25 arasinda: kapinin 1. kosulunda olculen farkin
+    # (0.12326 vs 0.11312) kat kat ustunde.
+    assert "AYRISIYOR" in text
+
+
+def test_close_buckets_are_not_announced_as_a_divergence(tmp_path):
+    report = _gate_with_n_markets(tmp_path, n=24)
+    same = tuple(_bucketed(30, sides="two_sided", age_s=0.5, market_prob=0.9)
+                 + _bucketed(30, sides="two_sided", age_s=25.0,
+                             market_prob=0.9))
+    text = replace(report, observations=same).describe()
+    assert "AYRISIYOR" not in text
+    assert BUCKET_BRIER_GAP > 0.0
+
+
+def test_bucketing_does_not_touch_the_gate_verdict(tmp_path):
+    """Rapor ayristi, KAPI ayni kaldi: esikler ve sonuc degismez."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.passed is True
+    assert report.market_brier == pytest.approx(0.20)
+    # Kovalarin toplami gozlemlerin tamami: hicbir gozlem kova disinda
+    # kalmaz, yani ayristirma bir alt kume secimi DEGILDIR.
+    buckets = brier_by_bucket(report.observations)
+    assert sum(b.n for b in buckets.values()) == report.sample_size
