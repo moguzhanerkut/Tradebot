@@ -85,7 +85,7 @@ from polybot.pricing.conventions import (
     strike_from_ticks,
 )
 from polybot.pricing.twap_digital import prob_up
-from polybot.pricing.vol import EwmaVolModel, VolModel
+from polybot.pricing.vol import EwmaVolModel, VolModel, realized_sigma
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -119,6 +119,46 @@ DEFAULT_VOL_LOOKBACK_S = 1800.0
 # etmis olurdu ve niyetinden cok daha fazla marketi atardi.
 DEFAULT_MAX_OBSERVED_GAP_RATIO = 0.25
 
+# --- sigma'nin DIS REFERANSI -------------------------------------------
+#
+# C1 guard'i yalnizca `sigma <= 0`i kesiyordu. Ama tarif ettigi ariza
+# ("en az bilginin oldugu yerde en kendinden emin cikti") SUREKLIDIR:
+# sigma yeterince kucukse `prob_up` zaten tam 0.0/1.0 doner ve hicbir sey
+# hata firlatmaz. Sigma'nin ne alt siniri ne dis referansi vardi; canli
+# olcumde 12 bitmis 15dk marketin karar aninda sigma 7.74e-6 ile 1.07e-4
+# arasinda, yani 14 KAT degisiyordu (BTC icin 7.74e-6 ~ yillik %4.3).
+#
+# BURADAKI SINIR MUTLAK DEGIL GORELIDIR: ayni penceredeki GERCEKLESMIS
+# sigma'ya (bkz. `vol.realized_sigma`) oran. Mutlak bir tavan varlik ve
+# rejim basina ayri kalibrasyon isterdi; oran ise tahmincinin kendi
+# girdisine ne kadar sadik oldugunu sorar ve varliktan bagimsizdir.
+#
+# BANDIN GEREKCESI - OLCUMDEN:
+#   EwmaVolModel(hl=30) / gerceklesmis, medyan 0.604   (BTC, 5011 s)
+#   EwmaVolModel(hl=60) / gerceklesmis, medyan 0.803
+# Yani aday izgarasinin NORMAL calisma noktasi 0.60-0.80 arasindadir ve
+# bir sinir onu kesemez - keserse kapi modelin dogru calismasini "veri
+# eksigi" diye sayardi. 0.25, o noktanin 2.4 kat altinda; incelemenin
+# adlandirdigi sekil ("sigma gerceklesmisin 1/10'u") disarida kalir.
+#
+# BANT LOGARITMIK OLARAK SIMETRIK (0.25 = 1/4, 4.0 = 4) ve bilerek:
+# korkulan ariza dusuk sigma ama tek yanli bir sinir, ters yondeki
+# arizayi (mikroyapi gurultusuyle sisirilmis sigma) raporda gorunmez
+# kilardi.
+MIN_SIGMA_REALIZED_RATIO = 0.25
+MAX_SIGMA_REALIZED_RATIO = 4.0
+
+# Referansin KENDISININ olculebilir sayilmasi icin gereken en az getiri.
+#
+# Gerceklesmis varyansin goreli standart hatasi ~sqrt(2/n)'dir; n=30'da
+# %26, yani bandin 4 katlik marjinin cok altinda. Daha az getiriyle
+# hesaplanan bir "gerceklesmis sigma" kendisi gurultudur ve onunla
+# kiyaslamak marketi SIGMA yuzunden degil REFERANS yuzunden dusururdu -
+# yani bu guard, olcemedigi yerde HUKUM VERMEZ ve `realized_sigma`
+# alanini `None` birakir. "Olculemedi" ile "olculdu, bantta" ayni
+# gorunmez.
+MIN_REALIZED_REFERENCE_RETURNS = 30
+
 
 @dataclass(frozen=True)
 class FairValue:
@@ -146,6 +186,12 @@ class FairValue:
     window_progress: float       # 0.0 - 1.0
     observed_ticks: int | None = None
     observed_max_gap_s: float | None = None
+    # AYNI PENCEREDEKI agirliksiz gerceklesmis sigma, saniye^-0.5. Esik
+    # gecmis olsa bile DISARI VERILIR: bir esigin gectigine guvenmek,
+    # olcumu gormekle ayni sey degil (kapsama alanlariyla ayni gerekce).
+    # Referans olculebilir degilse `None` - "olculemedi" ile "olculdu,
+    # bantta" ayni sayiyla gosterilmez.
+    realized_sigma: float | None = None
 
 
 @dataclass(frozen=True)
@@ -477,6 +523,33 @@ def fair_value_from_inputs(
         _skip(market, at, "zero_sigma", f"sigma={sigma} ({len(vol_ticks)} tick)")
         return None
 
+    # --- sigma'nin DIS REFERANSI: ayni penceredeki gerceklesmis sigma.
+    # Bkz. MIN_SIGMA_REALIZED_RATIO. AYRI BIR SEBEP ADI: "sigma <= 0" ile
+    # "sigma gerceklesmisin 1/10'u" iki farkli gercekliktir ve ikisi
+    # `bad_sigma` kovasinda toplansaydi en tehlikeli ariza bir NaN ile
+    # ayni satirda dururdu.
+    realized: float | None = None
+    if len(vol_ticks) - 1 >= MIN_REALIZED_REFERENCE_RETURNS:
+        try:
+            realized = realized_sigma(vol_ticks)
+        except ValueError as exc:
+            # Referans URETILEMEDI. Market DUSMEZ - referansin kendi
+            # arizasi sigma hakkinda hicbir sey soylemez - ama sessiz de
+            # kalmaz: alan `None` durur ve sebep loglanir.
+            log.warning("gerceklesmis sigma referansi uretilemedi "
+                        "market=%s at=%s: %s", market.slug, at.isoformat(), exc)
+            realized = None
+    if realized is not None and realized > 0.0:
+        ratio = sigma / realized
+        if not (MIN_SIGMA_REALIZED_RATIO <= ratio <= MAX_SIGMA_REALIZED_RATIO):
+            _skip(market, at, "sigma_far_from_realized",
+                  f"sigma={sigma:.6g} gerceklesmis={realized:.6g} "
+                  f"oran={ratio:.4g} bant "
+                  f"[{MIN_SIGMA_REALIZED_RATIO:g}, "
+                  f"{MAX_SIGMA_REALIZED_RATIO:g}] "
+                  f"({len(vol_ticks)} tick)")
+            return None
+
     # --- gozlenen TWAP penceresi (yalnizca pencere acildiysa)
     window_start = market.range_end - timedelta(seconds=window_s)
     observed_mean_log = None
@@ -541,6 +614,7 @@ def fair_value_from_inputs(
         window_progress=twap_progress(at, market.range_end, window_s),
         observed_ticks=observed_ticks,
         observed_max_gap_s=observed_max_gap_s,
+        realized_sigma=realized,
     )
 
 

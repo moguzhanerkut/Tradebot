@@ -275,6 +275,54 @@ class IntradayProfile:
         return base_sigma * self.multiplier_at(ts.astimezone(timezone.utc).hour)
 
 
+def realized_sigma(ticks: Sequence[PriceTick]) -> float:
+    """Gerceklesmis volatilite, AGIRLIKSIZ, **saniye^-0.5**.
+
+        sigma = sqrt( sum_i r_i^2 / (t_son - t_ilk) )
+
+    BU BIR ADAY MODEL DEGIL, BIR REFERANSTIR. `EwmaVolModel`in yari omru
+    sonsuza giderken ulastigi sinirin ta kendisi: ayni getiriler, ayni
+    birim, yalnizca yas agirligi yok. Bu yuzden `EwmaVolModel.estimate`
+    ile bunun ORANI tam olarak AGIRLIKLANDIRMA SECIMININ etkisini olcer -
+    baska bir tahminci secilseydi oran, olcmek istenen sey yerine iki
+    modelin farkini gosterirdi.
+
+    NEDEN GEREKLI: sigma'nin bu zincirde ne alt siniri ne dis referansi
+    vardi. Yeterince kucuk bir sigma `prob_up`i tam 0.0/1.0 yapar, yani
+    en az bilginin oldugu yerde en kendinden emin cikti - ve hicbir sey
+    hata firlatmaz. Bir olcum olmadan "bu sigma savunulabilir mi" sorusu
+    sorulamaz.
+
+    Dejenere girdi ValueError'dir (bkz. modul docstring'i): iki tick'ten
+    az, ters/tekrarli zaman damgasi ya da pozitif olmayan fiyat. Sifir
+    donmek, olculmemis bir pencereyi "hareket yok" diye gosterirdi.
+
+    Sabit fiyat serisi tam 0.0 dondurur - bu gecerli bir cevaptir.
+    """
+    if len(ticks) < 2:
+        raise ValueError(
+            f"realized_sigma en az iki tick ister, {len(ticks)} verildi")
+    for i, tick in enumerate(ticks):
+        require_aware(tick.ts, f"ticks[{i}].ts")
+        require_finite(tick.price, f"ticks[{i}].price")
+        if tick.price <= 0.0:
+            raise ValueError(f"ticks[{i}].price pozitif olmali: {tick.price}")
+    total = 0.0
+    for prev, cur in zip(ticks, ticks[1:], strict=False):
+        gap = (cur.ts - prev.ts).total_seconds()
+        if gap <= 0.0:
+            raise ValueError(
+                "tick'ler artan zaman sirasinda ve tekrarsiz olmali: "
+                f"{prev.ts} -> {cur.ts}"
+            )
+        r = log(cur.price) - log(prev.price)
+        total += r * r
+    span = (ticks[-1].ts - ticks[0].ts).total_seconds()
+    if span <= 0.0:
+        raise ValueError("tick penceresinin suresi pozitif olmali")
+    return sqrt(total / span)
+
+
 @runtime_checkable
 class VolModel(Protocol):
     """Ham tick akisindan sigma ureten model.

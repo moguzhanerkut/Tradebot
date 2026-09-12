@@ -931,3 +931,87 @@ def test_inputs_dataclass_is_the_pure_seam(tmp_path):
         float(norm.cdf((math.log(101.0) - math.log(100.0)) / math.sqrt(var))),
         rel=1e-12,
     )
+
+
+# --------------- sigma'nin DIS REFERANSI: gerceklesmis sigma ile oran ------
+
+def _dense(count: int, start_s: float, step_s: float, price: float,
+           wiggle: float) -> list[PriceTick]:
+    """`count` tick, esit araliklarla, salinimli - referansin OLCULEBILIR
+    oldugu bir pencere."""
+    out = []
+    for i in range(count):
+        level = price * (1.0 + wiggle) if i % 2 else price
+        out.append(PriceTick(T0 + timedelta(seconds=start_s + i * step_s),
+                             SOURCE, SYMBOL, level))
+    return out
+
+
+def _dense_case(sigma: float):
+    """Referansi olculebilir bir pencere ve verilen sabit sigma ile fiyatlama.
+
+    301 tick, 1 saniye adim, +-1e-4 salinim: her getiri ln(1+1e-4) ve
+    toplam sure 300 s, yani gerceklesmis sigma TAM 1e-4 (elle turetilir,
+    ciktidan okunmaz).
+    """
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    ticks = _dense(301, 0.0, 1.0, 100.0, 1e-4)
+    return _pure(market, at, ticks, vol=FakeVol(sigma))
+
+
+def test_a_sigma_far_below_realized_is_refused_with_its_OWN_reason(caplog):
+    """"sigma <= 0" ile "sigma gerceklesmisin 1/50'si" IKI AYRI GERCEKLIK.
+
+    Ikincisi `bad_sigma` kovasina cokertilseydi, en tehlikeli ariza
+    (en az bilginin oldugu yerde en kendinden emin cikti) bir NaN ile
+    ayni satirda toplanirdi.
+    """
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _dense_case(1e-4 / 50.0)
+    assert fv is None
+    assert "reason=sigma_far_from_realized" in caplog.text
+    assert "reason=bad_sigma" not in caplog.text
+    assert "reason=zero_sigma" not in caplog.text
+
+
+def test_a_sigma_far_above_realized_is_refused_too(caplog):
+    """Bant logaritmik olarak SIMETRIK: yalnizca dusuk tarafi kesen bir
+    sinir, ters yondeki arizayi raporda gorunmez kilardi."""
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _dense_case(1e-4 * 50.0)
+    assert fv is None
+    assert "reason=sigma_far_from_realized" in caplog.text
+
+
+def test_a_sigma_inside_the_band_is_priced_and_carries_the_reference():
+    """Esigin gectigi yerde de referans DISARI VERILIR: bir esigin
+    gectigine guvenmek, olcumu gormekle ayni sey degil."""
+    fv = _dense_case(1e-4)
+    assert fv is not None
+    assert fv.realized_sigma == pytest.approx(1e-4, rel=1e-3)
+    assert fv.sigma / fv.realized_sigma == pytest.approx(1.0, rel=1e-3)
+
+
+def test_the_band_does_not_reject_the_estimator_s_own_operating_point():
+    """Canli olcum: EwmaVolModel(hl=30)/gerceklesmis medyan 0.604,
+    hl=60 icin 0.803. Bant bu noktalari KESMEMELI - keserse kapi
+    modelin normal calismasini veri eksigi diye sayardi."""
+    for ratio in (0.604, 0.803):
+        assert _dense_case(1e-4 * ratio) is not None
+
+
+def test_a_reference_too_thin_to_measure_does_not_reject_anything(caplog):
+    """Uc getirilik bir pencereden hesaplanan "gerceklesmis sigma" kendisi
+    gurultudur; onunla kiyaslamak marketi SIGMA yuzunden degil REFERANS
+    yuzunden dusururdu."""
+    market = _market()
+    at = T0 + timedelta(seconds=870)
+    ticks = _ticks([(-10, 100.0), (850, 200.0), (860, 204.0), (870, 208.0)])
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, ticks, vol=FakeVol(0.002))
+    # Oran ~0.09, yani bandin cok disinda - ama referansin kendisi
+    # olculebilir degil.
+    assert fv is not None
+    assert fv.realized_sigma is None
+    assert "reason=sigma_far_from_realized" not in caplog.text

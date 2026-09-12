@@ -26,6 +26,7 @@ from polybot.pricing.vol import (
     VolModel,
     ewma_sigma,
     garch11_sigma,
+    realized_sigma,
 )
 
 # ---------------------------------------------------------------- EWMA
@@ -659,3 +660,54 @@ def test_ewma_model_declares_it_handles_irregular_ticks():
     assert EwmaVolModel.handles_irregular_ticks is True
     assert EwmaVolModel(halflife_s=60.0).handles_irregular_ticks is True
     assert "handles_irregular_ticks" not in EwmaVolModel.__dataclass_fields__
+
+
+# ------------------------------------------- gerceklesmis sigma (referans)
+
+
+def _tick(offset_s: float, price: float) -> PriceTick:
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    return PriceTick(base + timedelta(seconds=offset_s), "rtds", "btcusdt",
+                     price)
+
+
+def test_realized_sigma_is_in_per_root_second_units():
+    """Sabit adim ve sabit |r| ile sonuc TAM sqrt(r^2/dt).
+
+    Birim sozlesmesi bu dosyanin her modelinde ayri ayri sinaniyor;
+    referans tahminci de ayni sozlesmeye tabi, yoksa oran (sigma /
+    gerceklesmis) bir birim hatasini gizlerdi.
+    """
+    r = 1e-4
+    dt = 5.0
+    prices = [100.0 * math.exp(r * (i % 2)) for i in range(41)]
+    ticks = [_tick(i * dt, p) for i, p in enumerate(prices)]
+    assert realized_sigma(ticks) == pytest.approx(math.sqrt(r * r / dt),
+                                                 rel=1e-9)
+
+
+def test_realized_sigma_is_the_infinite_halflife_limit_of_the_ewma_model():
+    """Referans, EWMA'nin AGIRLIKSIZ hali - baska bir tahminci DEGIL.
+
+    Ikisi arasindaki oran bu yuzden tam olarak AGIRLIKLANDIRMA SECIMINI
+    olcer; farkli bir tahminci secilseydi oran, olcmek istedigimiz sey
+    yerine iki modelin farkini gosterirdi.
+    """
+    rng = np.random.default_rng(7)
+    price = 100.0
+    ticks = [_tick(0.0, price)]
+    t = 0.0
+    for _ in range(200):
+        t += float(rng.uniform(0.2, 4.0))
+        price *= math.exp(float(rng.normal(0.0, 1e-4)))
+        ticks.append(_tick(t, price))
+    now = ticks[-1].ts
+    limit = EwmaVolModel(halflife_s=1e12).estimate(ticks, now)
+    assert realized_sigma(ticks) == pytest.approx(limit, rel=1e-9)
+
+
+def test_realized_sigma_refuses_a_window_it_cannot_measure():
+    """Tek tick'ten "gerceklesmis volatilite 0" demek, olculmemis bir seyi
+    olculmus gibi gostermek olurdu."""
+    with pytest.raises(ValueError):
+        realized_sigma([_tick(0.0, 100.0)])
