@@ -392,7 +392,7 @@ const base = () => ({
       rtds_connect_timeout_s: 20, last_rtds_connect_fail_age_s: null,
       twap_window_measured: 12, twap_window_assumed: 0,
       twap_window_assumed_by_reason: {},
-      book_stale_drops: 0,
+      book_stale_drops: 0, books_open: 6,
     },
   },
 });

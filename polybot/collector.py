@@ -157,7 +157,7 @@ _KNOWN_RESTART_REASONS = (
 # degisince. Panodaki karsiligi `web/src/lib/feed.js`,
 # `EXPECTED_STATUS_SCHEMA`; esitligi
 # `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
-STATUS_SCHEMA = 4
+STATUS_SCHEMA = 5
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -576,13 +576,17 @@ class Collector:
         gelen butun mesajlar yeniden baglanma suresince kaybolur.
         """
         try:
-            touched = self.book_store.handle(msg, tokens)
+            seen = self.book_store.handle(msg, tokens)
             # Token BASINA canlilik. Tek isaret `max(ts)` olsaydi (arsivdeki
             # son satir) 48 token'in 8'i tamamen sussa bile taze gorunurdu;
             # olu bir parca boylece hem supervizore hem panoya gorunmez olur.
-            if touched:
+            #
+            # OLCUT "MESAJ GELDI MI": snapshot'i henuz gelmemis bir token
+            # de isaret alir. "Defter kuruldu mu" ayri bir soru ve ayri
+            # bir sayisi var (`books_open`).
+            if seen:
                 now = time.monotonic()
-                for token_id in touched:
+                for token_id in seen:
                     self._token_seen[token_id] = now
             if isinstance(msg, dict) and msg.get("event_type") == "last_trade_price":
                 row = _trade_row(msg)
@@ -746,6 +750,12 @@ class Collector:
             # Eskiden yalnizca 1. ve her 100. olayda loglaniyor,
             # hicbir yuzeye cikmiyordu.
             "book_stale_drops": self.book_store.stale_drops(),
+            # KAC TOKEN ICIN DEFTER KURULDU. `tokens_live` "mesaj
+            # geliyor mu" sorusunun cevabi; bu, "arsivlenecek bir defter
+            # var mi" sorusununki. Ikisi ayri: snapshot'i kesilmis bir
+            # token mesajlarini almaya devam eder (canli gorunur) ama
+            # `sample_books_once` onun icin yazacak hicbir sey bulamaz.
+            "books_open": len(self.book_store.books),
             "clob_streaming": self._clob_started_at is not None,
             "clob_restarts": self.clob_restarts,
             # SPOT AKISININ KESINTILERI. `price_silent_s` bunlari

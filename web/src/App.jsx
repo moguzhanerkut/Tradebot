@@ -81,6 +81,16 @@ function FeedStrip({ collector }) {
         </span>
         {quiet ? ` · ${count(tokensSilent)} sessiz` : ""}
       </span>
+      {/* IKI AYRI SORU. Yukaridaki "mesaj geliyor mu", bu "arsivlenecek
+          defter var mi". Snapshot'i kesilmis bir token mesaj almaya
+          devam eder -yani canli gorunur- ama onun icin yazilacak
+          hicbir defter yoktur. */}
+      <span className="text-dim">
+        Açık defter{" "}
+        <span className="num text-ink">
+          {count(measured(collector, "books_open"))}/{count(tokensTracked)}
+        </span>
+      </span>
       {/* SPOT BESLEMESI AYRI BIR HUCRE. Defter sayaçları taze dururken bu
           besleme ölebiliyor (ölçüldü: 6.990 saniye) ve modelin strike'ı,
           spot'u ve sigma'sı yalnızca buradan geliyor — yani susarsa

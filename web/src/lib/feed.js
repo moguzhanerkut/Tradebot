@@ -48,7 +48,7 @@ export const PRICE_STALE_S = 30;
  * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
  * `test_the_dashboard_status_schema_matches_the_collectors`).
  */
-export const EXPECTED_STATUS_SCHEMA = 4;
+export const EXPECTED_STATUS_SCHEMA = 5;
 
 /**
  * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.

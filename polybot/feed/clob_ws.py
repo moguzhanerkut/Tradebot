@@ -259,7 +259,18 @@ class BookStore:
             book.stale_drops for book in self.books.values())
 
     def handle(self, msg: dict, tokens=None) -> list[str]:
-        """Mesaji isler, mesajin ilgilendirdigi token id'lerini doner.
+        """Mesaji isler; bu baglantinin MESAJ GORDUGU token id'lerini doner.
+
+        DONEN LISTE BIR CANLILIK OLCUSUDUR, "defter kuruldu mu" cevabi
+        DEGIL - tek tuketicisi `Collector._token_seen`. Eskiden snapshot'i
+        henuz gelmemis bir token listeye GIRMIYORDU, yani mesajlari AKAN
+        bir token canlilik isareti alamiyordu; `_clob_started_at` payi
+        bunu bir sure ortuyor ama pay bitince o token "sessiz" sayilir ve
+        parcasi olu ilan edilirdi - olmayan bir ariza icin yeniden
+        abonelik. Olcut "mesaj geldi mi" olmali, "defter kuruldu mu" degil.
+
+        "Defter kuruldu mu" sorusunun kendi yuzeyi var:
+        `feed_status.books_open` ile `tokens_tracked`. Iki soru, iki sayi.
 
         `tokens`: mesajin geldigi BAGLANTININ abone oldugu token kumesi.
         Verilirse yalnizca o token'lar uygulanir; sunucu marketin butun
@@ -281,8 +292,7 @@ class BookStore:
 
         Taninmayan ya da bozuk mesajda hata firlatmaz: tek kotu mesaj
         arsiv dongusunu durdurmamali. Eskilik nedeniyle uygulanmayan bir
-        guncellemede de token id doner; cagiran taraf o defterin guncel
-        halini yeniden arsivler, bu zararsizdir.
+        guncellemede de token id doner: mesaj GELMISTIR.
         """
         if not isinstance(msg, dict):
             return []
@@ -323,25 +333,33 @@ class BookStore:
         if not isinstance(entries, list):
             return []
         ts_ms = _to_ms(msg.get("timestamp"))
-        touched: list[str] = []
+        seen: list[str] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             token_id = entry.get("asset_id")
+            if not isinstance(token_id, str) or not token_id:
+                continue
             if tokens is not None and token_id not in tokens:
                 # Baska parcanin token'i: o parca ayni girdiyi kendisi de
                 # aliyor. Burada uygulamak isin yarisini bosa harcar ve
                 # sahibinin esigi bu arada ilerlemisse girdiyi "bayat"
-                # saydirir - olmayan bir ariza.
+                # saydirir - olmayan bir ariza. Canlilik isareti de
+                # verilmez: capraz kopyalarla doldurulan bir olcu, OLU
+                # bir parcayi canli gosterirdi.
                 continue
-            book = self.books.get(token_id) if isinstance(token_id, str) else None
+            # MESAJ GELDI: defter kurulabilsin ya da kurulmasin, bu
+            # baglanti o token'dan veri aliyor demektir.
+            if token_id not in seen:
+                seen.append(token_id)
+            book = self.books.get(token_id)
             if book is None:
-                # Snapshot'i gelmemis token: yanlis defter yazmaktansa yazma.
+                # Snapshot'i gelmemis token: yanlis defter yazmaktansa
+                # yazma. Ama bu bir SESSIZLIK degil - yukarida canlilik
+                # isareti zaten verildi.
                 continue
             book.apply_price_change_entry(entry, ts_ms)
-            if token_id not in touched:
-                touched.append(token_id)
-        return touched
+        return seen
 
 
 def _decode(raw) -> list[dict]:

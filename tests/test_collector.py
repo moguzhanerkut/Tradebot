@@ -1568,6 +1568,36 @@ def test_the_dashboard_price_threshold_matches_the_collectors(tmp_path):
     assert float(match.group(1)) == collector.PRICE_SILENCE_S
 
 
+def test_a_token_whose_snapshot_never_arrived_still_counts_as_alive(tmp_path):
+    """CANLILIK olcutu "mesaj geldi mi", "defter kuruldu mu" DEGIL.
+
+    `_apply_price_change` snapshot'i gelmemis token icin `touched`a
+    satir eklemiyordu, yani o token `_token_seen`de canlilik isareti
+    almiyordu. `_clob_started_at` payi bunu bir sure ortuyor, ama pay
+    bitince mesajlari AKAN bir token "sessiz" sayilir ve parcasi olu
+    ilan edilir - olmayan bir ariza icin yeniden abonelik.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    token = _CAPTURE["clobTokenIds"][0]
+    c.tracked_tokens = {token}
+    c._clob_tokens = [token]
+    c._clob_started_at = time.monotonic() - 600.0
+
+    price_change = next(m for m in _CAPTURE["messages"]
+                        if m.get("event_type") == "price_change")
+    # Snapshot HIC gelmedi; yalnizca delta geldi.
+    c.handle_book_message(price_change, {token})
+
+    assert token not in c._silent_tokens(30.0)
+    st = c.feed_status()
+    archive.close()
+    # ...ve "mesaj geliyor ama defter kurulmadi" hali GORUNUR kalir:
+    # canlilik isareti tek basina arsivlendigini soylemez.
+    assert st["books_open"] == 0
+    assert st["tokens_tracked"] == 1
+
+
 def test_a_frozen_book_is_published_not_only_logged(tmp_path):
     """`OrderBook.stale_drops` hicbir yerden yayinlanmiyordu.
 

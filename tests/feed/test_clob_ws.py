@@ -147,25 +147,35 @@ def test_zero_size_level_in_a_snapshot_is_not_kept():
     assert book.best_bid() == BookLevel(0.98, 12.5)
 
 
-def test_price_change_for_token_without_snapshot_is_ignored():
-    """Snapshot'i gelmemis token icin yanlis defter yazmaktansa yazma."""
+def test_price_change_for_token_without_snapshot_writes_no_book(
+):
+    """Snapshot'i gelmemis token icin yanlis defter yazmaktansa yazma.
+
+    AMA MESAJ GELDI: donen liste CANLILIK olcusudur, "defter kuruldu mu"
+    degil. Olcut "mesaj geldi mi" olmali - yoksa snapshot'i gecikmis bir
+    token, mesajlari akarken OLU sayilir.
+    """
     store = BookStore()
 
-    touched = store.handle(PRICE_CHANGE)
+    seen = store.handle(PRICE_CHANGE)
 
-    assert touched == []
     assert store.books == {}
     assert store.book(TOKEN_UP) is None
+    # Defter YOK ama mesaj GELDI: token canlilik isareti almali.
+    assert sorted(seen) == sorted([TOKEN_UP, TOKEN_DOWN])
 
 
 def test_price_change_routes_only_known_tokens_of_a_mixed_message():
     store = BookStore()
     store.handle(BOOK_UP)
 
-    touched = store.handle(PRICE_CHANGE)
+    seen = store.handle(PRICE_CHANGE)
 
-    assert touched == [TOKEN_UP]
+    # DEFTER yalnizca snapshot'i gelmis token icin kurulur...
     assert store.book(TOKEN_DOWN) is None
+    assert store.book(TOKEN_UP) is not None
+    # ...ama MESAJ ikisi icin de geldi; donen liste canliligi olcer.
+    assert sorted(seen) == sorted([TOKEN_UP, TOKEN_DOWN])
 
 
 # --- parca filtresi -----------------------------------------------------
