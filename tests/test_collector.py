@@ -1935,7 +1935,21 @@ _UNREAD_BY_DESIGN = {
 # Regex literalinin BASLAYABILECEGI konumlar: bir operandin
 # beklendigi yerler. `a / b` bolme, `(/ab/)` regex - ayirt edilmezse
 # regex icindeki bir tirnak, tarayicinin dize durumunu bozar.
-_JS_REGEX_PRECEDING = set("([{,;:=!&|?+-*%~^<>")
+#
+# `<` VE `>` BILEREK YOK - OLCULEN KUSUR. Ikisi de listedeyken bir JSX
+# kapanis etiketi (`</div>`) tarayiciyi regex kipine sokuyordu ve kip
+# bir sonraki `/` ya da satir sonuna kadar suruyordu; o araligin
+# yorumlari AYIKLANMIYORDU (bkz.
+# `test_a_comment_after_a_JSX_CLOSING_TAG_is_still_stripped`). Tarama 11
+# `.jsx` dosyasi okuyor, yani delik tam da bu ayiklayicinin kapattigi
+# kusuru geri aciyordu.
+#
+# KAYBEDILEN sey `a < /re/.test(b)` gibi bir yazim - JS'de gecerli ama
+# bu kod tabaninda YOK (tarandi: kaynaktaki tek regex literali
+# `api.js`teki `.replace(/^http/, "ws")` ve onun onunde `(` var). `=>`
+# ise AYRICA ele aliniyor (asagida): ok fonksiyonundan donen bir regex
+# yaygin bir yazimdir ve `>`nin listeden cikmasi onu bolme sanardi.
+_JS_REGEX_PRECEDING = set("([{,;:=!&|?+-*%~^")
 
 
 def _strip_js_comments(source: str) -> str:
@@ -1963,6 +1977,7 @@ def _strip_js_comments(source: str) -> str:
     out: list[str] = []
     i, n = 0, len(source)
     prev = ""                      # son ANLAMLI (bosluk disi) karakter
+    prev2 = ""                     # ondan ONCEKI anlamli karakter
     while i < n:
         c = source[i]
         if c == "/" and i + 1 < n and source[i + 1] == "/":
@@ -1989,9 +2004,14 @@ def _strip_js_comments(source: str) -> str:
                 i += 1
                 if source[i - 1] == quote:
                     break
-            prev = quote
+            prev, prev2 = quote, prev
             continue
-        if c == "/" and (prev == "" or prev in _JS_REGEX_PRECEDING):
+        # `=>` bir operand bekler, yani ardindan gelen `/` REGEXTIR.
+        # `>` tek basina listede degil (JSX kapanis etiketi), bu yuzden
+        # ok isareti IKI KARAKTERLE taniniyor.
+        arrow = prev == ">" and prev2 == "="
+        if c == "/" and (prev == "" or arrow
+                         or prev in _JS_REGEX_PRECEDING):
             out.append(c)
             i += 1
             while i < n:
@@ -2003,11 +2023,11 @@ def _strip_js_comments(source: str) -> str:
                 i += 1
                 if source[i - 1] in ("/", "\n"):
                     break
-            prev = "/"
+            prev, prev2 = "/", prev
             continue
         out.append(c)
         if not c.isspace():
-            prev = c
+            prev, prev2 = c, prev
         i += 1
     return "".join(out)
 
@@ -2052,6 +2072,56 @@ def test_a_field_name_that_only_appears_in_a_comment_is_not_a_read():
     assert "http://example.com/x" in stripped
     # Regex literali dize durumunu bozmadi, bolme de yanlis okunmadi.
     assert "total / count" in stripped
+
+
+def test_a_comment_after_a_JSX_CLOSING_TAG_is_still_stripped():
+    """OLCULEN KUSUR: `</` tarayiciyi REGEX KIPINE sokuyordu.
+
+    `_JS_REGEX_PRECEDING` icinde `<` vardi, yani `</div>`teki `/` bir
+    regex literali baslangici sayiliyor ve kip bir sonraki `/` ya da
+    satir sonuna kadar suruyordu - o araliktaki yorumlar AYIKLANMIYORDU.
+    Olculen:
+
+        '  </div>{/* uptime_s burada YORUMDA */}'    -> DEGISMEDEN GECTI
+        '  return <div>{x}</div>; // uptime_s yorum' -> DEGISMEDEN GECTI
+
+    Tarama 11 `.jsx` dosyasi okuyor, yani bu delik tam da M4'un kapattigi
+    kusuru geri aciyordu: bir alanin gercek okumasini silip kapanis
+    etiketinden sonra aciklayici bir yorum birakan
+    (`</Row>  {/* uptime_s artik burada okunmuyor */}`) bir degisiklik
+    `test_every_published_feed_status_field_is_read_by_a_surface`i YESIL
+    birakirdi.
+    """
+    # JSX kapanis etiketi + blok yorum: yorum AYIKLANMALI.
+    assert "uptime_s" not in _strip_js_comments(
+        '  </div>{/* uptime_s burada YORUMDA */}')
+    # JSX kapanis etiketi + satir yorumu: ayni.
+    assert "uptime_s" not in _strip_js_comments(
+        '  return <div>{x}</div>; // uptime_s yorum')
+    # VE KARSI YON: `<` gercekten KUCUKTUR olarak kullanildiginda
+    # sonraki `/` bir BOLMEDIR ve satirin yorumu yine ayiklanir.
+    small = _strip_js_comments('const a = x < y / 2; // uptime_s')
+    assert "uptime_s" not in small
+    assert "x < y / 2" in small
+    # Etiketin KENDISI kaybolmaz: fazla ayiklamak, okunan bir alani
+    # "okunmuyor" diye suclamak olurdu.
+    assert "</div>" in _strip_js_comments('  </div>{/* x */}')
+
+
+def test_a_regex_literal_after_an_ARROW_is_still_a_regex():
+    """`=>` sonrasi bir regex literali, icindeki tirnakla dize durumunu
+    BOZMAMALI.
+
+    `>` tek basina artik regex kipi acmiyor (JSX kapanis etiketleri
+    yuzunden); ama `=>` ACIYOR - yoksa `() => /'/` icindeki tek tirnak,
+    dosyanin geri kalanini DIZE sanip butun yorumlari sessizce
+    gecirirdi."""
+    src = "const f = () => /a['\"]b/;\n// uptime_s yorum\n"
+    stripped = _strip_js_comments(src)
+    assert "uptime_s" not in stripped
+    # Regex ICINDEKI tirnak dize acmadi: sonraki satirin yorumu ayiklandi
+    # VE kodun kendisi yerinde kaldi.
+    assert "const f = () =>" in stripped
 
 
 def test_the_dashboard_scan_really_strips_something():
