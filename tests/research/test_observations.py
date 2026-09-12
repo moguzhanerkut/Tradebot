@@ -18,6 +18,7 @@ from polybot.research.calibration import (
     WalkForwardFailure,
     load_research_data,
     observations_for,
+    FoldDropReason,
     walk_forward_from_data,
 )
 from tests.research.synthetic import (
@@ -506,3 +507,42 @@ def test_the_grid_edge_reading_uses_the_NEWEST_snapshot_only(tmp_path):
     finally:
         archive.close()
     assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1
+
+
+def test_dropped_walk_forward_folds_are_counted_not_silently_skipped(tmp_path):
+    """Dilim 0 sessizce dusuyordu ve rapor bunu SOYLEYEMIYORDU.
+
+    `blocks = folds + 1` ile varsayilan `min_train = 100` birlestiginde
+    n in [250, 499] icin dilim 0 HER ZAMAN atlaniyor; yayinlanan tek sayi
+    `len(folds)` oldugu icin "4 istendi, 3 kostu" ile "3 yapilandirildi"
+    ayni satiri uretiyordu. Burada esdeger bir kurgu kucuk olcekte
+    kuruluyor: 30 gozlem, 4 dilim, min_train=20 -> ilk UC dilimin egitim
+    penceresi yetersiz.
+    """
+    config = _config(30, folds=4, min_train=20, min_test=5)
+    archive = build_archive(tmp_path, _plans(30))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+
+    assert result.folds_requested == 4
+    assert len(result.folds) == 1
+    assert result.folds_dropped_total == 3
+    assert result.folds_dropped[FoldDropReason.NOT_ENOUGH_TRAIN] == 3
+    # Kosan dilim sayisi TEK BASINA istenen sayiyi anlatmaz.
+    assert len(result.folds) != result.folds_requested
+
+
+def test_a_fully_built_walk_forward_drops_nothing(tmp_path):
+    config = _config(30, folds=2, min_train=5, min_test=5)
+    archive = build_archive(tmp_path, _plans(30))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+    assert result.folds_requested == 2
+    assert len(result.folds) == 2
+    assert dict(result.folds_dropped) == {}

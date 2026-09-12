@@ -950,3 +950,14 @@ def test_the_confidence_line_is_printed_even_when_nothing_crosses(tmp_path):
     text = replace(report, observations=calm).describe()
     line = next(x for x in text.splitlines() if "daha emin" in x)
     assert "0 gozlem" in line
+
+
+def test_the_report_separates_requested_folds_from_the_folds_that_ran(tmp_path):
+    """"4 dilim istendi, 3'u kostu" ile "3 dilim yapilandirildi" ayni
+    satiri uretmemeli; kismi dusus GURULTULU gorunmeli."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if x.startswith("walk-forward"))
+    assert "istendi" in line
+    assert "KOSTU" in line
+    assert str(report.walk_forward.folds_requested) in line

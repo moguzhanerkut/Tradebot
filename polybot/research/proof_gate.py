@@ -782,11 +782,25 @@ class ProofGateReport:
                 f"{k}={v}" for k, v in sorted(self.shadow_skipped.items())))
 
         wf = self.walk_forward
+        # ISTENEN ve KOSAN dilim sayisi AYRI BASILIR. Tek sayi
+        # basildiginda "4 dilim istendi, 3'u kostu" ile "3 dilim
+        # yapilandirildi" ayni satiri uretiyordu - ve birincisi sessiz
+        # bir veri eksigi, ikincisi bir yapilandirma karari.
         lines.append(
-            f"walk-forward    : {len(wf.folds)} dilim / {wf.observations} gozlem"
+            f"walk-forward    : {len(wf.folds)} dilim KOSTU / "
+            f"{wf.folds_requested} istendi, {wf.observations} gozlem"
             f" (karsilastirilabilirlik icin dusen: "
             f"{wf.dropped_for_comparability})"
         )
+        if wf.folds_dropped:
+            detail = ", ".join(f"{k}={v}" for k, v
+                               in sorted(wf.folds_dropped.items()))
+            lines.append(
+                f"    DIKKAT - {wf.folds_dropped_total} dilim KURULAMADI: "
+                f"{detail}. Kismen kosmus bir walk-forward, tam kosmus biri "
+                f"gibi OKUNMAMALI.")
+        else:
+            lines.append("    dusen dilim yok")
         for fold in wf.folds:
             mark = "gecti" if fold.passed else "KALDI"
             lines.append(

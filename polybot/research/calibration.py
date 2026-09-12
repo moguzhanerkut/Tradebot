@@ -919,6 +919,25 @@ class WalkForwardFold:
         return self.model_brier < self.market_brier
 
 
+class FoldDropReason(StrEnum):
+    """Bir dilimin KURULAMAMA sebepleri - AYRI AYRI sayilir.
+
+    Dilimler sessizce atlaniyordu: `blocks = folds + 1` ve varsayilan
+    `min_train = 100` ile n in [250, 499] araliginda `block in [50, 99]`
+    cikar, yani DILIM 0 HER ZAMAN dusuyordu. Rapor yalnizca kosan dilim
+    sayisini basiyordu; "4 dilim istendi, 3'u kostu" ile "3 dilim
+    yapilandirildi" AYNI satiri uretiyordu.
+
+    `NOT_ENOUGH_TEST` BUGUN ERISILEMEZ ve bu bilerek boyle yaziliyor:
+    `walk_forward_from_data`in on kontrolu `block >= min_test`i garanti
+    eder ve her dilimin test boyu en az `block`tur. Sayac yine de var,
+    cunku kaldirilirsa blok aritmetigi degistiginde dilimler YENIDEN
+    sessizce duserdi - ve bu modulun tamiri tam olarak buydu.
+    """
+    NOT_ENOUGH_TRAIN = "yetersiz_egitim"
+    NOT_ENOUGH_TEST = "yetersiz_test"
+
+
 class WalkForwardFailure(StrEnum):
     """Walk-forward'in IKI ayri arizasi.
 
@@ -949,6 +968,16 @@ class WalkForwardResult:
     candidates: tuple[Candidate, ...]
     common_markets: int
     dropped_for_comparability: int
+    # ISTENEN dilim sayisi. `len(folds)` KOSAN sayidir ve ikisi AYRI
+    # SORUDUR: tek sayi basildiginda "4 istendi, 3 kostu" ile "3
+    # yapilandirildi" ayni satiri uretiyordu.
+    folds_requested: int = 0
+    # Dusen dilimlerin SEBEP -> ADET sayimi (bkz. `FoldDropReason`).
+    folds_dropped: Mapping[str, int] = MappingProxyType({})
+
+    @property
+    def folds_dropped_total(self) -> int:
+        return sum(self.folds_dropped.values())
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -1004,6 +1033,7 @@ def walk_forward_from_data(
     n = len(common)
     failures: list[tuple[str, str]] = []
     folds: list[WalkForwardFold] = []
+    dropped_folds: dict[str, int] = {}
     blocks = config.folds + 1
     block = n // blocks if blocks else 0
     if block < max(1, config.min_test) or block * blocks < config.min_train + config.min_test:
@@ -1020,9 +1050,15 @@ def walk_forward_from_data(
             train_end_idx = block * (i + 1)
             test_end_idx = block * (i + 2) if i + 2 < blocks else n
             if train_end_idx < config.min_train:
+                # SAYILIR, sessizce atlanmaz. Varsayilan izgarada bu dal
+                # n in [250, 499] icin dilim 0'i HER ZAMAN yutuyordu.
+                _count(dropped_folds, FoldDropReason.NOT_ENOUGH_TRAIN)
                 continue
             test_size = test_end_idx - train_end_idx
             if test_size < config.min_test:
+                # Bkz. `FoldDropReason`: bugun erisilemez, sayac bilerek
+                # duruyor.
+                _count(dropped_folds, FoldDropReason.NOT_ENOUGH_TEST)
                 continue
             scored = []
             for order, c in enumerate(candidates):
@@ -1076,6 +1112,8 @@ def walk_forward_from_data(
         candidates=candidates,
         common_markets=len(common),
         dropped_for_comparability=dropped,
+        folds_requested=config.folds,
+        folds_dropped=MappingProxyType(dict(dropped_folds)),
     )
 
 
