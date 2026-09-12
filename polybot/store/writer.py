@@ -438,9 +438,24 @@ class Archive:
             return cur.to_arrow_table()
 
     def close(self) -> None:
-        # flush KILIT DISINDA: kendi kilitlerini _buffer_lock -> _lock
-        # sirasiyla alir. Burada once _lock alinsaydi sira tersine doner ve
-        # tamponlayan bir is parcacigiyla kilitlenme riski dogardi.
-        self.flush()
-        with self._lock:
-            self._con.close()
+        """Tamponu indirir ve baglantiyi KAPATIR - flush patlasa bile.
+
+        `try/finally` sart: `flush()` istisna ederse (dolu disk, kapali DB
+        kolu) eski hal `self._con.close()`a HIC ulasmiyordu ve DuckDB
+        kilidi dosyada kaliyordu. DuckDB tek yazarli, yani kalan bir kilit
+        yalnizca bu sureci degil, ayni arsivi acmaya calisan HER sonraki
+        sureci -salt-okunur API dahil- disarida birakir: kapanmayi
+        beceremeyen bir arsiv, kendisinden sonraki hepsini engeller.
+
+        Istisna yutulmaz, cagirana verilir: "kapandi" ile "kapandi ama
+        tampondaki satirlar kalici olarak kayboldu" ayri gerceklerdir ve
+        insanin gordugu surum sakin olan olmamali.
+        """
+        try:
+            # flush KILIT DISINDA: kendi kilitlerini _buffer_lock -> _lock
+            # sirasiyla alir. Burada once _lock alinsaydi sira tersine doner
+            # ve tamponlayan bir is parcacigiyla kilitlenme riski dogardi.
+            self.flush()
+        finally:
+            with self._lock:
+                self._con.close()

@@ -439,3 +439,36 @@ def test_dropped_rows_bump_a_per_table_generation_counter(tmp_path, monkeypatch)
     assert a.drop_generation("prices") == 0
     assert "prices" not in a.dropped_rows()
     a.close()
+
+
+def test_close_releases_the_file_lock_even_when_flush_explodes(tmp_path):
+    """Patlayan bir `flush`, DOSYA KILIDINI arkasinda birakamaz.
+
+    `close()` once `flush()` cagiriyordu ve o istisna edildiginde
+    `self._con.close()` HIC kosmuyordu. DuckDB tek yazarli: kilit dosyada
+    kalinca ayni dizini acmaya calisan her sonraki surec (ve salt-okunur
+    API) "baska bir surec tutuyor" hatasi alir - yani kapanmayi
+    bilmeyen bir arsiv, kendisinden sonraki HER arsivi engeller.
+
+    Istisna yine de cagirana verilir: kapanista kaybedilen tampon sessizce
+    yutulursa "kapandi" ile "kapandi ama satirlar gitti" tek duruma coker.
+    """
+    a = Archive(tmp_path)
+
+    def boom():
+        raise OSError("disk dolu")
+
+    a.flush = boom
+    try:
+        a.close()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("flush istisnasi cagirana verilmeli")
+
+    # Baglanti gercekten kapandiysa uzerinde sorgu kosmaz.
+    try:
+        a._con.execute("SELECT 1")
+    except Exception:
+        return
+    raise AssertionError("flush patlayinca da baglanti kapatilmali")
