@@ -593,3 +593,54 @@ def test_the_endpoint_does_not_leak_skip_reasons_to_other_listeners(client):
 
     assert body["model_skipped"], "bu istek en az bir an atlamali"
     assert not [m for m in seen if m.startswith("fair value uretilmedi")]
+
+
+# ------------------------------------------------- IKI UC, TEK GERCEKLIK
+
+def test_the_market_block_matches_the_markets_endpoint_field_by_field(client):
+    """`/api/fairvalue` market basligi ile `/api/markets` satiri AYNI
+    marketi AYNI alanlarla anlatmali - HER ALAN, yalnizca `market_id`
+    degil.
+
+    OLCULEN KUSUR: sutun ADI listesi ile SELECT listesi elle
+    senkronlaniyordu ve ayristilar; `twap_lookback_s`, `token_up` ve
+    `token_down` uc alan kaymisti. Sonuc, panonun "bu marketin penceresi
+    VARSAYIM" uyarisini besleyen alanin (`twap_lookback_s == null`) bu
+    uctan HER ZAMAN truthy donmesiydi: "olculmus" ile "varsayilmis" tek
+    duruma coker ve SAKIN olani kazanirdi.
+
+    `market_id` tek basina sinandiginda kayma GORUNMEZ - index 0 her iki
+    sirada da ayni yerdedir. Bu yuzden karsilastirma ALAN ALAN yapilir.
+    """
+    listed = [m for m in client.get("/api/markets").json()
+              if m["market_id"] == "m1"]
+    assert listed, "/api/markets m1'i dondurmedi"
+    head = _get(client).json()["market"]
+    assert head == listed[0]
+
+
+def test_the_assumed_twap_window_stays_null_at_the_fairvalue_endpoint(tmp_path):
+    """Penceresi VARSAYIM olan markette `twap_lookback_s` NULL kalmali.
+
+    Panonun uyarisi (`market.twap_lookback_s == null`) tam bu degere
+    bakiyor. Alan bir token id'sine kaydiginda HER ZAMAN truthy olur ve
+    uyari ASLA yanmaz - yani "olculmus" ile "varsayilmis" ayni sessiz
+    goruntuyu uretir. Ustteki alan-alan testi kaymanin KENDISINI
+    yakalar; bu test kaymanin ZARARINI, yani panonun okudugu SORUYU
+    yakalar."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(Market("m2", "btc-updown-15m-varsayim", "btc", HORIZON_S,
+                          S, S + timedelta(seconds=HORIZON_S), TWAP_S,
+                          "tok_up", "tok_down", None, "chainlink"))
+    _ticks(a, -TWAP_S, HORIZON_S)
+    _books(a, -TWAP_S, HORIZON_S)
+    a.flush()
+    try:
+        client = TestClient(create_app(a))
+        head = _get(client, market_id="m2").json()["market"]
+        assert "twap_lookback_s" in head
+        assert head["twap_lookback_s"] is None
+        assert head["token_up"] == "tok_up"
+        assert head["token_down"] == "tok_down"
+    finally:
+        a.close()

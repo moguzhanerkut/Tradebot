@@ -73,11 +73,27 @@ _MARKET_COLS = ["market_id", "slug", "asset", "horizon_s", "range_start",
                 "token_up", "token_down"]
 _TRADE_COLS = ["ts", "token_id", "price", "size", "side", "fee_rate_bps"]
 
-# `markets` tablosunun TAM satiri: `Market` kurmak icin `_MARKET_COLS`
-# yetmez (twap_lookback_s ve resolution_source da gerekiyor).
+# `Market` kurmak icin gereken AMA disari verilmeyen sutunlar.
+_MARKET_EXTRA_COLS = ["resolution_source"]
+
+# `markets` tablosunun TAM satiri. SELECT LISTESI SUTUN ADI LISTESINDEN
+# URETILIR, elle yazilmaz.
+#
+# OLCULEN KUSUR: iki liste elle senkronlaniyordu ve AYRISTILAR - adlar
+# `twap_lookback_s`i token'lardan ONCE, SELECT onu token'lardan SONRA
+# sayiyordu. `zip(adlar, satir)` iki farkli sirayi esledi ve uc alan
+# kaydi: `/api/fairvalue` yanitinda `twap_lookback_s` bir token id'si
+# tasidi - yani HER ZAMAN truthy, ASLA null. Panonun "pencere VARSAYIM"
+# uyarisi tam o null'a bakiyor; "olculmus" ile "varsayilmis" tek
+# goruntuye coktu ve kazanan SAKIN olandi.
+#
+# ELLE SENKRON TUTMAK COZUM DEGIL: ayni kusuru davet eder. Tek kaynak
+# `_MARKET_ROW_COLS`tur; SQL ondan turer ve satir ADLARIYLA cozulur
+# (`_market_row`), yani sira DEGISSE BILE iki uc ayni alani ayni ada
+# baglar.
+_MARKET_ROW_COLS = [*_MARKET_COLS, *_MARKET_EXTRA_COLS]
 _MARKET_ROW_SQL = (
-    "SELECT market_id, slug, asset, horizon_s, range_start, range_end, "
-    "twap_window_s, token_up, token_down, twap_lookback_s, resolution_source "
+    f"SELECT {', '.join(_MARKET_ROW_COLS)} "
     "FROM markets WHERE market_id = ?"
 )
 
@@ -195,12 +211,32 @@ class _ReasonCapture(logging.Filter):
         return reason
 
 
+def _market_row(row) -> dict:
+    """`_MARKET_ROW_SQL` satirini ADLARLA cozer.
+
+    Konum yerine ad: sutun sirasi degistiginde sessizce baska bir alani
+    okumak yerine, tek kaynak olan `_MARKET_ROW_COLS` her iki ucu de
+    ayni ada baglar.
+    """
+    if len(row) != len(_MARKET_ROW_COLS):
+        # Sessiz kalmaz: kisa bir satir `zip` ile sessizce KIRPILIR ve
+        # eksik alan "yok" degil "hic sorulmamis" gibi gorunurdu.
+        raise ValueError(
+            f"markets satiri {len(_MARKET_ROW_COLS)} sutun bekliyordu, "
+            f"{len(row)} geldi")
+    return dict(zip(_MARKET_ROW_COLS, row))
+
+
 def _market_from_row(row) -> Market:
+    values = _market_row(row)
     return Market(
-        market_id=row[0], slug=row[1], asset=row[2], horizon_s=row[3],
-        range_start=row[4], range_end=row[5], twap_window_s=row[6],
-        token_up=row[7], token_down=row[8], twap_lookback_s=row[9],
-        resolution_source=row[10] or "",
+        market_id=values["market_id"], slug=values["slug"],
+        asset=values["asset"], horizon_s=values["horizon_s"],
+        range_start=values["range_start"], range_end=values["range_end"],
+        twap_window_s=values["twap_window_s"],
+        token_up=values["token_up"], token_down=values["token_down"],
+        twap_lookback_s=values["twap_lookback_s"],
+        resolution_source=values["resolution_source"] or "",
     )
 
 
@@ -508,6 +544,7 @@ def create_app(archive, status=None, *,
             # SECMEK, secim yanlissa o marketin butun fiyatlarini bozar.
             raise HTTPException(
                 409, detail=f"duplicate_market_id: {market_id}")
+        row_values = _market_row(rows[0])
         market = _market_from_row(rows[0])
         token_id = market.token_up if side == "up" else market.token_down
         window_s = float(market.twap_window_s or 0)
@@ -519,8 +556,9 @@ def create_app(archive, status=None, *,
         grid_start = market.range_start - timedelta(seconds=window_s)
         grid_end = min(utc_now(), market.range_end)
         head = {
-            "market": {c: _iso(v) for c, v in
-                       zip(_MARKET_COLS, rows[0][:len(_MARKET_COLS)])},
+            # ADLARLA, konumla DEGIL - ve yalnizca YAYINLANAN sutunlar.
+            # `/api/markets` ile AYNI alan kumesi, AYNI adlarla.
+            "market": {c: _iso(row_values[c]) for c in _MARKET_COLS},
             "convention": convention.value,
             "side": side,
             "token_id": token_id,
