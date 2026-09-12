@@ -553,6 +553,13 @@ class CoverageAudit:
             for cause, count in sorted(self.by_unmeasurable.items(),
                                        key=lambda kv: (-kv[1], kv[0])):
                 lines.append(f"    {cause:<32} {count}")
+        else:
+            # BOLUMUN YOKLUGU ile "hicbiri olculemedi degil" ayni sey
+            # DEGIL. Ustteki tablolar (`aile`, `aralik`) kosulsuz
+            # basiliyor; bu bolum sessizce atlansaydi okuyan "sayildi mi"
+            # diye soramazdi.
+            lines.append("olculemeyen aralik yok: dusen her market kendi "
+                         "araliginda OLCULDU")
         lines.append("sebep dagilimi:")
         for reason, count in sorted(self.by_reason.items(),
                                     key=lambda kv: (-kv[1], kv[0])):
@@ -589,7 +596,14 @@ class CoverageAudit:
                 f"aliyor ya da bir sebep adlandirilamadi - ikisi de INSAN "
                 f"ISIDIR ve 'pencere henuz acilmamis' ile ayni sey DEGIL.")
         if self.misconfigured:
-            assets = ", ".join(self.unmapped_assets) or "adi okunamadi"
+            # BOS BIR VARLIK ADI, ADI OLMAYAN BIR VARLIKLA AYNI
+            # GORUNMEZ. `", ".join(("",))` bos bir dize uretir ve
+            # "(...)" parantezi ic ici sessizlesirdi: okuyan hangi
+            # varligi duzeltecegini degil, adin okunamadigini bile
+            # goremezdi.
+            assets = ", ".join(a or "(bos varlik adi)"
+                               for a in self.unmapped_assets)
+            assets = assets or "varlik adi okunamadi"
             lines.append(
                 f"DIKKAT - YAPILANDIRMA HATASI: {self.misconfigured} market, "
                 f"RTDS karsiligi OLMAYAN bir varliktan geliyor ({assets}). "

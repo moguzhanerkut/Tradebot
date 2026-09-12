@@ -506,3 +506,29 @@ def test_an_audit_that_only_failed_to_measure_does_not_claim_drift():
                     UNMEASURABLE_WINDOW_NOT_OPEN, VERDICT_UNMEASURABLE)
     text = _audit_of([not_open]).describe()
     assert "SURUKLENME" not in text
+# ---- KENDI DIFFIMDE BULUNAN SESSIZLIKLER -------------------------------
+
+def test_an_empty_asset_name_is_not_shown_as_no_name_at_all():
+    """`", ".join(("",))` bos bir dize uretir: "varligin adi BOS" ile
+    "ad okunamadi" ayni parantezi basardi ve okuyan neyi duzeltecegini
+    goremezdi."""
+    row = _row("sembol_eslenmemis", "sembol_yok",
+               UNMEASURABLE_SYMBOL_UNMAPPED, VERDICT_MISCONFIGURED)
+    audit = _audit_of([row])
+    text = CoverageAudit(**{**audit.__dict__,
+                            "unmapped_assets": ("",)}).describe()
+    line = next(x for x in text.splitlines() if "YAPILANDIRMA" in x)
+    assert "(bos varlik adi)" in line
+
+
+def test_no_unmeasurable_row_is_said_out_loud_not_left_blank():
+    """Bolumun YOKLUGU ile "hicbiri olculemedi degil" ayni sey degil:
+    ustteki tablolar kosulsuz basiliyor, bu bolum sessizce atlansaydi
+    okuyan sayilip sayilmadigini soramazdi."""
+    measured_row = DroppedMarket(
+        market_id="m", slug="btc-updown-15m-0",
+        decided_at=T0, reason="no_ticks", family=FAMILY_PRICE,
+        feed=FEED_SPOT, window=WINDOW_SPAN, observations=0,
+        max_gap_s=900.0, unmeasurable=None, verdict=VERDICT_EXPLAINED)
+    text = _audit_of([measured_row]).describe()
+    assert "olculemeyen aralik yok" in text
