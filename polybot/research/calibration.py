@@ -971,6 +971,22 @@ class WalkForwardFailure(StrEnum):
 # kalan ama kayan nokta gurultusunun cok ustunde olan esiktir.
 SELECTION_BIAS_TOL = 0.05
 
+# Oranin medyani, egitim penceresinin EN AZ bu kadarini temsil etmeli;
+# altinda hukum "zayif dayanak" damgasiyla ve DAHA SESSIZ bir baslikla
+# kurulur.
+#
+# BU ISTATISTIKSEL BIR GUC ESIGI DEGIL, TEMSIL ESIGIDIR - ve boyle
+# yazildigi icin yanlis okunamaz. Satir `n=400 ... sigma orani=0.61`
+# bicimindedir ve okuyan orani 400 marketin ozelligi sanar; oran 20
+# marketin medyaniysa hukum o 400'un degil o 20'nin uzerinde duruyordur.
+# 0.5, "pencerenin cogunlugu" ifadesinin isaret degistirdigi noktadir:
+# ustunde medyan bir COGUNLUGU anlatir, altinda bir AZINLIGI.
+#
+# ESIK BIR SEYI GIZLEMEZ: her iki tarafta da oranin kendi `n`i ve payi
+# satirda YAZILI durur; degisen yalnizca hukmun ne kadar guclu
+# kuruldugudur.
+SELECTION_BIAS_MIN_REFERENCE_SHARE = 0.5
+
 
 @dataclass(frozen=True)
 class CandidateScore:
@@ -983,9 +999,33 @@ class CandidateScore:
     """
     candidate: Candidate
     train_model_brier: float
+    # EGITIM PENCERESININ TAM BOYU - Brier'in `n`i.
     observations: int
+    # ORANIN KENDI `n`i: egitim gozlemlerinin KACINDA gerceklesmis sigma
+    # referansi olculebildi.
+    #
+    # IKI SAYI AYRI DURMAK ZORUNDA. Rapor satiri
+    # `n={observations} ... sigma orani={ratio}` basiyordu; `observations`
+    # tum egitim gozlemi, oran ise yalnizca referansi olculebilen ALT
+    # KUMENIN medyaniydi. `sigma_realized_ratio` ancak
+    # `len(vol_ticks)-1 >= fair_value.MIN_REALIZED_REFERENCE_RETURNS`
+    # iken uretiliyor ve altinda market DUSMUYOR - yani 400 gozlemin
+    # 380'i seyrek bir sembolden gelse satir yine `n=400` basardi ve
+    # okuyan 20 marketin medyanini 400 marketin ozelligi sanardi.
+    # Bu dosyanin kendi kurali (`BucketBrier`: "`n` HER ZAMAN yaninda
+    # durur") tam burada ihlal ediliyordu.
+    sigma_realized_n: int
     # sigma / gerceklesmis sigma oraninin MEDYANI; olculemezse None.
+    # `sigma_realized_n == 0` ile birebir ayni kosul - biri varken
+    # otekinin olmadigi bir hal YOKTUR.
     sigma_realized_ratio: float | None
+
+    @property
+    def reference_share(self) -> float | None:
+        """Egitim penceresinin kacinda referans olculebildi (0-1)."""
+        if self.observations <= 0:
+            return None
+        return self.sigma_realized_n / self.observations
 
 
 def _median_or_none(values: Sequence[float]) -> float | None:
@@ -1008,39 +1048,88 @@ def selection_bias_verdict(
     """
     measurable = [s for s in scores if s.sigma_realized_ratio is not None]
     if len(measurable) < 2:
+        # DAYANAK BURADA DA YAZILI: "hicbir adayda olculemedi" ile
+        # "olculdu ama tek adayda" ayni cumleye cokmesin diye her adayin
+        # kendi `oran n`i basiliyor.
+        detail = ", ".join(f"{s.candidate.label()} {_reference_text(s)}"
+                           for s in scores)
         return ("OLCULEMEDI: adaylarin sigma/gerceklesmis orani "
                 f"{len(measurable)} adayda olculebildi; yanlilik icin en az "
-                "iki olculebilir aday gerekiyor")
+                f"iki olculebilir aday gerekiyor (oran n: {detail or 'aday yok'})")
     lowest = min(measurable, key=lambda s: s.sigma_realized_ratio)
     highest = max(measurable, key=lambda s: s.sigma_realized_ratio)
     spread = (highest.sigma_realized_ratio / lowest.sigma_realized_ratio - 1.0
               if lowest.sigma_realized_ratio > 0.0 else 0.0)
+    # DAYANAK HER DALDA GORUNUR. "yanlilik YOK" da bir hukumdur ve ayni
+    # medyanlarin uzerinde durur; zayif dayanagi yalnizca "DIKKAT"
+    # dalinda basmak, sakin dali dayanaksiz birakirdi.
+    weak = _weak_reference_note(measurable)
     if lowest.candidate == chosen and spread > SELECTION_BIAS_TOL:
+        # BASLIK SESSIZLESIR AMA SATIR SUSMAZ: hukum gozlemlerin bir
+        # azinligindan geliyorsa "DIKKAT" demek, o medyani tum
+        # pencerenin ozelligi gibi sunardi.
+        head = ("DIKKAT - SECIM YANLILIGI" if weak is None
+                else "ZAYIF ISARET - SECIM YANLILIGI OLABILIR")
         return (
-            f"DIKKAT - SECIM YANLILIGI: secilen aday ({chosen.label()}) "
+            f"{head}: secilen aday ({chosen.label()}) "
             f"izgaradaki EN DUSUK sigma/gerceklesmis oranini uretiyor "
-            f"({lowest.sigma_realized_ratio:.3f}; en yuksek aday "
+            f"({lowest.sigma_realized_ratio:.3f}, oran n="
+            f"{_reference_text(lowest)}; en yuksek aday "
             f"{highest.candidate.label()} = "
-            f"{highest.sigma_realized_ratio:.3f}, aralik "
+            f"{highest.sigma_realized_ratio:.3f}, oran n="
+            f"{_reference_text(highest)}, aralik "
             f"{spread:.1%}). Secim kurali `min(egitim Brier)` ve model "
             f"basabasin ustundeyse daha kucuk sigma HER ZAMAN daha dusuk "
             f"Brier verir - yani kural dogrulugu degil kendinden eminligi "
-            f"odullendiriyor OLABILIR. Bu olcum hangisi oldugunu SOYLEMEZ.")
+            f"odullendiriyor OLABILIR. Bu olcum hangisi oldugunu SOYLEMEZ."
+            + ("" if weak is None else f" {weak}"))
     # IKI AYRI SAKIN SONUC, IKI AYRI CUMLE. Ilk yazimda ikisi "...ya
     # da..." ile tek cumlede duruyordu: "secim en dusuk sigma'yi
     # SECMEDI" ile "sectigi en dusuktu ama adaylar zaten ayrismiyor"
     # bambaska seyler ve ikincisi yanliligin OLCULEMEDIGI durumdur.
     context = (f"en dusuk {lowest.sigma_realized_ratio:.3f} = "
-               f"{lowest.candidate.label()}, en yuksek "
+               f"{lowest.candidate.label()} (oran n="
+               f"{_reference_text(lowest)}), en yuksek "
                f"{highest.sigma_realized_ratio:.3f} = "
-               f"{highest.candidate.label()}, aralik {spread:.1%}, esik "
+               f"{highest.candidate.label()} (oran n="
+               f"{_reference_text(highest)}), aralik {spread:.1%}, esik "
                f"{SELECTION_BIAS_TOL:.0%}")
+    tail = "" if weak is None else f" {weak}"
     if lowest.candidate != chosen:
         return (f"yanlilik YOK: secilen aday ({chosen.label()}) izgaradaki "
-                f"en dusuk sigma oranini URETMIYOR ({context})")
+                f"en dusuk sigma oranini URETMIYOR ({context})" + tail)
     return (f"OLCULEMEDI: secilen aday en dusuk orani uretiyor ama adaylar "
             f"arasi fark esigin ALTINDA - bu veride yanlilik ne "
-            f"gosterilebilir ne de dislanabilir ({context})")
+            f"gosterilebilir ne de dislanabilir ({context})" + tail)
+
+
+def _reference_text(score: CandidateScore) -> str:
+    """`oran n` metni: kac gozlemde olculdu / kac gozlem vardi."""
+    return f"{score.sigma_realized_n}/{score.observations}"
+
+
+def _weak_reference_note(scores: Sequence[CandidateScore]) -> str | None:
+    """Medyanlar gozlemlerin bir AZINLIGINDAN geliyorsa gurultulu not.
+
+    Referansi olculemeyen gozlem MARKETI DUSURMEZ (bkz.
+    `fair_value.MIN_REALIZED_REFERENCE_RETURNS`), yani egitim
+    penceresinin buyuk bolumu sessizce oranin DISINDA kalabilir.
+    """
+    thin = [(s, s.reference_share) for s in scores
+            if s.reference_share is not None
+            and s.reference_share < SELECTION_BIAS_MIN_REFERENCE_SHARE]
+    if not thin:
+        return None
+    detail = ", ".join(
+        f"{s.candidate.label()} {_reference_text(s)} ({share:.1%})"
+        for s, share in thin)
+    return (
+        f"[DAYANAK ZAYIF: oran, egitim penceresinin bir AZINLIGINDA "
+        f"olculebildi - {detail}; esik "
+        f"{SELECTION_BIAS_MIN_REFERENCE_SHARE:.0%}. Bu satirdaki medyan, "
+        f"`n` kadar marketin degil yalnizca o alt kumenin ozelligidir; "
+        f"referans olculemeyen gozlem DUSMEZ, sessizce oranin disinda "
+        f"kalir.]")
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1183,26 @@ def _brier_of(observations: Sequence[Observation], which: str) -> float:
         lambda o: o.market_prob)
     return brier_score([getter(o) for o in observations],
                        [o.outcome for o in observations])
+
+
+def _candidate_score(
+    candidate: Candidate, train: Sequence[Observation]
+) -> CandidateScore:
+    """Bir adayin egitim skoru - HER SAYI KENDI `n`I ILE.
+
+    Oranin `n`i burada, oranin YANINDA hesaplaniyor: iki sayi ayri
+    yerlerden gelseydi biri degistiginde oteki sessizce eski soruyu
+    cevaplamaya devam ederdi - kusurun kendisi buydu.
+    """
+    ratios = [o.sigma_realized_ratio for o in train
+              if o.sigma_realized_ratio is not None]
+    return CandidateScore(
+        candidate=candidate,
+        train_model_brier=_brier_of(train, "model"),
+        observations=len(train),
+        sigma_realized_n=len(ratios),
+        sigma_realized_ratio=_median_or_none(ratios),
+    )
 
 
 def walk_forward_from_data(
@@ -1175,19 +1284,13 @@ def walk_forward_from_data(
             for order, c in enumerate(candidates):
                 rows = by_candidate[c]
                 train = rows[:train_end_idx]
-                brier = _brier_of(train, "model")
-                scored.append((brier, order, c))
                 # BRIER'IN YANINDA SIGMA'NIN OLCEGI. Bkz.
                 # `CandidateScore`: Brier tek basina basildiginda, secim
                 # kuralinin sigma'yi kucultmeye verdigi odul gorunmez.
-                candidate_scores.append(CandidateScore(
-                    candidate=c,
-                    train_model_brier=brier,
-                    observations=len(train),
-                    sigma_realized_ratio=_median_or_none(
-                        [o.sigma_realized_ratio for o in train
-                         if o.sigma_realized_ratio is not None]),
-                ))
+                score = _candidate_score(c, train)
+                brier = score.train_model_brier
+                scored.append((brier, order, c))
+                candidate_scores.append(score)
             # BERABERLIK DETERMINISTIK COZULUR: esit egitim skorunda
             # izgaradaki ILK aday kazanir. Rastgele ya da sozluk sirasina
             # birakilsaydi ayni arsiv iki kosumda iki farkli konvansiyon

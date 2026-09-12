@@ -588,12 +588,14 @@ def test_a_fully_built_walk_forward_drops_nothing(tmp_path):
 
 # ---- secim kuralinin sigma'yi KUCULTMEYE verdigi odul OLCULUR ------------
 
-def _score(label_hl, brier, ratio):
+def _score(label_hl, brier, ratio, n=None, observations=100):
     from polybot.pricing.conventions import StrikeConvention
     return CandidateScore(
         candidate=Candidate(StrikeConvention.SPOT_AT_OPEN, label_hl),
         train_model_brier=brier,
-        observations=100,
+        observations=observations,
+        sigma_realized_n=(
+            0 if ratio is None else (observations if n is None else n)),
         sigma_realized_ratio=ratio,
     )
 
@@ -653,3 +655,83 @@ def test_a_bias_that_cannot_be_shown_is_not_reported_as_absence_of_bias():
     other = [_score(30.0, 0.20, 0.604), _score(60.0, 0.18, 0.803)]
     assert selection_bias_verdict(other, other[1].candidate).startswith(
         "yanlilik YOK")
+# ---- oranin YANINDAKI `n`, oranin KENDI sorusunu cevaplar ---------------
+
+def _obs_with_ratio(i, ratio):
+    from datetime import datetime, timezone
+    from polybot.research.calibration import Observation
+    at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    return Observation(
+        market_id=f"m{i}", slug=f"btc-updown-15m-{i}", token_up=f"up{i}",
+        token_down=f"dn{i}", range_start=at,
+        range_end=at + timedelta(seconds=900),
+        decided_at=at + timedelta(seconds=810 + i), outcome=i % 2,
+        model_prob=0.5, market_prob=0.5, convention="spot_at_open",
+        sigma=1e-4, spot=65000.0, strike=65000.0, book_bid=0.49,
+        book_ask=0.51, vol_ticks=600, vol_span_s=600.0,
+        sigma_realized_ratio=ratio)
+
+
+def test_the_sigma_ratio_carries_its_own_n_not_the_training_size():
+    """OLCULEN KUSUR: rapor `n={observations} ... sigma orani={ratio}`
+    basiyordu ama `observations` TUM egitim gozlemi, oran ise yalnizca
+    REFERANSI OLCULEBILEN ALT KUMENIN medyaniydi.
+
+    400 gozlemin 380'i seyrek bir sembolden gelip referans
+    uretemediginde satir `n=400 ... sigma orani=0.61` basar ve okuyan -
+    ki bu satirin var olma sebebi insanin secim yanliligini
+    yargilayabilmesidir - 0.61'i 400 marketin ozelligi sanir.
+    """
+    from polybot.research.calibration import _candidate_score
+    train = ([_obs_with_ratio(i, None) for i in range(380)]
+             + [_obs_with_ratio(380 + i, 0.61) for i in range(20)])
+    score = _candidate_score(
+        Candidate(StrikeConvention.SPOT_AT_OPEN, 30.0), train)
+    assert score.observations == 400
+    assert score.sigma_realized_n == 20
+    assert score.sigma_realized_ratio == pytest.approx(0.61)
+
+
+def test_a_verdict_built_on_a_minority_of_observations_says_so_loudly():
+    """`selection_bias_verdict` medyanlarin uzerine hukum kuruyor. O
+    medyan gozlemlerin kucuk bir azinligindan geliyorsa hukum O KADAR
+    GUCLU KURULMAZ - ve dayanagin zayifligi satirin KENDISINDE durur."""
+    weak = [_score(30.0, 0.18, 0.604, n=20, observations=400),
+            _score(60.0, 0.19, 0.803, n=20, observations=400)]
+    verdict = selection_bias_verdict(weak, weak[0].candidate)
+    assert "SECIM YANLILIGI" in verdict
+    assert not verdict.startswith("DIKKAT - SECIM YANLILIGI")
+    assert "20/400" in verdict
+
+    strong = [_score(30.0, 0.18, 0.604, n=400, observations=400),
+              _score(60.0, 0.19, 0.803, n=400, observations=400)]
+    assert selection_bias_verdict(
+        strong, strong[0].candidate).startswith("DIKKAT - SECIM YANLILIGI")
+
+
+def test_every_verdict_carries_the_ratios_own_n():
+    """"yanlilik YOK" da bir hukumdur ve ayni medyanlarin uzerinde
+    duruyor: dayanak her dalda gorunmeli."""
+    scores = [_score(30.0, 0.20, 0.604, n=17, observations=400),
+              _score(60.0, 0.18, 0.803, n=19, observations=400)]
+    verdict = selection_bias_verdict(scores, scores[1].candidate)
+    assert "yanlilik YOK" in verdict
+    assert "17/400" in verdict and "19/400" in verdict
+
+
+def test_walk_forward_scores_never_claim_more_reference_than_they_have(
+        tmp_path):
+    config = _config(30, folds=2, min_train=5, min_test=5)
+    archive = build_archive(tmp_path, _plans(30))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+    assert result.selection_scores
+    for score in result.selection_scores:
+        assert 0 <= score.sigma_realized_n <= score.observations
+        # "olculemedi" ile "olculdu" tek sayiya cokmez: oran ancak
+        # referansi olculebilen gozlem VARSA vardir.
+        assert (score.sigma_realized_ratio is None) == (
+            score.sigma_realized_n == 0)

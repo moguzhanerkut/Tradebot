@@ -1026,6 +1026,25 @@ def test_the_report_prints_each_candidate_sigma_ratio_next_to_its_brier(tmp_path
     assert any("secim yanliligi:" in x for x in text.splitlines())
 
 
+def test_the_sigma_ratio_line_carries_the_ratios_own_n(tmp_path):
+    """OLCULEN KUSUR: satir `n={observations} ... sigma orani={ratio}`
+    basiyordu ve o `n` BASKA bir soruyu cevapliyordu - Brier'in egitim
+    boyunu. Oran ise yalnizca gerceklesmis sigma referansi OLCULEBILEN
+    alt kumenin medyani; referansi olculemeyen gozlem DUSMUYOR, sessizce
+    oranin disinda kaliyor.
+
+    Iki sayi AYRI AYRI basilmali: 400 gozlemin 20'sinde olculmus bir
+    medyan, 400 marketin ozelligi gibi okunamaz."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    lines = [x for x in report.describe().splitlines() if "sigma orani=" in x]
+    assert lines
+    for line, score in zip(lines, report.walk_forward.selection_scores):
+        assert f"n={score.observations}" in line
+        # ORANIN KENDI `n`i, Brier'inkinden AYRI bir alanda.
+        assert f"sigma n={score.sigma_realized_n}/{score.observations}" in line
+
+
 # --- 1. sartin farki, kovalar arasi farktan KUCUKSE - EN USTE, GURULTULU --
 
 def test_a_thin_condition_one_edge_against_diverging_buckets_is_flagged(tmp_path):

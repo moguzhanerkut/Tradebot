@@ -899,16 +899,28 @@ class ProofGateReport:
         # kucultmeye verdigi odul gorunmez (bkz.
         # `calibration.CandidateScore`).
         if wf.selection_scores:
+            # HER SAYI KENDI `n`I ILE. `n=` Brier'in egitim boyudur;
+            # `sigma n=` oranin KENDI dayanagi - referansi olculebilen
+            # gozlem sayisi. Ikisi tek sayiya cokturulmustu ve satir
+            # `n=400 ... sigma orani=0.61` basiyordu: 20 marketin
+            # medyani, 400 marketin ozelligi gibi okunuyordu (referansi
+            # olculemeyen gozlem DUSMEZ, sessizce oranin disinda kalir -
+            # bkz. `fair_value.MIN_REALIZED_REFERENCE_RETURNS`).
             lines.append("    secim penceresinde adaylar "
-                         "(egitim Brier | sigma/gerceklesmis medyan):")
+                         "(egitim Brier | sigma/gerceklesmis medyan; "
+                         "`n` Brier'in, `sigma n` oranin dayanagi):")
             for score in wf.selection_scores:
                 ratio = ("olculemedi" if score.sigma_realized_ratio is None
                          else f"{score.sigma_realized_ratio:.3f}")
+                share = score.reference_share
+                share_text = ("" if share is None else f" ({share:.0%})")
                 mark = " <- SECILEN" if score.candidate == wf.selected else ""
                 lines.append(
                     f"        {score.candidate.label():<28} "
                     f"n={score.observations:<6} Brier="
                     f"{score.train_model_brier:.5f}  sigma orani={ratio}"
+                    f"  sigma n={score.sigma_realized_n}/"
+                    f"{score.observations}{share_text}"
                     f"{mark}")
         lines.append(f"    secim yanliligi: {wf.selection_bias}")
         for fold in wf.folds:
