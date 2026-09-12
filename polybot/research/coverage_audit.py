@@ -6,7 +6,8 @@ dayanagiydi ve commit edilmis hicbir script'i, sorgusu ya da testi
 yoktu. Bir tavan iddiasi, onu ureten kosum kaybolduktan sonra yalnizca
 bir cumledir; burada YENIDEN URETILEBILIR hale geliyor.
 
-UC AYRI AILE, UC AYRI SAYAC. "Feed boslugu" tek bir sey degil:
+HER AILE AYRI SAYILIR (tam kume: `FAMILIES`). "Feed boslugu" tek bir
+sey degil:
 
     fiyat_feed   : spot akisindaki bosluk (RTDS). `no_ticks`,
                    `stale_spot`, `no_strike`, `sparse_window`, ...
@@ -107,6 +108,11 @@ FAMILY_OTHER = "feed_disi"
 # feed disi) bir kesintiden gelmez ve "feed boslugu ile aciklandi"
 # diyemezler - ne kadar buyuk bir bosluk olcersek olcelim.
 GAP_FAMILIES = frozenset({FAMILY_PRICE, FAMILY_BOOK})
+
+# AILELERIN TAM KUMESI - rapor bu sirayla basiyor ve modul basligi bu
+# ada atif yapiyor. Baslik bir donem aile SAYISINI ELLE yaziyordu ve o
+# sayi, hemen altindaki listeden AZDI.
+FAMILIES = (FAMILY_PRICE, FAMILY_BOOK, FAMILY_BOOK_CONTENT, FAMILY_OTHER)
 
 # --- HANGI AKIS
 FEED_SPOT = "spot"
@@ -272,16 +278,24 @@ def window_feed(window: str) -> str:
 
 
 # OLCULEMEME SEBEPLERI - hepsi ayri bir gercek ve rapor satirinda
-# ayri ayri yazilir. Tek bir "olculemedi" metni uc ayri arizayi ayni
-# cumleye cokertirdi: eslenmemis bir sebep (insan isi), penceresi
-# bilinmeyen bir market (Gamma/sema isi) ve daha acilmamis bir pencere
-# (hicbir isi yok, bu normaldir) ayni satiri basardi.
+# ayri ayri yazilir. Tek bir "olculemedi" metni hepsini ayni cumleye
+# cokertirdi: eslenmemis bir sebep (insan isi), bir akis araligina hic
+# bagli olmayan sebep, penceresi bilinmeyen bir market (Gamma/sema
+# isi), daha acilmamis bir pencere (hicbir isi yok, bu normaldir) ve
+# RTDS sembolu olmayan bir varlik (yapilandirma hatasi) ayni satiri
+# basardi.
+#
+# SAYI YAZILMAZ, LISTE ADLANDIRILIR: tam kume `UNMEASURABLE_REASONS`
+# ve rapor metinleri o ada atif yapar. Bu blok bir donem "uc ayri
+# ariza" diyordu, altinda DORDU vardi; sonra besincisi eklendi ve
+# "DORDUNCU AD" diye etiketlendi. Elle tutulan bir sayi, bu dosyanin
+# var olus sebebi olan kusurun ta kendisini uretiyordu.
 UNMEASURABLE_UNMAPPED = "sebep_eslenmemis"
 UNMEASURABLE_NO_WINDOW = "sebep_bir_araliga_bagli_degil"
 UNMEASURABLE_NO_TWAP_WINDOW = "twap_penceresi_bilinmiyor"
 UNMEASURABLE_WINDOW_NOT_OPEN = "pencere_acilmamis"
-# DORDUNCU AD: varligin RTDS sembolu yok. Bu bir YAPILANDIRMA
-# HATASIDIR ve otekilerle ayni satiri basamaz.
+# ...ve varligin RTDS sembolu yok. Bu bir YAPILANDIRMA HATASIDIR ve
+# otekilerle ayni satiri basamaz.
 #
 # OLCULEN KUSUR: `rtds.symbols_for` tanimadigi varlik icin BOS LISTE
 # dondurur; market `no_ticks` ile duser, `(fiyat_feed, tum_okuma)`
@@ -290,6 +304,18 @@ UNMEASURABLE_WINDOW_NOT_OPEN = "pencere_acilmamis"
 # boslugu ile ACIKLANDI" sayilir, `main()` sifirla doner ve tavan
 # iddiasi oldugundan IYI gorunur - aracin var olus amacinin TERSI.
 UNMEASURABLE_SYMBOL_UNMAPPED = "sembol_eslenmemis"
+
+# OLCULEMEME SEBEPLERININ TAM KUMESI - prosaya bir SAYI yerine bu AD
+# yazilir. Bir `UNMEASURABLE_*` sabiti eklenip buraya yazilmazsa test
+# duser (`test_every_UNMEASURABLE_name_is_in_the_canonical_tuple`),
+# yani kume sessizce eksik kalamaz.
+UNMEASURABLE_REASONS = (
+    UNMEASURABLE_UNMAPPED,
+    UNMEASURABLE_NO_WINDOW,
+    UNMEASURABLE_NO_TWAP_WINDOW,
+    UNMEASURABLE_WINDOW_NOT_OPEN,
+    UNMEASURABLE_SYMBOL_UNMAPPED,
+)
 
 
 def window_bounds(
@@ -305,10 +331,10 @@ def window_bounds(
     """Araligin [lo, hi] sinirlari; OLCULEMIYORSA SEBEBI (str).
 
     Sebep bir sifir DEGILDIR ve tek bir `None` de degildir: olculememek
-    uc ayri gercektir (bkz. UNMEASURABLE_*) ve ucu de rapora kendi
+    `UNMEASURABLE_REASONS` kadar ayri gercektir ve hepsi rapora kendi
     adiyla girer. Sifir dondurulseydi olculemeyen bir market
     "bosluksuz", yani iddianin tutmadigi yer gibi okunurdu; tek bir
-    `None` dondurulseydi uc ariza tek cumleye cokerdi.
+    `None` dondurulseydi hepsi tek cumleye cokerdi.
     """
     if window == WINDOW_UNMAPPED:
         return UNMEASURABLE_UNMAPPED
@@ -340,7 +366,9 @@ def window_bounds(
     raise ValueError(f"aralik sinirlari tanimsiz: {window!r}")
 
 
-# Bir dususun DORT hali. Ucu de "aciklanamadi"dir ama ayri isler:
+# Bir dususun halleri - TAM KUMESI `VERDICTS`, "aciklanamadi" olanlar
+# `UNEXPLAINED_VERDICTS`. Prosaya bir SAYI yazilmaz: bu blok bir donem
+# hallerin sayisini ELLE yaziyordu ve o sayi, altindaki listeden AZDI.
 VERDICT_EXPLAINED = "aciklandi"
 VERDICT_OFF_FEED = "kesinti_disi"      # sebep bir kesintiden gelmiyor
 VERDICT_NO_GAP = "bosluksuz"           # olculdu, bosluk yok
@@ -360,6 +388,19 @@ VERDICT_MISCONFIGURED = "yapilandirma_hatasi"
 # gerektirmez (olagan), oteki bir INSANIN eslemeyi tamamlamasini ya da
 # audit ile kapinin neden ayristigini bulmasini gerektirir.
 VERDICT_DRIFT = "surukleniyor"
+
+# HUKUMLERIN TAM KUMESI ve "aciklanamadi" olanlar - ikisi de KODDAN
+# turer, prosadan degil. Bir `VERDICT_*` sabiti eklenip buraya
+# yazilmazsa test duser.
+VERDICTS = (
+    VERDICT_EXPLAINED,
+    VERDICT_OFF_FEED,
+    VERDICT_NO_GAP,
+    VERDICT_UNMEASURABLE,
+    VERDICT_MISCONFIGURED,
+    VERDICT_DRIFT,
+)
+UNEXPLAINED_VERDICTS = tuple(v for v in VERDICTS if v != VERDICT_EXPLAINED)
 
 
 def verdict_for(
@@ -442,19 +483,35 @@ class CoverageAudit:
     dropped: tuple[DroppedMarket, ...]
     by_reason: Mapping[str, int]
     by_family: Mapping[str, int]
-    # ACIKLANAMAYAN UC AYRI SEKILDE OLUR VE AYRI SAYILIR. Ilk yazimda
-    # hepsi tek `unexplained` sayacinda topluyordu ve o sayac, ucunun
-    # de yanlis olabilecegi tek bir cumleyi besliyordu:
-    #   kesinti disi: sebep bir KESINTIDEN gelmiyor (sonuc toplayici,
-    #                 sema, ya da defter vardi ama kullanilamadi)
-    #   bosluksuz   : sebep bir kesinti ailesinden, KENDI araliginda
-    #                 OLCULDU ve bosluk cikmadi - iddianin TUTMADIGI yer
-    #   olculemedi  : sebep bir kesinti ailesinden AMA bagli oldugu
-    #                 aralik olculemiyor (pencere hic acilmamis, ya da
-    #                 sebep bir sessizlikle ilgili degil) - iddianin hic
-    #                 SINANMADIGI yer
-    # Ucunu duzeltmek ayri islerdir: birincisi tavani baska bir sebeple
-    # aciklamak, ikincisi iddiayi geri almak, ucuncusu olcumu duzeltmek.
+    # ACIKLANAMAMAK TEK BIR SEY DEGIL: tam kume `UNEXPLAINED_VERDICTS`
+    # ve her biri AYRI SAYILIR. Ilk yazimda hepsi tek `unexplained`
+    # sayacinda topluyordu ve o sayac, her birinin yanlis olabilecegi
+    # TEK bir cumleyi besliyordu:
+    #   kesinti disi        : sebep bir KESINTIDEN gelmiyor (sonuc
+    #                         toplayici, sema, ya da defter vardi ama
+    #                         kullanilamadi)
+    #   bosluksuz           : sebep bir kesinti ailesinden, KENDI
+    #                         araliginda OLCULDU ve bosluk cikmadi -
+    #                         iddianin TUTMADIGI yer
+    #   olculemedi          : sebep bir kesinti ailesinden AMA bagli
+    #                         oldugu aralik olculemiyor - iddianin hic
+    #                         SINANMADIGI yer. HANGI olculememe sebebi
+    #                         oldugu `by_unmeasurable`da ve DIKKAT
+    #                         satirinda ADIYLA durur; buraya sabit bir
+    #                         parantez yazmak - bir donem "pencere hic
+    #                         acilmamis, ya da sebep bir sessizlikle
+    #                         ilgili degil" yaziliydi - o sayacin
+    #                         TASIMADIGI bir iddiaydi ve ayni diff onu
+    #                         YANILTICI oldugu icin RAPORDAN silmisti.
+    #   yapilandirma_hatasi : varligin RTDS sembolu YOK - olculecek bir
+    #                         akis da yok; bir INSAN `config.assets`i
+    #                         duzeltmek zorunda.
+    #   surukleniyor        : sebep esleme tablosunda YOK; audit ile
+    #                         kapi ayrismis ya da bir sebep
+    #                         adlandirilamamis - yine INSAN ISI.
+    # Her birini duzeltmek AYRI istir: tavani baska bir sebeple
+    # aciklamak, iddiayi geri almak, olcumu duzeltmek, yapilandirmayi
+    # duzeltmek, eslemeyi tamamlamak.
     by_verdict: Mapping[str, int]
     # Hangi aralikta kac market olculdu. Iki farkli aralik ayni etiketle
     # basilmasin diye aralik adlari burada da gorunur.
@@ -561,8 +618,7 @@ class CoverageAudit:
         else:
             lines.append("audit sayimi kapinin sayimiyla birebir uyusuyor")
         lines.append(f"aile dagilimi (bosluk esigi {self.feed_gap_s:g}s):")
-        for family in (FAMILY_PRICE, FAMILY_BOOK, FAMILY_BOOK_CONTENT,
-                       FAMILY_OTHER):
+        for family in FAMILIES:
             lines.append(f"    {family:<12} {self.by_family.get(family, 0)}")
         # HANGI ARALIK KAC KEZ OLCULDU. Tek bir "spot boslugu" satiri,
         # acilis penceresinde olculen bir dususle karar penceresinde
@@ -573,8 +629,8 @@ class CoverageAudit:
             lines.append(f"    {window:<22} {count}")
         if self.by_unmeasurable:
             # OLCULEMEME SEBEPLERI AYRI AYRI. "olculemedi" tek sayisi
-            # DORT ayri gercegi tasiyor (bkz. UNMEASURABLE_*) ve ucu
-            # farkli isler gerektiriyor.
+            # `UNMEASURABLE_REASONS` kadar ayri gercegi tasiyor ve
+            # bunlarin her biri farkli bir is gerektiriyor.
             lines.append("olculemeyen aralik dagilimi (sebep -> adet):")
             for cause, count in sorted(self.by_unmeasurable.items(),
                                        key=lambda kv: (-kv[1], kv[0])):

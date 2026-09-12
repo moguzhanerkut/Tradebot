@@ -6,11 +6,16 @@ SESSIZ KALMADIGINI sinamak. Iddianin kendisi bir kosumun ciktisiydi;
 bir tavan iddiasi, onu ureten kosum kaybolduktan sonra yalnizca bir
 cumledir.
 """
+import ast
+import re
 from datetime import timedelta
+from pathlib import Path
 
+import polybot.research.coverage_audit as coverage_audit
 from polybot.core.types import PriceTick
 from polybot.research.calibration import ResearchConfig
 from polybot.research.coverage_audit import (
+    FAMILIES,
     FAMILY_BOOK,
     FAMILY_BOOK_CONTENT,
     FAMILY_OTHER,
@@ -21,11 +26,14 @@ from polybot.research.coverage_audit import (
     FEED_SPOT,
     GAP_FAMILIES,
     REASON_WINDOWS,
+    UNEXPLAINED_VERDICTS,
     UNMEASURABLE_NO_TWAP_WINDOW,
     UNMEASURABLE_NO_WINDOW,
     UNMEASURABLE_SYMBOL_UNMAPPED,
     UNMEASURABLE_UNMAPPED,
+    UNMEASURABLE_REASONS,
     UNMEASURABLE_WINDOW_NOT_OPEN,
+    VERDICTS,
     VERDICT_DRIFT,
     VERDICT_EXPLAINED,
     VERDICT_MISCONFIGURED,
@@ -37,6 +45,7 @@ from polybot.research.coverage_audit import (
     WINDOW_SPAN,
     WINDOW_SPOT,
     WINDOW_STRIKE,
+    WINDOW_SYMBOL_UNMAPPED,
     WINDOW_UNMAPPED,
     CoverageAudit,
     DroppedMarket,
@@ -196,12 +205,17 @@ def test_an_unmapped_reason_does_NOT_fall_into_a_default_window():
     ) == UNMEASURABLE_UNMAPPED
 
 
-def test_the_three_ways_of_being_UNMEASURABLE_are_named_separately():
-    """Olculememek uc ayri gercek; tek metin ucunu de yalanlar.
+def test_each_way_of_being_UNMEASURABLE_is_named_separately():
+    """Olculememek ayri gercekler; tek metin hepsini yalanlar.
 
     Eslenmemis bir sebep (insan isi), penceresi bilinmeyen bir market
     (sema isi) ve daha ACILMAMIS bir pencere (hicbir is degil, olagan)
     ayni satiri basarsa okuyan hangisiyle ugrastigini bilemez.
+
+    Bu test UC vakayi ADIYLA sinar; kumenin TAMAMININ uretilebildigini
+    `test_every_UNMEASURABLE_reason_is_reachable_and_named_separately`
+    zorluyor - bu testin adi bir donem "three" diyordu ve kume BESE
+    ciktiginda sessizce eksik kaldi.
     """
     common = dict(vol_lookback_s=600.0, book_staleness_s=30.0)
     start = T0 + timedelta(seconds=900)
@@ -588,3 +602,140 @@ def test_no_unmeasurable_row_is_said_out_loud_not_left_blank():
         max_gap_s=900.0, unmeasurable=None, verdict=VERDICT_EXPLAINED)
     text = _audit_of([measured_row]).describe()
     assert "olculemeyen aralik yok" in text
+
+
+# ------------------------------------- KANONIK SAYIMLAR KODDAN TURESIN
+
+def _module_constants(prefix: str) -> set[str]:
+    """`coverage_audit`in KENDI dosyasinda tanimli `prefix`li sabitler.
+
+    KAYNAKTAN taranir (`ast`), `vars()`tan degil: `vars()` ice aktarilan
+    adlari da dondurur ve baska bir modulun sabiti burada tanimlanmis
+    gibi sayilirdi.
+    """
+    tree = ast.parse(
+        Path(coverage_audit.__file__).read_text(encoding="utf-8"))
+    names = set()
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id.startswith(prefix):
+                names.add(target.id)
+    return names
+
+
+def test_every_UNMEASURABLE_name_is_in_the_canonical_tuple():
+    """Yeni bir olculememe sebebi `UNMEASURABLE_REASONS`a GIRMEK ZORUNDA.
+
+    OLCULEN KUSUR: sayim ELLE tutuluyordu ve CURUMUSTU. Blok yorumu "uc
+    ayri ariza" diyordu, altinda DORDU vardi; besincisi eklendiginde
+    "DORDUNCU AD" diye etiketlendi ve
+    `test_the_three_ways_of_being_UNMEASURABLE_are_named_separately`
+    besten UCUNU sayiyordu. Sayiyi elle tutmak, bu dosyanin var olus
+    sebebi olan kusurun ta kendisini uretiyordu.
+    """
+    declared = {name for name in _module_constants("UNMEASURABLE_")
+                if name != "UNMEASURABLE_REASONS"}
+    values = {getattr(coverage_audit, name) for name in declared}
+    assert values == set(UNMEASURABLE_REASONS), (
+        f"kanonik tuple ile sabitler ayristi: "
+        f"yalnizca sabitte {sorted(values - set(UNMEASURABLE_REASONS))}, "
+        f"yalnizca tuple'da {sorted(set(UNMEASURABLE_REASONS) - values)}")
+    # Adlarin hepsi AYRI: iki sabit ayni dizeye cokerse rapor iki ayri
+    # isi tek satirda toplar ve kimse goremez.
+    assert len(set(UNMEASURABLE_REASONS)) == len(UNMEASURABLE_REASONS)
+
+
+def test_every_VERDICT_name_is_in_the_canonical_tuple():
+    """Ayni kural hukumler icin: `VERDICTS` eksik kalamaz.
+
+    OLCULEN KUSUR: blok basligi "Bir dususun DORT hali" diyordu ve
+    altinda ALTISI vardi."""
+    declared = {name for name in _module_constants("VERDICT_")
+                if name not in ("VERDICTS",)}
+    values = {getattr(coverage_audit, name) for name in declared}
+    assert values == set(VERDICTS), (
+        f"yalnizca sabitte {sorted(values - set(VERDICTS))}, "
+        f"yalnizca tuple'da {sorted(set(VERDICTS) - values)}")
+    assert len(set(VERDICTS)) == len(VERDICTS)
+    # "Aciklanamayan" kume TURETILIR, elle yazilmaz.
+    assert set(UNEXPLAINED_VERDICTS) == set(VERDICTS) - {VERDICT_EXPLAINED}
+
+
+def test_every_FAMILY_name_is_in_the_canonical_tuple():
+    """Modul basligi aile kumesine ADIYLA atif yapiyor; kume eksik
+    kalirsa baslik olmayan bir tam liste anlatir. Baslik bir donem aile
+    sayisini elle yaziyordu ve o sayi altindaki listeden AZDI."""
+    declared = {name for name in _module_constants("FAMILY_")}
+    values = {getattr(coverage_audit, name) for name in declared}
+    assert values == set(FAMILIES)
+    assert len(set(FAMILIES)) == len(FAMILIES)
+    # Ve GAP_FAMILIES ailelerin bir ALT KUMESI: tabloda olmayan bir aile
+    # "bosluk ile aciklanabilir" sayilamaz.
+    assert set(GAP_FAMILIES) <= set(FAMILIES)
+
+
+def test_the_module_never_spells_out_how_many_of_these_there_are():
+    """Bu dosyanin prosasi bir ENUMERASYON SAYISI yazamaz.
+
+    Elle tutulan sayilar burada BES AYRI YERDE curumustu: aile sayisi,
+    olculememe sebepleri (iki yerde), hukum sayisi ve "olculemedi"
+    satirinin tasidigi gercek sayisi. Hicbiri bir testle bagli degildi,
+    cunku bir yorumu hicbir test okumuyordu.
+
+    Kural: sayiyi YAZMA, KUMEYI ADLANDIR (`UNMEASURABLE_REASONS`,
+    `VERDICTS`, `FAMILIES`). Bu test o kurali zorluyor.
+
+    KAPSAM: yalnizca `coverage_audit.py` ve yalnizca sayi sozcugu bir
+    ENUMERASYON ISMININ (`hal`, `ad`, `sekil`, `ariza`, `gercek`,
+    `aile`, `sayac`, `hukum`) hemen onunde dururken. "bes dakika",
+    "dort sembolde birden" gibi OLCULMUS olgular kapsam disi ve oyle
+    kalmali - onlar curumez, cunku bir kumeyi saymiyorlar. "iki" de
+    kapsam disi: bu dosyanin prosasi ikili ayrimlari ("iki ayri soru")
+    surekli kuruyor ve onlar bir enumerasyonun boyu degil.
+    """
+    text = Path(coverage_audit.__file__).read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"\b(uc|dort|bes|alti|yedi|sekiz)\b(\s+ayri)?\s+"
+        r"(hal|hali|ad|adi|sekil|sekilde|ariza|gercek|gercektir|gercegi"
+        r"|aile|sayac|hukum|hukmu)\b",
+        re.IGNORECASE)
+    hits = [m.group(0) for m in pattern.finditer(text)]
+    assert not hits, (
+        f"prosada elle yazilmis enumerasyon sayisi: {hits}. Sayiyi "
+        f"yazmayin, kumeyi adlandirin (`UNMEASURABLE_REASONS`, "
+        f"`VERDICTS`, `FAMILIES`).")
+
+
+def test_every_UNMEASURABLE_reason_is_reachable_and_named_separately():
+    """Kanonik kumedeki HER sebep `window_bounds`tan GERCEKTEN cikabilir.
+
+    Onceki test besten UCUNU sinayordu ve adinda "three" yaziyordu; yeni
+    bir sebep eklendiginde sessizce kapsam disinda kalirdi. Bu test
+    kumeyi DOLASIR, yani kapsami kumeyle birlikte buyur.
+    """
+    common = dict(vol_lookback_s=600.0, book_staleness_s=30.0)
+    start = T0 + timedelta(seconds=900)
+    produced = {
+        # Esleme tablosunda olmayan sebep - INSAN ISI.
+        window_bounds(WINDOW_UNMAPPED, range_start=start, range_end=start,
+                      decided=start, window_s=60.0, **common),
+        # Varligin RTDS sembolu yok - YAPILANDIRMA HATASI.
+        window_bounds(WINDOW_SYMBOL_UNMAPPED, range_start=start,
+                      range_end=start, decided=start, window_s=60.0,
+                      **common),
+        # Sebep bir akis araligina bagli DEGIL.
+        window_bounds(WINDOW_NONE, range_start=start, range_end=start,
+                      decided=start, window_s=60.0, **common),
+        # TWAP penceresi bilinmiyor - SEMA ISI.
+        window_bounds(WINDOW_STRIKE, range_start=start, range_end=start,
+                      decided=start, window_s=None, **common),
+        # Pencere HIC ACILMADI - olagan, yapilacak is yok.
+        window_bounds(WINDOW_SETTLEMENT, range_start=T0, range_end=start,
+                      decided=start - timedelta(seconds=90), window_s=60.0,
+                      **common),
+    }
+    assert produced == set(UNMEASURABLE_REASONS), (
+        f"uretilemeyen sebep: {sorted(set(UNMEASURABLE_REASONS) - produced)}; "
+        f"kumede olmayan: {sorted(produced - set(UNMEASURABLE_REASONS))}")
