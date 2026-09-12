@@ -82,10 +82,22 @@ _MARKET_EXTRA_COLS = ["resolution_source"]
 # OLCULEN KUSUR: iki liste elle senkronlaniyordu ve AYRISTILAR - adlar
 # `twap_lookback_s`i token'lardan ONCE, SELECT onu token'lardan SONRA
 # sayiyordu. `zip(adlar, satir)` iki farkli sirayi esledi ve uc alan
-# kaydi: `/api/fairvalue` yanitinda `twap_lookback_s` bir token id'si
-# tasidi - yani HER ZAMAN truthy, ASLA null. Panonun "pencere VARSAYIM"
-# uyarisi tam o null'a bakiyor; "olculmus" ile "varsayilmis" tek
-# goruntuye coktu ve kazanan SAKIN olandi.
+# kaydi: `/api/fairvalue` yanitinin `market` blogunda `twap_lookback_s`
+# bir token id'si tasidi - yani HER ZAMAN truthy, ASLA null.
+#
+# ZARARIN GERCEGI - bir donem burada YANLIS yaziliydi. Kayma
+# `/api/markets`i ETKILEMEDI: o ucun SELECT'i bu dosyada her zaman
+# `_MARKET_COLS`tan turuyordu (bkz. `markets()`), yani hic kaymadi.
+# Panonun "pencere VARSAYIM" uyarisi da (`App.jsx` `twapNote`,
+# `MarketList.jsx`) o uctan gelen satiri okuyor - yani uyari hep
+# calisti ve "bastirilmis bir uyari" ANLATISI YANLISTI.
+#
+# Kayan sey, HICBIR YUZEYIN OKUMADIGI yayinlanmis bir blogdu: kusur
+# uzun sure fark edilmedi cunku yanlis degeri kimse gormuyordu. Alan
+# kapsama kurali (`feed_status` alanlari icin zorlanan "ya oku ya
+# silme") API yanit alanlari icin YOKTU; bu yuzden blok simdi
+# `FairValue.jsx`te GERCEKTEN OKUNUYOR ve kural
+# `tests/api/test_fairvalue.py`te bir testle kuruldu.
 #
 # ELLE SENKRON TUTMAK COZUM DEGIL: ayni kusuru davet eder. Tek kaynak
 # `_MARKET_ROW_COLS`tur; SQL ondan turer ve satir ADLARIYLA cozulur

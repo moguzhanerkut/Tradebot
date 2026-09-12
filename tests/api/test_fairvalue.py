@@ -604,10 +604,15 @@ def test_the_market_block_matches_the_markets_endpoint_field_by_field(client):
 
     OLCULEN KUSUR: sutun ADI listesi ile SELECT listesi elle
     senkronlaniyordu ve ayristilar; `twap_lookback_s`, `token_up` ve
-    `token_down` uc alan kaymisti. Sonuc, panonun "bu marketin penceresi
-    VARSAYIM" uyarisini besleyen alanin (`twap_lookback_s == null`) bu
-    uctan HER ZAMAN truthy donmesiydi: "olculmus" ile "varsayilmis" tek
-    duruma coker ve SAKIN olani kazanirdi.
+    `token_down` uc alan kaymisti ve `/api/fairvalue`nun `market` blogu
+    `twap_lookback_s` yerine bir token id'si tasiyordu.
+
+    ZARARIN GERCEGI - bir donem bu docstring YANLIS yaziyordu. Kayma
+    `/api/markets`i ETKILEMEDI: o ucun SELECT'i her zaman `_MARKET_COLS`
+    tan turuyordu, yani panonun "pencere VARSAYIM" uyarisi (o satiri
+    okuyor) HEP CALISTI. Kayan sey HICBIR YUZEYIN OKUMADIGI yayinlanmis
+    bir yuzeydi - ve uzun sure sessizce yanlis kalabilmesinin sebebi tam
+    olarak buydu. Kayma gercekti; "bastirilmis uyari" anlatisi degildi.
 
     `market_id` tek basina sinandiginda kayma GORUNMEZ - index 0 her iki
     sirada da ayni yerdedir. Bu yuzden karsilastirma ALAN ALAN yapilir.
@@ -622,12 +627,17 @@ def test_the_market_block_matches_the_markets_endpoint_field_by_field(client):
 def test_the_assumed_twap_window_stays_null_at_the_fairvalue_endpoint(tmp_path):
     """Penceresi VARSAYIM olan markette `twap_lookback_s` NULL kalmali.
 
-    Panonun uyarisi (`market.twap_lookback_s == null`) tam bu degere
-    bakiyor. Alan bir token id'sine kaydiginda HER ZAMAN truthy olur ve
-    uyari ASLA yanmaz - yani "olculmus" ile "varsayilmis" ayni sessiz
-    goruntuyu uretir. Ustteki alan-alan testi kaymanin KENDISINI
-    yakalar; bu test kaymanin ZARARINI, yani panonun okudugu SORUYU
-    yakalar."""
+    "Olculmus" ile "varsayilmis" ayrimini TASIYAN tek alan bu: token
+    id'sine kaydiginda alan HER ZAMAN truthy olur ve ayrim yok olur.
+
+    BU UCTAKI ZARARIN GERCEGI - bir donem burada YANLIS yaziyordu.
+    `App.jsx`/`MarketList.jsx`teki uyari `/api/markets`ten gelen satiri
+    okuyor ve o uc hic kaymadi; yani uyari bastirilmadi. Kayan sey
+    okuyucusu OLMAYAN bir yuzeydi. Blok bugun `FairValue.jsx`te
+    okunuyor (bkz. `test_the_fairvalue_surface_READS_the_market_block`),
+    yani bu deger artik ekranda bir cumle kuruyor ve testin tuttugu sey
+    o cumlenin dogrulugu. Ustteki alan-alan testi kaymanin KENDISINI
+    yakalar; bu test ayrimi TASIYAN degerin hayatta kalmasini."""
     a = Archive(tmp_path, flush_every=100_000)
     a.write_market(Market("m2", "btc-updown-15m-varsayim", "btc", HORIZON_S,
                           S, S + timedelta(seconds=HORIZON_S), TWAP_S,
