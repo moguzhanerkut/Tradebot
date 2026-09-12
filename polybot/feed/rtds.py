@@ -74,8 +74,33 @@ SILENCE_TIMEOUT_S = 60.0
 #   RESTART_ERROR   : baglanti gercekten koptu (ag, TLS, sunucu kapandi).
 # Tek sayaca indirgenselerdi pano hangisini gordugunu soyleyemezdi - ve bu
 # proje tam da "iki sey tek sayiya cokuyor" kusurunu kovaliyor.
+#   RESTART_CONNECT_TIMEOUT : soket HIC ACILAMADI - acilis el sikismasi
+#                     `open_timeout` icinde bitmedi. `websockets` 17.1
+#                     bunu `TimeoutError("timed out during opening
+#                     handshake")` ile bildiriyor (asyncio/client.py:
+#                     561-563), yani `ws.recv()` sessizlik asimiyla AYNI
+#                     tipte. Ayni `except` dalina dusuyorlardi ve
+#                     DPI/DNS/TLS ile engellenmis, HIC KURULAMAMIS bir
+#                     baglanti `rtds_restarts_silence`i artirip panoya
+#                     "soket acik kalip yayin kesildi" diye YANLIS TESHIS
+#                     bastiriyordu. Bu proje Turkiye'den DPI arkasindan
+#                     kosuyor: "hic baglanamadim" burada YAYGIN bir
+#                     durum - ve kok nedeni adlandiracak TEK alet
+#                     kendisi iki nedeni karistiriyordu.
+#   RESTART_CONNECT_ERROR : soket HIC ACILAMADI, ama zaman asimiyla
+#                     degil bir HATAYLA (DNS cozulmedi, TLS reddedildi,
+#                     baglanti reddedildi). Zaman asimindan AYRI:
+#                     birincisi kara delik (paket yutuluyor), ikincisi
+#                     konusan ama reddeden bir taraf. Iki ayri teshis.
 RESTART_SILENCE = "silence"
 RESTART_ERROR = "error"
+RESTART_CONNECT_TIMEOUT = "connect_timeout"
+RESTART_CONNECT_ERROR = "connect_error"
+
+# Acilis el sikismasina taninan sure. Sabit cunku sayinin kendisi log
+# cumlesinde geciyor: gomulu bir 20, "kac saniyedir deniyoruz" sorusunu
+# cevapsiz birakirdi.
+OPEN_TIMEOUT_S = 20.0
 
 
 def symbols_for(assets) -> list[str]:
@@ -176,6 +201,19 @@ def _note_restart(on_restart, reason: str) -> None:
         log.exception("RTDS yeniden baglanma sayaci hata verdi: %s", reason)
 
 
+async def _close(connection) -> None:
+    """Soketi kapatir; KAPANIS arizasi AKIS arizasi diye sayilmaz.
+
+    `finally` icinden cagriliyor: buradan kacan bir istisna akisin
+    gercek kopus sebebini (sessizlik / hata) EZER ve yerine bir kapanis
+    hatasi gecer - yani sayac da log da yanlis sebebi gosterir.
+    """
+    try:
+        await connection.__aexit__(None, None, None)
+    except Exception:
+        log.debug("RTDS soketi kapatilirken hata", exc_info=True)
+
+
 async def stream(config, symbols, on_tick, should_run=lambda: True,
                  on_restart=None) -> None:
     """RTDS'e baglanir ve istenen sembollerin her tick'i icin on_tick cagirir.
@@ -196,10 +234,47 @@ async def stream(config, symbols, on_tick, should_run=lambda: True,
     subscription = json.dumps(build_subscription())
     backoff = _MIN_BACKOFF_S
     while should_run():
+        # --- 1. ASAMA: SOKETI AC. KENDI `try`SI VAR, ve bu ayrim bu
+        # modulun en pahali dersi: acilis el sikismasi asimi ile akis
+        # sessizligi AYNI `TimeoutError` tipini firlatiyor. Tek bir
+        # `except TimeoutError` dalinda "hic baglanamadim" ile
+        # "baglandim ama sustu" tek duruma coker - ve insanin gordugu
+        # surum (ikincisi) YANLIS TESHISTIR.
         try:
-            async with websockets.connect(
-                config.rtds_ws_url, open_timeout=20, ping_interval=20
-            ) as ws:
+            connection = websockets.connect(
+                config.rtds_ws_url,
+                open_timeout=OPEN_TIMEOUT_S,
+                ping_interval=20,
+            )
+            ws = await connection.__aenter__()
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            # Traceback yok: burada yigin bilgisi tasimiyor, SURE tasiyor.
+            log.warning(
+                "RTDS acilis el sikismasi %.0f saniyede tamamlanmadi: "
+                "baglanti HIC KURULAMADI. Soket acilmadi, yani akista "
+                "sorun YOK - DPI/DNS/TLS engeli olabilir. %.1fs sonra "
+                "yeniden denenecek.", OPEN_TIMEOUT_S, backoff,
+            )
+            _note_restart(on_restart, RESTART_CONNECT_TIMEOUT)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _MAX_BACKOFF_S)
+            continue
+        except Exception:
+            log.warning(
+                "RTDS baglantisi kurulamadi (soket hic acilmadi), %.1fs "
+                "sonra yeniden denenecek", backoff, exc_info=True,
+            )
+            _note_restart(on_restart, RESTART_CONNECT_ERROR)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _MAX_BACKOFF_S)
+            continue
+
+        # --- 2. ASAMA: AKIS. Buraya gelindiyse soket GERCEKTEN acildi;
+        # asagidaki her sebep KURULMUS bir baglantiya aittir.
+        try:
+            try:
                 await ws.send(subscription)
                 log.info("RTDS baglandi: %s", sorted(wanted))
                 while should_run():
@@ -227,6 +302,8 @@ async def stream(config, symbols, on_tick, should_run=lambda: True,
                                 "tick tuketici hata verdi, tick atlandi: %s",
                                 tick.symbol,
                             )
+            finally:
+                await _close(connection)
         except asyncio.CancelledError:
             raise
         except TimeoutError:
@@ -245,7 +322,8 @@ async def stream(config, symbols, on_tick, should_run=lambda: True,
             backoff = min(backoff * 2, _MAX_BACKOFF_S)
         except Exception:
             log.warning(
-                "RTDS koptu, %.1fs sonra yeniden denenecek", backoff, exc_info=True
+                "RTDS koptu (baglanti KURULMUSTU), %.1fs sonra yeniden "
+                "denenecek", backoff, exc_info=True,
             )
             _note_restart(on_restart, RESTART_ERROR)
             await asyncio.sleep(backoff)

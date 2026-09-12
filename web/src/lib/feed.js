@@ -48,7 +48,7 @@ export const PRICE_STALE_S = 30;
  * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
  * `test_the_dashboard_status_schema_matches_the_collectors`).
  */
-export const EXPECTED_STATUS_SCHEMA = 1;
+export const EXPECTED_STATUS_SCHEMA = 2;
 
 /**
  * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.
@@ -228,6 +228,34 @@ export function rtdsRestartCell(collector) {
     // olayidir ve kendi basina uyari degildir. Olculmemis sayi uyari
     // uretmez - onu `surum_uyusmazligi` durumu ADIYLA anlatir.
     warn: (silence ?? 0) > 0 || (other ?? 0) > 0,
+  };
+}
+
+/**
+ * HIC KURULAMAMIS RTDS baglantilari: `{timeout, error, total, text, warn}`.
+ *
+ * AYRI HUCRE, CUNKU AYRI ARIZA. `rtdsRestartCell`in iki sayaci da
+ * "soket acildi" varsayar: sessizlik "acildi ama yayin kesildi",
+ * hata "akiyordu, koptu". Acilis el sikismasi hic tamamlanmadiysa
+ * ORTADA AKIS YOKTUR ve akisi suclamak YANLIS TESHISTIR - `rtds.stream`
+ * ikisini ayni `except TimeoutError` dalina dusurdugu icin pano tam da
+ * bunu yapiyordu: DPI ile engellenmis bir surece "Soket acik kalip
+ * yayin kesildiginde tek belirti budur" diyordu.
+ *
+ * Iki sayac ayri: zaman asimi = kara delik (paket yutuluyor, DPI'nin
+ * klasik imzasi), hata = konusan ama reddeden bir taraf (DNS/TLS).
+ */
+export function rtdsConnectCell(collector) {
+  const timeout = measured(collector, "rtds_restarts_connect_timeout");
+  const error = measured(collector, "rtds_restarts_connect_error");
+  const unmeasured = timeout == null && error == null;
+  const total = unmeasured ? null : (timeout ?? 0) + (error ?? 0);
+  return {
+    timeout, error, total, unmeasured,
+    text: unmeasured ? "—"
+      : total === 0 ? "yok"
+        : `${shown(timeout)} el sıkışması aşımı · ${shown(error)} reddedildi`,
+    warn: (total ?? 0) > 0,
   };
 }
 
@@ -437,6 +465,29 @@ export const HEADER_STATES = [
       + "toplayıcı aboneliği yeniliyor.",
   },
   {
+    id: "spot_baglanamiyor",
+    dot: "bg-warn",
+    text: () => "spot soketi açılamıyor",
+    // KESINTIDEN AYRI BIR DURUM. Kesilmek icin once AKMIS olmak gerekir;
+    // burada akis hic baslamadi. Eskiden acilis el sikismasi asimi
+    // `silence` kovasina dusuyordu ve baslik "spot akisi kesiliyor"
+    // diyordu - bu proje DPI arkasindan kostugu icin EN SIK gorulen
+    // ariza, EN YANLIS cumleyle anlatiliyordu.
+    when: (c) => c.connected && c.connects.warn && c.connectFresh === true,
+    detail: (c) => connectSentence(c)
+      + " Akışta sorun YOK: soket hiç açılmadı, yani sebep bağlantının"
+      + " kendisinde (DPI/DNS/TLS engeli).",
+  },
+  {
+    id: "spot_baglanamamisti",
+    dot: "bg-warn",
+    text: () => "spot soketi açılamamıştı",
+    // Sayac MONOTON: taze bir basarisizlik yoksa olay GECMISTE kalmistir
+    // ama KAYBOLMAZ - o sure boyunca arsive tick yazilmadi.
+    when: (c) => c.connected && c.connects.warn && c.connectFresh !== true,
+    detail: (c) => connectSentence(c),
+  },
+  {
     id: "spot_kesiliyor",
     dot: "bg-warn",
     text: () => "spot akışı kesiliyor",
@@ -495,6 +546,20 @@ export const HEADER_STATES = [
 /** Siddet sirasi, yalnizca kimlikler: testin gezdigi liste. */
 export const HEADER_SEVERITY = HEADER_STATES.map((state) => state.id);
 
+/** Baglanamama cumlesi: SAYAC + TAZELIK, kesintininkinden AYRI. */
+function connectSentence(c) {
+  const each = measured(c.col, "rtds_connect_timeout_s");
+  return `Spot soketi ${c.connects.total} kez hiç açılamadı`
+    + (c.connects.timeout ? `, ${c.connects.timeout} kez açılış el`
+      + " sıkışması zaman aşımına uğradı" : "")
+    + (c.connects.error ? `, ${c.connects.error} kez bağlantı reddedildi`
+      : "")
+    + (each == null ? "" : ` (deneme başına ${Math.round(each)} saniye)`)
+    + (c.connectAge == null
+      ? "; son denemenin ne zaman olduğu ölçülmedi."
+      : `; sonuncusu ${span(c.connectAge)} önce.`);
+}
+
 /** Kesinti cumlesi: SAYAC + TAZELIK. Ikisi ayri sorudur. */
 function cutSentence(c) {
   // Esik yayinlanmamissa CUMLE KURULMAZ, sayi uydurulmaz: "her kesinti
@@ -521,14 +586,17 @@ function headerContext(health, connected, nowMs) {
   const { bookAge, priceAge } = feedAges(health, nowMs);
   const empty = !locked && bookAge == null && priceAge == null;
   const unknownIsStopped = !locked;
-  const cutAge = typeof col?.last_rtds_cut_age_s === "number"
-    ? col.last_rtds_cut_age_s : null;
+  const cutAge = measured(col, "last_rtds_cut_age_s");
+  // AYRI OLAY, AYRI TAZELIK: "en son ne zaman kesildi" ile "en son ne
+  // zaman baglanamadik" ayni alandan okunsaydi, hic baglanamamis bir
+  // toplayici "yayin kesiliyor" diye anlatilirdi.
+  const connectAge = measured(col, "last_rtds_connect_fail_age_s");
   // TAZELIK PENCERESI kesintinin kendi olcusunden turer: art arda gelen
   // kesintiler en az bir sessizlik esigi arayla olur; bes periyot boyunca
   // yenisi gelmediyse akis SU AN kesilmiyordur.
   const recent = (measured(col, "rtds_silence_threshold_s") ?? 60) * 5;
   return {
-    connected, col, locked, bookAge, priceAge, empty, cutAge,
+    connected, col, locked, bookAge, priceAge, empty, cutAge, connectAge,
     // Panonun okudugu semayi yayinlamayan bir toplayici, asagidaki her
     // olcuyu sessizce sifirlastirabilir; ayrimi tasiyan hucre bu.
     version: versionCell(col),
@@ -541,9 +609,11 @@ function headerContext(health, connected, nowMs) {
     spot: spotCell(col),
     loss: lossCell(col),
     cuts: rtdsRestartCell(col),
+    connects: rtdsConnectCell(col),
     // `null` = OLCULMEDI. Olculmemis tazelik TAZE sayilmaz: simdiki
     // zaman cumlesi olculmemis bir veriden kurulamaz.
     cutFresh: cutAge == null ? null : cutAge <= recent,
+    connectFresh: connectAge == null ? null : connectAge <= recent,
   };
 }
 

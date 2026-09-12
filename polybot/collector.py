@@ -130,7 +130,13 @@ PRICE_STARTUP_GRACE_S = rtds.SILENCE_TIMEOUT_S
 # `feed_status`in "taninan" kovalari. Tek yerde durur: sayimin ve logun
 # "bu sebebi taniyor muyuz" sorusuna AYRI cevap vermesi, tam da bu
 # dosyanin kovaladigi kusurun sekli olurdu.
-_KNOWN_RESTART_REASONS = (rtds.RESTART_SILENCE, rtds.RESTART_ERROR)
+# HIC KURULAMAMIS baglantinin sebepleri. Ayri tutuluyorlar cunku
+# "soket hic acilmadi" ile "soket acildi sonra koptu/sustu" AYRI
+# arizalar ve ayri cumleler gerektiriyor: ilkinde akisi suclamak
+# YANLIS TESHISTIR (bkz. rtds.RESTART_CONNECT_TIMEOUT).
+_CONNECT_REASONS = (rtds.RESTART_CONNECT_TIMEOUT, rtds.RESTART_CONNECT_ERROR)
+_KNOWN_RESTART_REASONS = (
+    rtds.RESTART_SILENCE, rtds.RESTART_ERROR) + _CONNECT_REASONS
 
 # `feed_status`in YAYINLADIGI sema surumu.
 #
@@ -151,7 +157,7 @@ _KNOWN_RESTART_REASONS = (rtds.RESTART_SILENCE, rtds.RESTART_ERROR)
 # degisince. Panodaki karsiligi `web/src/lib/feed.js`,
 # `EXPECTED_STATUS_SCHEMA`; esitligi
 # `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
-STATUS_SCHEMA = 1
+STATUS_SCHEMA = 2
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -228,13 +234,19 @@ class Collector:
         # hatasi ("ag dustu") iki farkli ariza; tek sayaca toplansalardi
         # panonun gordugu sayi iki soruya birden cevap verirdi.
         self.rtds_restarts: dict[str, int] = {
-            rtds.RESTART_SILENCE: 0, rtds.RESTART_ERROR: 0}
+            reason: 0 for reason in _KNOWN_RESTART_REASONS}
         # EN SON KESINTININ ANI (monotonic), hic yoksa None. Sayacin
         # kendisi kumulatif: "son bir saatte 40 kez" ile "9 saat once bir
         # kez" AYNI sayiyi uretir ve pano ikisine de SIMDIKI ZAMAN
         # cumlesi kuruyordu. Simdiki zaman cumlesi ancak simdiki zamana
         # ait bir olcuden kurulabilir.
         self._rtds_last_cut: float | None = None
+        # EN SON "hic baglanamadim" ANI (monotonic). `_rtds_last_cut`tan
+        # AYRI: kesinti "akiyordu, kesildi" demek; bu ise "akis hic
+        # baslamadi". Ayni alana yazilsalardi pano DPI ile engellenmis
+        # bir surece "yayin kesiliyor" derdi - tam da duzeltilen
+        # yanlis teshisin panodaki hali.
+        self._rtds_last_connect_fail: float | None = None
         # Abone olunmayan bir token'dan gelen `last_trade_price` sayisi.
         # Olcumde sifir; sifir kalmazsa varsayim degismis demektir.
         self.foreign_trades = 0
@@ -462,11 +474,20 @@ class Collector:
             # iniyordu. Log satiri sayisi ariza sayisini tutmali.
             log.error("RTDS yeniden baglanma sebebi taninmadi: %r (%d. kez)",
                       reason, self.rtds_restarts[reason])
-        if reason != rtds.RESTART_ERROR:
-            # KESINTI = sessizlik ya da taninmayan sebep. Baglanti hatasi
-            # ("ag/sunucu dustu") olagan bir ag olayidir ve akisin
-            # kesildigini tek basina soylemez.
+        if reason == rtds.RESTART_SILENCE or reason not in _KNOWN_RESTART_REASONS:
+            # KESINTI = sessizlik ya da taninmayan sebep. "Baglanti
+            # hatasi" olagan bir ag olayidir, "hic kurulamadi" ise
+            # KESINTI DEGIL: kesilmek icin once akmis olmak gerekir.
+            # Ikisini bu alana yazmak, hic baglanamamis bir surece
+            # "yayin kesiliyor" dedirtirdi.
             self._rtds_last_cut = time.monotonic()
+        if reason in _CONNECT_REASONS:
+            self._rtds_last_connect_fail = time.monotonic()
+            log.warning(
+                "RTDS soketi ACILAMADI (%s, %d. kez): akis hic baslamadi, "
+                "bu sure boyunca arsive tick YAZILMADI. Sebep akista "
+                "DEGIL baglantinin kendisinde (DPI/DNS/TLS?).",
+                reason, self.rtds_restarts[reason])
         if reason == rtds.RESTART_SILENCE:
             log.warning(
                 "RTDS sessizlikten yeniden baglandi (%d. kez): bu sure "
@@ -699,6 +720,19 @@ class Collector:
                 rtds.RESTART_SILENCE, 0),
             "rtds_restarts_error": self.rtds_restarts.get(
                 rtds.RESTART_ERROR, 0),
+            # HIC KURULAMAMIS BAGLANTI. Ustteki iki sayacin ikisi de
+            # "soket acildi" varsayiyor; bunlar acilmadigini sayiyor ve
+            # AYRI tutuluyorlar: acilis el sikismasi asimi (kara delik,
+            # paket yutuluyor - DPI'nin klasik imzasi) ile reddedilmis
+            # baglanti (DNS/TLS/refused) ayri teshisler.
+            "rtds_restarts_connect_timeout": self.rtds_restarts.get(
+                rtds.RESTART_CONNECT_TIMEOUT, 0),
+            "rtds_restarts_connect_error": self.rtds_restarts.get(
+                rtds.RESTART_CONNECT_ERROR, 0),
+            # Her basarisiz deneme EN AZ bu kadar suruyor; panonun kaybi
+            # sure cinsinden yazabilmesi icin burada (sessizlik esiginin
+            # yanindaki `rtds_silence_threshold_s` ile ayni gerekce).
+            "rtds_connect_timeout_s": rtds.OPEN_TIMEOUT_S,
             # Taninmayan sebeplerin TOPLAMI. Iki bilinen kovanin disinda
             # kalan her sey buraya dusuyor: aksi halde yeni bir yeniden
             # baglanma sebebi eklendiginde pano iki sifir gosterirdi.
@@ -723,6 +757,11 @@ class Collector:
             "last_rtds_cut_age_s": (
                 None if self._rtds_last_cut is None
                 else time.monotonic() - self._rtds_last_cut),
+            # Ayni gerekce, AYRI olay: "en son ne zaman baglanamadik".
+            # Kumulatif sayac tek basina SIMDIKI ZAMAN cumlesi kuramaz.
+            "last_rtds_connect_fail_age_s": (
+                None if self._rtds_last_connect_fail is None
+                else time.monotonic() - self._rtds_last_connect_fail),
             "dropped_rows": dict(dropped),
             "dropped_total": sum(dropped.values()),
             "sink_failures": dict(self.sink_failures),

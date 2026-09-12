@@ -1601,6 +1601,36 @@ def test_the_status_schema_is_published_first_and_is_read_by_the_dashboard(tmp_p
     assert "status_schema" in _dashboard_sources()
 
 
+def test_a_connection_that_never_opened_is_not_counted_as_a_cut(tmp_path):
+    """HIC KURULAMAMIS baglanti KESINTI degildir - kesilmek icin once akmak
+    gerekir.
+
+    `_rtds_last_cut` panonun SIMDIKI ZAMAN cumlesini ("spot akisi
+    kesiliyor") kuran alan. Acilis arizalari da oraya yazilsaydi, DPI ile
+    engellenmis ve hic baglanamamis bir toplayici panoda "yayin
+    kesiliyor" diye anlatilirdi: tam da `rtds.stream`de duzeltilen
+    yanlis teshisin panodaki hali.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    c.handle_rtds_restart(collector.rtds.RESTART_CONNECT_TIMEOUT)
+    c.handle_rtds_restart(collector.rtds.RESTART_CONNECT_ERROR)
+
+    st = c.feed_status()
+    archive.close()
+    assert st["rtds_restarts_connect_timeout"] == 1
+    assert st["rtds_restarts_connect_error"] == 1
+    # Sessizlik sayaci ve KESINTI tazeligi HIC dokunulmadan kalir.
+    assert st["rtds_restarts_silence"] == 0
+    assert st["last_rtds_cut_age_s"] is None
+    # ...ama olayin kendi tazeligi OLCULUR: kumulatif sayac tek basina
+    # simdiki zaman cumlesi kuramaz.
+    assert st["last_rtds_connect_fail_age_s"] is not None
+    # Taninmayan kovaya da DUSMEZ: iki sebep de artik biliniyor.
+    assert st["rtds_restarts_other"] == 0
+
+
 def test_an_unknown_restart_reason_reaches_the_dashboard_too(tmp_path, caplog):
     """Taninmayan bir yeniden baglanma sebebi SAYILIR ve GORUNUR.
 

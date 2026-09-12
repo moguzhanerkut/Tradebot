@@ -10,7 +10,8 @@ import { test } from "node:test";
 
 import {
   BOOK_STALE_S, EXPECTED_STATUS_SCHEMA, HEADER_SEVERITY, PRICE_STALE_S,
-  clobCell, headerStatus, lossCell, rtdsRestartCell, spotCell,
+  clobCell, headerStatus, lossCell, rtdsConnectCell, rtdsRestartCell,
+  spotCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
@@ -387,6 +388,8 @@ const base = () => ({
       uptime_s: 3600, price_startup_grace_s: 60,
       rtds_restarts_silence: 0, rtds_restarts_error: 0, rtds_restarts_other: 0,
       rtds_silence_threshold_s: 60, last_rtds_cut_age_s: null,
+      rtds_restarts_connect_timeout: 0, rtds_restarts_connect_error: 0,
+      rtds_connect_timeout_s: 20, last_rtds_connect_fail_age_s: null,
     },
   },
 });
@@ -410,6 +413,16 @@ const SETUPS = {
     return c;
   },
   parca_sessiz: (c) => { c.health.collector.shards_silent = 2; return c; },
+  spot_baglanamiyor: (c) => {
+    c.health.collector.rtds_restarts_connect_timeout = 9;
+    c.health.collector.last_rtds_connect_fail_age_s = 3;
+    return c;
+  },
+  spot_baglanamamisti: (c) => {
+    c.health.collector.rtds_restarts_connect_error = 1;
+    c.health.collector.last_rtds_connect_fail_age_s = 9 * 3600;
+    return c;
+  },
   spot_kesiliyor: (c) => {
     c.health.collector.rtds_restarts_silence = 7;
     c.health.collector.last_rtds_cut_age_s = 5;
@@ -582,4 +595,48 @@ test("toplayici durumu HIC yoksa bu surum uyusmazligi DEGILDIR", () => {
   // ayri gerceklerdir.
   const health = { ok: true, last_book_ts: ago(1), last_price_ts: ago(1) };
   assert.notEqual(headerStatus(health, true, NOW).id, "surum_uyusmazligi");
+});
+
+// --- HIC KURULAMAMIS baglanti, "akis oldu" diye anlatilamaz -----------
+
+test("hic acilamamis soket, 'yayin kesiliyor' diye anlatilamaz", () => {
+  // Olculen kusur: `open_timeout` asimi `ws.recv()` sessizligiyle ayni
+  // `except TimeoutError` dalina dusuyordu, sayac `silence` oluyordu ve
+  // pano "Soket acik kalip yayin kesildiginde tek belirti budur"
+  // yaziyordu. Bu proje DPI arkasindan kosuyor: "hic baglanamadim"
+  // burada YAYGIN, yani EN SIK ariza EN YANLIS cumleyle anlatiliyordu.
+  const health = {
+    ok: true, last_book_ts: ago(1), last_price_ts: ago(1),
+    collector: {
+      status_schema: EXPECTED_STATUS_SCHEMA,
+      shards_tracked: 6, shards_silent: 0, dropped_total: 0,
+      rtds_restarts_silence: 0, rtds_restarts_error: 0,
+      rtds_restarts_other: 0, rtds_silence_threshold_s: 60,
+      last_rtds_cut_age_s: null,
+      rtds_restarts_connect_timeout: 9, rtds_restarts_connect_error: 0,
+      last_rtds_connect_fail_age_s: 3,
+    },
+  };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.id, "spot_baglanamiyor");
+  assert.doesNotMatch(st.detail, /kesil/i);
+  assert.match(st.detail, /açılmadı|açılamadı/i);
+  assert.match(st.detail, /9/);
+});
+
+test("acilis asimi ile reddedilen baglanti AYRI sayilir", () => {
+  const cell = rtdsConnectCell({
+    rtds_restarts_connect_timeout: 4, rtds_restarts_connect_error: 2,
+  });
+  assert.equal(cell.total, 6);
+  assert.match(cell.text, /4/);
+  assert.match(cell.text, /2/);
+  assert.equal(cell.warn, true);
+});
+
+test("yayinlanmamis baglanamama sayaclari 'yok' diye okunamaz", () => {
+  const cell = rtdsConnectCell({ clob_streaming: true });
+  assert.equal(cell.unmeasured, true);
+  assert.equal(cell.total, null);
+  assert.notEqual(cell.text, "yok");
 });

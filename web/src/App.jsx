@@ -9,8 +9,8 @@ import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
 import {
-  clobCell, headerStatus, lossCell, measured, rtdsRestartCell, spotCell,
-  versionCell,
+  clobCell, headerStatus, lossCell, measured, rtdsConnectCell,
+  rtdsRestartCell, spotCell, versionCell,
 } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
@@ -38,6 +38,10 @@ function FeedStrip({ collector }) {
   // hucrede gorunmez: watchdog her kesintide yeniden bagladigi icin
   // `price_silent_s` esigi asmaz ve yandaki hucre "akiyor" demeye devam eder.
   const rtds = rtdsRestartCell(collector);
+  // HIC KURULAMAMIS baglantilar AYRI HUCRE: yukaridakinin iki sayaci da
+  // "soket acildi" varsayar. Acilis el sikismasi hic tamamlanmadiysa
+  // ortada akis yoktur ve akisi suclamak yanlis teshistir.
+  const connects = rtdsConnectCell(collector);
   // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi"
   // degil - ve olculmemis bir besleme AKIYOR sayilmaz (bkz. spotCell).
   const spot = spotCell(collector);
@@ -97,6 +101,11 @@ function FeedStrip({ collector }) {
         Spot yeniden bağlanma{" "}
         <span className="num text-ink">{rtds.text}</span>
         {rtds.warn ? " · o süre arşive yazılmadı" : ""}
+      </span>
+      <span className={connects.warn || connects.unmeasured ? "text-warn" : "text-dim"}>
+        Spot soketi açılamadı{" "}
+        <span className="num text-ink">{connects.text}</span>
+        {connects.warn ? " · akış hiç başlamadı" : ""}
       </span>
     </div>
   );

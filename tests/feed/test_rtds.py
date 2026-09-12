@@ -374,7 +374,10 @@ async def test_silence_restart_is_counted_apart_from_a_connection_error(monkeypa
                  should_run=_bounded(lambda: not ticks),
                  on_restart=restarts.append)
 
-    assert restarts == [rtds.RESTART_ERROR, rtds.RESTART_SILENCE]
+    # Ilk sonuc `connect` asamasinda firlatiliyor: soket HIC acilmadi,
+    # yani bu `RESTART_ERROR` ("kurulmus akis koptu") degil
+    # `RESTART_CONNECT_ERROR`dur. Uc ayri ariza, uc ayri sayac.
+    assert restarts == [rtds.RESTART_CONNECT_ERROR, rtds.RESTART_SILENCE]
 
 
 async def test_a_failing_sink_is_not_counted_as_a_restart(monkeypatch):
@@ -407,3 +410,81 @@ async def test_a_failing_restart_counter_does_not_kill_the_stream(monkeypatch):
                  should_run=_bounded(lambda: not ticks), on_restart=boom)
 
     assert [t.symbol for t in ticks] == ["btcusdt"]
+
+
+async def test_a_handshake_that_never_completed_is_not_counted_as_silence(
+        monkeypatch):
+    """HIC KURULAMAMIS bir baglanti, "soket ACIK ama akis OLU" DEGILDIR.
+
+    `websockets` 17.1 `open_timeout` asiminda `TimeoutError("timed out
+    during opening handshake")` firlatiyor (asyncio/client.py:561-563) ve
+    bu, `ws.recv()` sessizlik zaman asimiyla AYNI `except TimeoutError`
+    dalina dusuyordu. Sonuc: DPI/DNS/TLS ile engellenmis, hic kurulamamis
+    bir baglanti `rtds_restarts_silence`i artiriyor ve pano "Soket acik
+    kalip yayin kesildiginde tek belirti budur" diye YANLIS TESHIS
+    basiyordu.
+
+    Bu proje Turkiye'den DPI arkasindan kosuyor: "hic baglanamadim"
+    burada YAYGIN bir durum, nadir degil - ve kok nedeni adlandiracak
+    TEK alet kendisi iki nedeni karistiriyordu.
+    """
+    delays = []
+    _install(monkeypatch, _FakeConnect(
+        TimeoutError("timed out during opening handshake"),
+        _FakeWS([BTC_MSG])), delays)
+    ticks = []
+    restarts = []
+
+    await stream(_config(), ["btc"], ticks.append,
+                 should_run=_bounded(lambda: not ticks),
+                 on_restart=restarts.append)
+
+    assert restarts == [rtds.RESTART_CONNECT_TIMEOUT]
+    assert rtds.RESTART_SILENCE not in restarts
+    assert rtds.RESTART_ERROR not in restarts
+
+
+async def test_a_refused_connection_is_counted_apart_from_a_broken_stream(
+        monkeypatch):
+    """KURULAMAYAN baglanti ile KOPAN akis ayri sayaclar.
+
+    Ilki "hic baglanamadim" (DNS, TLS, reddedildi), ikincisi "baglandim,
+    veri aldim, sonra koptu". Tek kovaya atilsalardi acik kalem "RTDS
+    sessizliginin KOK NEDENI bilinmiyor" hicbir zaman kapanamazdi.
+    """
+    delays = []
+    _install(monkeypatch, _FakeConnect(
+        OSError("reddedildi"),          # acilis: hic kurulamadi
+        _FakeWS([BTC_MSG]),             # kuruldu, tick geldi, sonra koptu
+        _FakeWS([XRP_MSG])), delays)
+    ticks = []
+    restarts = []
+
+    await stream(_config(), ["btc", "xrp"], ticks.append,
+                 should_run=_bounded(lambda: len(ticks) < 2),
+                 on_restart=restarts.append)
+
+    assert restarts == [rtds.RESTART_CONNECT_ERROR, rtds.RESTART_ERROR]
+
+
+async def test_the_handshake_timeout_log_does_not_blame_the_stream(
+        monkeypatch, caplog):
+    """Insanin OKUDUGU surum de ayirmali, yalnizca sayac degil.
+
+    Olculen hal: `RESTART REASONS: ['silence']` ve log satiri "RTDS 60
+    saniyedir tek mesaj getirmedi: soket ACIK ama akis OLU". Ikisi de
+    hic acilmamis bir soket icin yaziliyordu.
+    """
+    delays = []
+    _install(monkeypatch, _FakeConnect(
+        TimeoutError("timed out during opening handshake"),
+        _FakeWS([BTC_MSG])), delays)
+    ticks = []
+
+    with caplog.at_level("WARNING", logger="polybot.feed.rtds"):
+        await stream(_config(), ["btc"], ticks.append,
+                     should_run=_bounded(lambda: not ticks))
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "akis OLU" not in text, "hic acilmamis soket icin akis suclanamaz"
+    assert "el sikismasi" in text or "kurulamadi" in text
