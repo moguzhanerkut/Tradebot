@@ -23,12 +23,18 @@ from polybot.research.calibration import Observation, ResearchConfig
 from polybot.research.proof_gate import (
     BUCKET_BRIER_GAP,
     DEFAULT_QUOTE_SIZE,
+    EXACT_TAIL_MAX_MARKETS,
     FRESH_BOOK_AGE_S,
+    MIN_PNL_T_STAT,
+    TAIL_EXACT,
+    TAIL_NORMAL,
     GateConfig,
     GateFailure,
+    MarketExposure,
     brier_by_bucket,
     build_orders,
     main,
+    null_tail_probability,
     pnl_null_sigma,
     quote_for,
     run_proof_gate,
@@ -57,10 +63,21 @@ def _observation(**kwargs) -> Observation:
     fields.update(kwargs)
     return Observation(**fields)
 
+def _quote_price(mid: float) -> float:
+    """Stratejinin `mid` ortali bir defterde koyacagi ALIS fiyati.
+
+    `proof_gate.quote_for`dan BAGIMSIZ yazildi: kural degisirse islem
+    bizim seviyemizde basilmaz, dolum olmaz ve `_gate_with`in PnL
+    dogrulamasi patlar - sessizce degil, GURULTULU.
+    """
+    ask = mid + HALF_SPREAD
+    # model olasiligi 1.0 ("up" plani), marj 0.02, tick 0.001.
+    raw = min(1.0 - 0.02, ask - 0.001)
+    return math.floor(raw * 1000.0 + 1e-9) / 1000.0
+
+
 # mid=0.500 defterinde (alis 0.495 / satis 0.505) strateji satis tarafini
-# 0.001 iyilestirerek 0.504'e alis koyar. Burada BAGIMSIZ olarak yazildi:
-# kural degisirse islem bizim seviyemizde basilmaz, dolum olmaz ve
-# `_gate_with`in PnL dogrulamasi patlar - sessizce degil, GURULTULU.
+# 0.001 iyilestirerek 0.504'e alis koyar.
 QUOTE_PRICE = 0.504
 # ISLEM YAZILAN MARKET SAYISI. 4 degil 60, ve sebebi kapinin kendisi:
 # 3. sart artik PnL'in SIFIRDAN AYIRT EDILEBILIR olmasini istiyor
@@ -80,13 +97,15 @@ MID_TRADED = 0.5
 _FEE_RATE = FEE_RATES["crypto"]
 _REBATE_RATE = MAKER_REBATE_RATES["crypto"]
 
+assert _quote_price(MID_TRADED) == QUOTE_PRICE
 
-def _unit_pnl(win: bool) -> float:
+
+def _unit_pnl(win: bool, quote_price: float = QUOTE_PRICE) -> float:
     """Tek hisselik bir maker alisinin net PnL'i (ucret + rebate dahil)."""
     payout = 1.0 if win else 0.0
     rebate = maker_rebate(
-        taker_fee(1.0, QUOTE_PRICE, _FEE_RATE), _REBATE_RATE)
-    return (payout - QUOTE_PRICE) + rebate
+        taker_fee(1.0, quote_price, _FEE_RATE), _REBATE_RATE)
+    return (payout - quote_price) + rebate
 
 
 def _interleave(groups):
@@ -107,7 +126,7 @@ def _interleave(groups):
 
 
 def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok,
-           traded_markets=None):
+           traded_markets=None, traded_mid=MID_TRADED):
     """Istenen olculere ULASAN market planlari.
 
     Model tarafi uc turden olusur ve her turun Brier katkisi TAM bilinir:
@@ -123,9 +142,10 @@ def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok,
     if traded > n:
         raise ValueError(f"n={n} islem yazilacak kadar buyuk degil")
     win = bool(shadow_pnl and shadow_pnl > 0)
+    quote_price = _quote_price(traded_mid)
     shares = 0.0
     if traded:
-        shares = shadow_pnl / (traded * _unit_pnl(win))
+        shares = shadow_pnl / (traded * _unit_pnl(win, quote_price))
         if not 0.0 < shares <= DEFAULT_QUOTE_SIZE:
             raise ValueError(
                 f"istenen PnL {shadow_pnl} tek kotasyona sigmiyor: "
@@ -143,10 +163,16 @@ def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok,
     if right < 0:
         raise ValueError(f"model_brier={model_brier} n={n} icin ulasilamaz")
 
+    # Islem yazilan marketlerin PIYASA Brier katkisi `traded_mid`ten gelir;
+    # 0.25 yalnizca mid=0.5 icin dogruydu. Sabit yazilsaydi uzun-atis
+    # kurgusunda fixture'in hedefledigi market Brier'i tutmaz ve
+    # `_gate_with`in dogrulamasi patlardi.
+    traded_contrib = traded * (
+        (1.0 - traded_mid) ** 2 if win else traded_mid ** 2)
     if traded == n:
         d = 0.5
     else:
-        d2 = (market_brier * n - 0.25 * traded) / (n - traded)
+        d2 = (market_brier * n - traded_contrib) / (n - traded)
         if not 0.0 < d2 <= 0.25:
             raise ValueError(
                 f"market_brier={market_brier} n={n} icin ulasilamaz ({d2})")
@@ -158,8 +184,8 @@ def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok,
         return 1.0 - d if outcome == "Up" else d
 
     traded_plans = [
-        MarketPlan("up", "Up" if win else "Down", MID_TRADED,
-                   shares, QUOTE_PRICE)
+        MarketPlan("up", "Up" if win else "Down", traded_mid,
+                   shares, quote_price)
         for _ in range(traded)
     ]
     right_plans = []
@@ -182,7 +208,8 @@ def _plans(n, model_brier, market_brier, shadow_pnl, walk_forward_ok,
 
 
 def _gate_with(tmp_path, *, n, model_brier=None, market_brier=None,
-               shadow_pnl=None, walk_forward_ok=True, traded_markets=None):
+               shadow_pnl=None, walk_forward_ok=True, traded_markets=None,
+               traded_mid=MID_TRADED):
     """Istenen olculere ULASAN sentetik bir arsiv kurar ve kapiyi kosar.
 
     Donmeden once INSANIN TUTTUGUNU dogrular: olculen Brier ve PnL
@@ -193,7 +220,7 @@ def _gate_with(tmp_path, *, n, model_brier=None, market_brier=None,
     model_brier = 0.25 if model_brier is None else model_brier
     market_brier = 0.25 if market_brier is None else market_brier
     plans = _plans(n, model_brier, market_brier, shadow_pnl,
-                   walk_forward_ok, traded_markets)
+                   walk_forward_ok, traded_markets, traded_mid)
     assert len(plans) == n
 
     archive = build_archive(tmp_path, plans)
@@ -384,6 +411,111 @@ def test_scale_alone_does_not_buy_significance(tmp_path):
     assert big.shadow_pnl == pytest.approx(5.0 * small.shadow_pnl, rel=1e-6)
     assert big.shadow_pnl_t == pytest.approx(small.shadow_pnl_t, rel=1e-6)
     assert GateFailure.SHADOW_PNL_NOT_SIGNIFICANT in big.failures
+
+
+# ------- 3. sart TEK BIR SANSLI DOLUMLA gecilemez (t'nin YANINDA taban) ----
+
+def test_one_lucky_longshot_fill_cannot_carry_condition_three(tmp_path):
+    """Incelemenin aritmetigi, AYNEN: kapi DUSMELI.
+
+    Tek market, uzun atis (piyasa 0.10), model emin, market Up kapaniyor.
+    `t` eski bari GECIYOR - yani bu kosum duzeltmeden once "GECTI" derdi.
+    Gercek bos-hipotez kuyrugu ise marketin KENDI olasiligidir: 0.10,
+    t=2'nin ima ettigi ~0.023'un dort kati.
+    """
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=5.0, traded_markets=1, traded_mid=0.10)
+    assert report.shadow_markets_with_fills == 1
+    assert report.shadow_markets_with_exposure == 1
+    # ESKI BAR SAGLANIYOR - duzeltme esigi GEVSETMEDI, EKLEDI.
+    assert report.shadow_pnl_t is not None
+    assert report.shadow_pnl_t >= MIN_PNL_T_STAT
+    assert report.shadow_pnl_tail == pytest.approx(0.10, rel=1e-6)
+    assert report.shadow_pnl_tail_method == TAIL_EXACT
+    assert GateFailure.SHADOW_PNL_TOO_FEW_MARKETS in report.failures
+    assert GateFailure.SHADOW_PNL_NOT_SIGNIFICANT in report.failures
+    assert GateFailure.SHADOW_PNL_NOT_POSITIVE not in report.failures
+    assert report.passed is False
+
+
+def test_too_few_markets_is_a_different_reality_than_a_weak_tail(tmp_path):
+    """On kazanan market: kuyruk (0.5^10) esigin ALTINDA, taban yine de tutar.
+
+    "Cok az market dolum verdi" ile "kar kendi gurultusunden ayirt
+    edilemiyor" iki AYRI gerceklik; tek koda cokerlerse okuyan hangisini
+    duzeltmesi gerektigini bilemez.
+    """
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=5.0, traded_markets=10)
+    assert report.shadow_pnl_t > MIN_PNL_T_STAT
+    assert report.shadow_pnl_tail == pytest.approx(0.5 ** 10, rel=1e-6)
+    assert GateFailure.SHADOW_PNL_TOO_FEW_MARKETS in report.failures
+    assert GateFailure.SHADOW_PNL_NOT_SIGNIFICANT not in report.failures
+    assert report.passed is False
+
+
+def test_the_market_floor_does_not_block_a_legitimate_run(tmp_path):
+    """Taban MESRU kosumu kesmemeli: 60 markette kapi gecmeye devam eder."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.shadow_markets_with_fills == TRADED_MARKETS
+    assert report.shadow_markets_with_exposure >= report.min_pnl_markets
+    assert GateFailure.SHADOW_PNL_TOO_FEW_MARKETS not in report.failures
+    assert report.passed is True
+
+
+def test_the_report_prints_the_true_tail_next_to_t(tmp_path):
+    """t ile kuyruk AYRI SORULAR ve ikisi de basilir."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=5.0, traded_markets=1, traded_mid=0.10)
+    text = report.describe()
+    tail_line = next(x for x in text.splitlines()
+                     if "bos hipotez kuyrugu" in x)
+    assert f"yontem={TAIL_EXACT}" in tail_line
+    assert "0.100000" in tail_line
+    floor_line = next(x for x in text.splitlines()
+                      if "net pozisyonlu market" in x)
+    assert f"{report.min_pnl_markets}" in floor_line
+    t_line = next(x for x in text.splitlines() if x.startswith("shadow PnL"))
+    assert "t=" in t_line
+
+
+def test_the_exact_tail_is_the_product_of_the_market_probabilities():
+    """Bos hipotez kuyrugu, olculen sonucun MARKETLERIN KENDI fiyatiyla
+    olasiligidir - normal yaklasim degil, sayim."""
+    exposures = {
+        f"m{i}": MarketExposure(exposure=10.0, market_prob=0.25, outcome=1)
+        for i in range(3)
+    }
+    tail, method = null_tail_probability(exposures)
+    assert method == TAIL_EXACT
+    assert tail == pytest.approx(0.25 ** 3)
+
+
+def test_a_losing_leg_widens_the_exact_tail():
+    """Bir market ters kapandiysa kuyruk BUYUR: ayni sonuca ulasmanin
+    daha cok yolu vardir."""
+    exposures = {
+        "a": MarketExposure(exposure=10.0, market_prob=0.5, outcome=1),
+        "b": MarketExposure(exposure=1.0, market_prob=0.5, outcome=0),
+    }
+    tail, method = null_tail_probability(exposures)
+    assert method == TAIL_EXACT
+    # a Up kalmali (aksi halde -10); b'nin iki hali de sonucu dusurmez
+    # (b Down kaldiysa sapma 0, Up olsaydi +1).
+    assert tail == pytest.approx(0.5)
+
+
+def test_the_normal_tail_takes_over_above_the_exact_limit_and_says_so():
+    """Sinirin ustunde yontem DEGISIR ve rapor bunu ADIYLA yazar:
+    iki yontem ayni alanda ayirt edilemeden durmaz."""
+    exposures = {
+        f"m{i}": MarketExposure(exposure=10.0, market_prob=0.5, outcome=1)
+        for i in range(EXACT_TAIL_MAX_MARKETS + 1)
+    }
+    tail, method = null_tail_probability(exposures)
+    assert method == TAIL_NORMAL
+    assert tail is not None and 0.0 < tail < 1.0
 
 
 def test_shadow_skips_block_a_pass_they_do_not_just_get_printed(tmp_path):

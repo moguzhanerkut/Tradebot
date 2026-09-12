@@ -123,6 +123,54 @@ DEFAULT_MIN_COVERAGE = 0.80
 # "sifirdan ayirt edilebilir sekilde pozitif" arasindaki farki silerdi.
 MIN_PNL_T_STAT = 2.0
 
+# Sart 3'un IKINCI bari: kac AYRI MARKET net pozisyon tasidi.
+#
+# `MIN_PNL_T_STAT`in yukaridaki savunmasi ("adet degil, oran") TEK
+# BASINA TUTMUYOR ve bunun aritmetigi olculdu: `t` bir NORMAL
+# YAKLASIMDIR, altindaki odeme ise Bernoulli'dir ve katki veren market
+# sayisina alt sinir yoksa dagilim ayrik ve carpik kalir. TEK marketle
+#
+#     t = (1 - fiyat + rebate) / sqrt(p(1-p))  ~  sqrt((1 - p) / p)
+#
+# yani p <= 0.20 olan HERHANGI bir uzun-atis dolumu tuttugunda t >= 2
+# olur; gercek bos-hipotez kuyrugu ise p'nin KENDISIDIR, yani 0.20'ye
+# kadar cikar. Dolum kaybederse pnl <= 0 ile durustce duser - dolayisiyla
+# bu bir YAZI-TURA ve kapi %20'ye varan olasilikla "GECTI" derdi. Uc
+# marketle p=0.35'te gercek kuyruk 0.043 (olculdu).
+#
+# BU ESIK MEVCUDU GEVSETMEZ, EKLER. t sarti oldugu gibi duruyor.
+#
+# NEDEN 20:
+#   - Esit maruziyette tek bir marketin sacilimdaki payi sigma_0/sqrt(M).
+#     M=20'de bir kapanis olcumun ~%22'si; altinda tek bir 15 dakikalik
+#     olay olculen kenarin CEYREGINDEN fazlasini tasir ve olculen sey
+#     strateji degil o market olur.
+#   - Yakin-para marketlerde bos hipotezin EN KABA atomu (hepsinin ayni
+#     yone kapanmasi) 2^-M. M=20'de ~1e-6, esigin ima ettigi ~0.023'luk
+#     kuyrugun bes mertebe altinda: tam kuyruk bir SINAMA olabiliyor,
+#     kendi granulerliginin yuvarlamasi degil.
+# Sayi asagi cekilirse bu iki cumlenin ikisi de bozulur.
+MIN_PNL_MARKETS = 20
+
+# Bos hipotez kuyrugunun TAM hesaplandigi en buyuk market sayisi.
+#
+# SINIR ISTATISTIKSEL DEGIL, MALIYET SINIRI - ve boyle yazildigi icin
+# yanlis okunamaz. Her market iki atomludur (Up/Down) ve marketler
+# bagimsizdir, yani dagilim sonlu; `null_tail_probability` onu dal-sinir
+# ile tarar. 40 marketin ustunde aramanin maliyeti ongorulemez olur, bu
+# yuzden orada normal yaklasima donulur VE rapor `yontem=normal` yazar.
+# Iki yontem ayni alanda ayirt edilemeden DURMAZ: "0.0228 saydim" ile
+# "0.0228 tahmin ettim" ayni sayidir ama ayni cumle degildir.
+EXACT_TAIL_MAX_MARKETS = 40
+
+# Dal-sinir aramasinin ikinci freni. Budanamayan bir kurgu 2^40 yaprak
+# uretebilirdi; butce asilirsa kuyruk TAM hesaplanamamis demektir ve
+# yontem yine ADIYLA raporlanir - sessizce normal yaklasima dusulmez.
+EXACT_TAIL_NODE_BUDGET = 2_000_000
+
+TAIL_EXACT = "tam"
+TAIL_NORMAL = "normal"
+
 # --- piyasa Brier'inin KOVALARI -----------------------------------------
 #
 # "Piyasa Brier'i" tek bir sayi ama TEK BIR SORUYA cevap vermiyor:
@@ -258,6 +306,13 @@ class GateFailure(StrEnum):
     # "kar ettik ama uc dolumluk" bambaska seylerdir ve ikincisi tek
     # basina en tehlikelisidir - sart 3 paranin yerine gecen sarttir.
     SHADOW_PNL_NOT_SIGNIFICANT = "shadow_pnl_not_significant"
+    # POZITIF, ANLAMLI GORUNUYOR ama CIKTIGI MARKET SAYISI COK AZ. Ayri
+    # kod, cunku ayri gerceklik ve ayri is: "kar kendi gurultusunden
+    # ayirt edilemiyor" ile "strateji topu topu birkac markette pozisyon
+    # aldi" farkli seylerdir ve ikincisini duzeltmenin yolu daha uzun
+    # kosmaktir, daha iyi bir modele gecmek degil. Tek koda cokerlerse
+    # raporu okuyan hangisini duzeltmesi gerektigini bilemez.
+    SHADOW_PNL_TOO_FEW_MARKETS = "shadow_pnl_too_few_markets"
     # IKI AYRI WALK-FORWARD ARIZASI (bkz. `WalkForwardFailure`): model
     # ornek disinda SINANMADI ile model ornek disinda YENILDI ayni sey
     # degil. `walk_forward_failed` ikisini de karsilardi.
@@ -276,6 +331,7 @@ class GateConfig:
     quote_size: float = DEFAULT_QUOTE_SIZE
     price_tick: float = PRICE_TICK
     min_pnl_t_stat: float = MIN_PNL_T_STAT
+    min_pnl_markets: int = MIN_PNL_MARKETS
     category: str = "crypto"
 
     def __post_init__(self) -> None:
@@ -288,6 +344,12 @@ class GateConfig:
         if self.required_markets < 1:
             raise ValueError(
                 f"required_markets en az 1 olmali: {self.required_markets}")
+        if self.min_pnl_markets < 1:
+            # 0 olsaydi taban hic yoktur ve 3. sart yine tek bir sansli
+            # dolumla gecilebilirdi - yani sifir, tabanin YOKLUGUNU bir
+            # esik gibi gosterirdi.
+            raise ValueError(
+                f"min_pnl_markets en az 1 olmali: {self.min_pnl_markets}")
         if not 0.0 < self.min_coverage <= 1.0:
             raise ValueError(
                 f"min_coverage 0 ile 1 arasinda olmali: {self.min_coverage}")
@@ -449,9 +511,21 @@ class ProofGateReport:
     shadow_coverage: float | None
     shadow_fills: int
     shadow_markets_with_fills: int
+    # DOLUM VEREN ile NET POZISYON TASIYAN market AYRI SAYILIR: alis ve
+    # satis birbirini tam goturen bir market dolum verir ama bos hipotez
+    # dagilimina hicbir sey katmaz. Tek sayida toplansalardi taban,
+    # olcume katkisi olmayan marketlerle saglanabilirdi.
+    shadow_markets_with_exposure: int
     shadow_pnl_sigma: float | None
     shadow_pnl_t: float | None
     min_pnl_t_stat: float
+    min_pnl_markets: int
+    # `t`nin CEVAPLAMADIGI soru: gerceklesen kapanislar bu kadar iyisini
+    # sansla verebilir miydi. `shadow_pnl_tail_method` hangi yoldan
+    # hesaplandigini soyler (bkz. `null_tail_probability`).
+    shadow_pnl_tail: float | None
+    shadow_pnl_tail_method: str
+    shadow_pnl_tail_alpha: float
 
     walk_forward: WalkForwardResult
     reliability: tuple[ReliabilityBin, ...]
@@ -617,6 +691,19 @@ class ProofGateReport:
             + ("olculemedi" if self.shadow_adverse_bps is None
                else f"{self.shadow_adverse_bps:+.1f} bps"),
             f"    emirsiz market={self.shadow_markets_without_orders}",
+            # KUYRUK AYRI SATIRDA VE ADIYLA. `t` "kar sifirdan uzak mi"
+            # diye sorar ve bir NORMAL YAKLASIMDIR; bu satir "bu kadar
+            # iyisi sansla cikar miydi" diye sorar ve az markette TAM
+            # sayilir. Tek sayida toplansalardi t=3.17 gibi bir deger
+            # kuyrugun 0.10 oldugunu gizlerdi.
+            "    bos hipotez kuyrugu="
+            + ("olculemedi" if self.shadow_pnl_tail is None
+               else f"{self.shadow_pnl_tail:.6f}")
+            + f"  [yontem={self.shadow_pnl_tail_method}, "
+            f"esik {self.shadow_pnl_tail_alpha:.6f}]",
+            f"    net pozisyonlu market={self.shadow_markets_with_exposure}"
+            f" (dolumlu {self.shadow_markets_with_fills}), en az "
+            f"{self.min_pnl_markets}",
         ]
         if self.shadow_skipped:
             lines.append("    shadow atlamalari: " + ", ".join(
@@ -658,33 +745,43 @@ class ProofGateReport:
         return "\n".join(lines)
 
 
-def pnl_null_sigma(
+@dataclass(frozen=True)
+class MarketExposure:
+    """Tek bir marketin bos hipotez altindaki IKI atomu.
+
+    `exposure` net yon farki (Up pozisyonu eksi Down pozisyonu),
+    `market_prob` bos hipotezin kendisi (marketin ima ettigi olasilik,
+    bizim modelimiz DEGIL) ve `outcome` gerceklesen kapanis.
+
+    `outcome` BURADA DURUYOR cunku kuyruk hesabi onsuz kurulamaz: olculen
+    PnL, gerceklesen kapanislarin PnL'idir ve "bu kadar iyisine ulasma
+    olasiligi" ancak o noktadan sapmalar uzerinden sorulabilir.
+    """
+    exposure: float
+    market_prob: float
+    outcome: int
+
+
+def market_exposures(
     fills: Sequence[ShadowFill], observations: Sequence[Observation]
-) -> tuple[float, int]:
-    """Sifir kenar varsayimi altinda toplam PnL'in standart sapmasi.
+) -> dict[str, MarketExposure]:
+    """Dolumlari MARKET basina net pozisyona indirger.
 
-    Bkz. `MIN_PNL_T_STAT`. Sacilim MARKET basina toplanir: ayni
-    marketteki iki dolum ayni kapanisa bagli oldugu icin BAGIMSIZ
-    DEGILDIR, ve onlari ayri gozlem saymak sacilimi kucuk gosterir -
-    yani kari oldugundan anlamli gosterir. Tam ters yonde hata.
-
-    (sigma, dolumu olan market sayisi) doner. Hicbir markette net
-    pozisyon yoksa (ornegin alis ve satis birbirini tam goturmusse)
-    sigma 0.0'dir ve cagiran bunu "olculemedi" saymalidir - sifira
-    bolmek yerine.
+    Ayni marketteki iki dolum ayni kapanisa baglidir, yani BAGIMSIZ
+    DEGILDIR; onlari ayri gozlem saymak sacilimi kucuk, kari anlamli
+    gosterirdi - tam ters yonde hata.
     """
     by_market: dict[str, dict[str, float]] = {}
     for fill in fills:
         net = by_market.setdefault(fill.market_id, {})
         signed = fill.shares if fill.side == "buy" else -fill.shares
         net[fill.token_id] = net.get(fill.token_id, 0.0) + signed
-    probs = {o.market_id: o.market_prob for o in observations}
-    tokens = {o.market_id: (o.token_up, o.token_down) for o in observations}
+    index = {o.market_id: o for o in observations}
 
-    variance = 0.0
+    out: dict[str, MarketExposure] = {}
     for market_id, net in by_market.items():
-        p = probs.get(market_id)
-        if p is None:
+        obs = index.get(market_id)
+        if obs is None:
             # GOZLEMI OLMAYAN BIR MARKETTE DOLUM: strateji fiyatlamadigi
             # bir markete kotasyon koymus demektir, yani KOD hatasi -
             # veri eksigi degil. Sessizce atlanirsa o marketin sacilimi
@@ -692,12 +789,160 @@ def pnl_null_sigma(
             # yonde, yani kapiyi kolaylastiran yonde bir hata.
             raise ValueError(
                 f"dolumu olan market gozlemler arasinda yok: {market_id!r}")
-        up, down = tokens[market_id]
+        out[market_id] = MarketExposure(
+            exposure=(net.get(obs.token_up, 0.0)
+                      - net.get(obs.token_down, 0.0)),
+            market_prob=obs.market_prob,
+            outcome=obs.outcome,
+        )
+    return out
+
+
+def pnl_null_sigma(
+    fills: Sequence[ShadowFill], observations: Sequence[Observation]
+) -> tuple[float, int]:
+    """Sifir kenar varsayimi altinda toplam PnL'in standart sapmasi.
+
+    Bkz. `MIN_PNL_T_STAT`. Sacilim MARKET basina toplanir (bkz.
+    `market_exposures`).
+
+    (sigma, dolumu olan market sayisi) doner. Hicbir markette net
+    pozisyon yoksa (ornegin alis ve satis birbirini tam goturmusse)
+    sigma 0.0'dir ve cagiran bunu "olculemedi" saymalidir - sifira
+    bolmek yerine.
+    """
+    exposures = market_exposures(fills, observations)
+    variance = 0.0
+    for e in exposures.values():
         # Iki sonuclu markette odeme net_up*1{Up} + net_down*1{Down};
         # varyansi (net_up - net_down)^2 * p(1-p).
-        exposure = net.get(up, 0.0) - net.get(down, 0.0)
-        variance += exposure * exposure * p * (1.0 - p)
-    return math.sqrt(variance), len(by_market)
+        variance += (e.exposure * e.exposure * e.market_prob
+                     * (1.0 - e.market_prob))
+    return math.sqrt(variance), len(exposures)
+
+
+def normal_tail(t: float) -> float:
+    """Tek yanli normal kuyruk olasiligi.
+
+    `scipy.stats.norm.sf` ile 1.1e-16 hassasiyetinde ayni; yeni bir
+    bagimlilik eklememek icin `erfc` ile yazildi.
+    """
+    return 0.5 * math.erfc(t / math.sqrt(2.0))
+
+
+class _TailBudgetExceeded(Exception):
+    """Dal-sinir aramasi butceyi asti; kuyruk TAM hesaplanamadi."""
+
+
+def null_tail_probability(
+    exposures: Mapping[str, MarketExposure],
+    *,
+    max_exact_markets: int = EXACT_TAIL_MAX_MARKETS,
+    node_budget: int = EXACT_TAIL_NODE_BUDGET,
+) -> tuple[float | None, str]:
+    """Olculen PnL'e EN AZ bu kadar iyisine ulasma olasiligi, bos hipotez altinda.
+
+    NEDEN `t` YETMIYOR: `t = pnl / sigma_0` bir NORMAL YAKLASIMDIR ve
+    altindaki dagilim market basina IKI atomludur. Az sayida markette
+    dagilim ayrik ve carpiktir; t=2 "kuyruk ~0.023" diye okunur ama
+    gercek kuyruk bir uzun-atis dolumunda 0.20'ye kadar cikabilir.
+
+    HESAP. Market m'nin kapanisi X_m ~ Bernoulli(p_m) ve marketler
+    bagimsiz (ayri 15 dakikalik olaylar). Gerceklesen kapanis x_m iken
+    baska bir dunyada PnL su kadar degisirdi:
+
+        PnL(X) - PnL(x) = sum_m E_m * (X_m - x_m)
+
+    Ucret ve rebate bu farka GIRMEZ (maker ucreti tam sifir, rebate
+    kapanistan bagimsiz), yani fark yalnizca maruziyetten gelir ve
+    yeniden muhasebe gerektirmez. Aranan kuyruk:
+
+        P( sum_m E_m * (X_m - x_m) >= 0 )
+
+    Bu her zaman pozitiftir (gerceklesen dunyanin kendisi toplami tam
+    sifir yapar), yani "imkansiz" diye bir cevap uretmez.
+
+    Toplam sonlu sayida atomdan olusur ve dal-sinir ile TAM taranir.
+    `max_exact_markets`in ustunde ya da butce asildiginda normal
+    yaklasima donulur; DONEN IKINCI DEGER hangisinin kullanildigini
+    soyler. Iki yontem tek bir sayiya cokerse "saydim" ile "tahmin
+    ettim" ayirt edilemez olurdu.
+
+    Olculemezse (net pozisyon yok) `(None, TAIL_NORMAL)` doner - sigma da
+    o durumda sifirdir ve cagiran zaten "olculemedi" der.
+    """
+    terms: list[tuple[float, float, float, float]] = []
+    variance = 0.0
+    for e in exposures.values():
+        p = e.market_prob
+        variance += e.exposure * e.exposure * p * (1.0 - p)
+        # X=1 dunyasinda sapma E*(1-x), X=0 dunyasinda E*(0-x).
+        v_up = e.exposure * (1 - e.outcome)
+        v_down = e.exposure * (0 - e.outcome)
+        if v_up == v_down:
+            # Sifir maruziyet: her iki dunyada da ayni PnL. Dagilima
+            # hicbir sey katmaz.
+            continue
+        if v_up >= v_down:
+            terms.append((v_up, p, v_down, 1.0 - p))
+        else:
+            terms.append((v_down, 1.0 - p, v_up, p))
+
+    if not terms or variance <= 0.0:
+        return None, TAIL_NORMAL
+    if len(terms) <= max_exact_markets:
+        try:
+            return _exact_tail(terms, node_budget), TAIL_EXACT
+        except _TailBudgetExceeded:
+            pass
+    # NORMAL YAKLASIM, AYNI SORUNUN. D = sum E_m (X_m - x_m) toplaminin
+    # ortalamasi -G, standart sapmasi sigma_0; aranan P(D >= 0).
+    #
+    #     G = sum_m E_m * (x_m - p_m)     ve     P(D >= 0) ~ Phi(G/sigma_0)
+    #
+    # Bu, raporun `t`siyle AYNI SAYI DEGILDIR ve olmamalidir: `t`
+    # olculen PnL'i sacilimina bolerek "kar sifirdan uzak mi" diye
+    # sorar, buradaki oran ise "gerceklesen kapanislar bu kadar iyisini
+    # sansla verebilir miydi" diye. Ikisi rapora AYRI alanlarda girer.
+    edge = sum(e.exposure * (e.outcome - e.market_prob)
+               for e in exposures.values())
+    return normal_tail(edge / math.sqrt(variance)), TAIL_NORMAL
+
+
+def _exact_tail(
+    terms: Sequence[tuple[float, float, float, float]], node_budget: int
+) -> float:
+    """`P(sum_m term_m >= 0)`, dal-sinir ile TAM.
+
+    `terms` her market icin (yuksek deger, olasiligi, dusuk deger,
+    olasiligi). Buyukten kucuge siralanir ki budama erken vursun.
+    """
+    ordered = sorted(terms, key=lambda t: t[0] - t[2], reverse=True)
+    n = len(ordered)
+    suffix_hi = [0.0] * (n + 1)
+    suffix_lo = [0.0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suffix_hi[i] = suffix_hi[i + 1] + ordered[i][0]
+        suffix_lo[i] = suffix_lo[i + 1] + ordered[i][2]
+    scale = sum(abs(t[0]) + abs(t[2]) for t in ordered) or 1.0
+    # Toplamlar ayni float'larin toplami; esitlik kenarinda kayan nokta
+    # gurultusu "ulasilabilir" ile "ulasilamaz"i ayirmamali.
+    tol = 1e-12 * scale
+    nodes = 0
+
+    def walk(i: int, acc: float) -> float:
+        nonlocal nodes
+        if acc + suffix_lo[i] >= -tol:
+            return 1.0            # kalan her dunya sarti sagliyor
+        if acc + suffix_hi[i] < -tol:
+            return 0.0            # kalan hicbir dunya sarti saglayamaz
+        nodes += 1
+        if nodes > node_budget:
+            raise _TailBudgetExceeded
+        hi, p_hi, lo, p_lo = ordered[i]
+        return p_hi * walk(i + 1, acc + hi) + p_lo * walk(i + 1, acc + lo)
+
+    return walk(0, 0.0)
 
 
 def _non_default_thresholds(config: GateConfig) -> dict[str, str]:
@@ -872,10 +1117,19 @@ def run_proof_gate(
     # --- Sart 3: ucret ve rebate sonrasi PnL pozitif VE sifirdan
     # ayirt edilebilir. Ikinci yari olmadan sart, uc dolumluk +0.01 ile
     # saglanabilirdi - ve sart 3 bu kapida PARANIN yerine gecen sarttir.
+    exposures = market_exposures(shadow.trades, observations)
     pnl_sigma, markets_with_fills = pnl_null_sigma(
         shadow.trades, observations)
+    markets_with_exposure = sum(
+        1 for e in exposures.values() if e.exposure != 0.0)
     pnl_t = (None if not pnl_sigma or shadow.pnl is None
              else shadow.pnl / pnl_sigma)
+    pnl_tail, tail_method = null_tail_probability(exposures)
+    # Kuyrugun esigi, `min_pnl_t_stat`in ZATEN IMA ETTIGI sayidir: t=2
+    # "tek yanli ~%2.3" demektir. Ayri bir knob eklemek ayni bari iki
+    # yerden ayarlanabilir yapardi ve ikisi ayrildiginda hangisinin
+    # karari verdigi gorunmezdi.
+    tail_alpha = normal_tail(config.min_pnl_t_stat)
     if shadow.pnl is None:
         fail(GateFailure.SHADOW_NO_TRADES,
              f"shadow PnL yok: hicbir emir dolmadi "
@@ -891,13 +1145,30 @@ def run_proof_gate(
              f"({len(shadow.trades)} dolum, {markets_with_fills} markette; "
              f"net pozisyon sifir). Sifirdan ayirt edilemeyen bir kar "
              f"karliligin kaniti degildir.")
-    elif pnl_t < config.min_pnl_t_stat:
+    elif pnl_t < config.min_pnl_t_stat or (
+            pnl_tail is not None and pnl_tail > tail_alpha):
         fail(GateFailure.SHADOW_PNL_NOT_SIGNIFICANT,
              f"shadow PnL {shadow.pnl:+.4f} POZITIF AMA SIFIRDAN AYIRT "
-             f"EDILEMEZ: t={pnl_t:.2f} < {config.min_pnl_t_stat:.2f} "
-             f"(sifir kenar altinda sacilim {pnl_sigma:.4f}; "
-             f"{len(shadow.trades)} dolum, {markets_with_fills} markette). "
+             f"EDILEMEZ: t={pnl_t:.2f} (esik {config.min_pnl_t_stat:.2f}), "
+             f"bos hipotez kuyrugu="
+             + ("olculemedi" if pnl_tail is None else f"{pnl_tail:.6f}")
+             + f" (yontem {tail_method}, esik {tail_alpha:.6f}); "
+             f"sifir kenar altinda sacilim {pnl_sigma:.4f}; "
+             f"{len(shadow.trades)} dolum, {markets_with_fills} markette. "
              f"Bir avuc dolumla saglanan 3. sart karliligi sinamaz.")
+
+    # --- Ek sart: 3. sart KAC AYRI MARKETIN uzerinde duruyor. `t`nin
+    # YANINDA, onun yerine DEGIL: bkz. `MIN_PNL_MARKETS`. Tek bir sansli
+    # uzun-atis dolumu t esigini gecirebilir ve o kosum "GECTI" derdi.
+    if (shadow.pnl is not None and shadow.pnl > 0.0
+            and markets_with_exposure < config.min_pnl_markets):
+        fail(GateFailure.SHADOW_PNL_TOO_FEW_MARKETS,
+             f"shadow PnL {shadow.pnl:+.4f} COK AZ MARKETTEN geliyor: "
+             f"{markets_with_exposure} markette net pozisyon var "
+             f"({markets_with_fills} markette dolum), en az "
+             f"{config.min_pnl_markets} gerekiyor. Bu, karin kucuk oldugu "
+             f"anlamina GELMEZ - olculen seyin strateji degil bir avuc "
+             f"kapanis oldugu anlamina gelir.")
 
     # --- Sart 4: walk-forward. Kodu KAYNAKTAN gelir; burada tek bir
     # koda indirgenseydi "sinanmadi" ile "yenildi" ayni gorunurdu.
@@ -960,9 +1231,14 @@ def run_proof_gate(
         shadow_coverage=shadow_coverage,
         shadow_fills=len(shadow.trades),
         shadow_markets_with_fills=markets_with_fills,
+        shadow_markets_with_exposure=markets_with_exposure,
         shadow_pnl_sigma=pnl_sigma,
         shadow_pnl_t=pnl_t,
         min_pnl_t_stat=config.min_pnl_t_stat,
+        min_pnl_markets=config.min_pnl_markets,
+        shadow_pnl_tail=pnl_tail,
+        shadow_pnl_tail_method=tail_method,
+        shadow_pnl_tail_alpha=tail_alpha,
         walk_forward=wf,
         reliability=tuple(curve),
         observations=observations,
