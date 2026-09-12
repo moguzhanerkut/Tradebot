@@ -961,3 +961,53 @@ def test_the_report_separates_requested_folds_from_the_folds_that_ran(tmp_path):
     assert "istendi" in line
     assert "KOSTU" in line
     assert str(report.walk_forward.folds_requested) in line
+
+
+# --- "ornek disi SECILDI" ile "ornek disi OLCULDU" AYNI SEY DEGIL --------
+
+def test_condition_one_brier_is_labelled_as_the_set_it_was_measured_on(tmp_path):
+    """Etiket, uzerinde durdugu SAYIYI anlatmali.
+
+    `convention_selected_out_of_sample = True` dogruydu (secim son
+    dilimin EGITIM penceresinde yapildi) ama 1. sartin Brier'i TUM
+    gozlemler uzerinde, yani secimde kullanilan 4/5 DAHIL hesaplaniyor.
+    Ornek-disi SECILMIS olmak, uzerinde durdugu sayiyi ornek-disi
+    YAPMAZ.
+    """
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.convention_selection.startswith("walk-forward")
+    assert "TUM gozlem" in report.brier_scope
+    text = report.describe()
+    assert any("secim" in x and "walk-forward" in x
+               for x in text.splitlines())
+    assert any("Brier kapsami" in x for x in text.splitlines())
+
+
+def test_a_genuinely_out_of_sample_brier_is_printed_next_to_condition_one(tmp_path):
+    """Secim penceresinden SONRAKI gozlemler ayri ayri puanlanir ve
+    rapora YAZILIR - kapi sartini degistirmeden."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.out_of_sample_n > 0
+    assert report.out_of_sample_n < report.sample_size
+    assert report.out_of_sample_model_brier is not None
+    assert report.out_of_sample_market_brier is not None
+    line = next(x for x in report.describe().splitlines()
+                if "ornek disi Brier" in x)
+    assert "kapi sartina GIRMEZ" in line
+    # Kapinin karari HALA tum ornek uzerindeki sayiyla veriliyor.
+    assert report.passed is True
+
+
+def test_an_unselectable_walk_forward_says_the_choice_was_in_sample(tmp_path):
+    """Walk-forward hic secemediginde secim ORNEK ICIDIR ve ornek-disi
+    Brier OLCULEMEZ - "olculemedi" ile "olculdu" ayni gorunmez."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert report.walk_forward.folds == ()
+    assert "ORNEK ICI" in report.convention_selection
+    assert report.out_of_sample_n == 0
+    assert report.out_of_sample_model_brier is None
+    line = next(x for x in report.describe().splitlines()
+                if "ornek disi Brier" in x)
+    assert "olculemedi" in line

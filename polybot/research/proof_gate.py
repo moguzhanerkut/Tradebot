@@ -539,7 +539,18 @@ class ProofGateReport:
     market_brier: float | None
     convention: str
     vol_halflife_s: float
-    convention_selected_out_of_sample: bool
+    # IKI AYRI SORU, IKI AYRI ALAN. Eski tek alan
+    # (`convention_selected_out_of_sample`) SECIMI anlatiyordu ama
+    # basildigi yerde 1. sartin SAYISI hakkinda bir sey iddia ediyor gibi
+    # okunuyordu. Ornek-disi SECILMIS olmak, uzerinde durdugu sayiyi
+    # ornek-disi YAPMAZ.
+    convention_selection: str      # konvansiyon NASIL secildi
+    brier_scope: str               # 1. sartin Brier'i HANGI kume uzerinde
+    # Secim penceresinden SONRAKI gozlemlerde, gercekten ornek-disi
+    # Brier. KAPI SARTINA GIRMEZ - yalnizca yaninda durur.
+    out_of_sample_n: int
+    out_of_sample_model_brier: float | None
+    out_of_sample_market_brier: float | None
     per_convention: Mapping[str, tuple[float | None, float | None]]
     per_convention_n: Mapping[str, int]
     conventions_differ_on: int
@@ -715,9 +726,21 @@ class ProofGateReport:
         lines += [
             f"Brier model     : {model}  (n={self.sample_size})",
             f"Brier piyasa    : {market}  (n={self.sample_size})",
-            f"konvansiyon     : {self.convention} (hl={self.vol_halflife_s:g}s)"
-            + ("" if self.convention_selected_out_of_sample
-               else "  [ORNEK ICI - walk-forward secemedi]"),
+            f"konvansiyon     : {self.convention} (hl={self.vol_halflife_s:g}s)",
+            # SECIM ile OLCUM AYRI SATIRLARDA. Tek satirda
+            # "[ORNEK ICI]" damgasi yalnizca walk-forward hic
+            # secemediginde basiliyordu; yani secim ornek-disi
+            # yapildiginda rapor sessizce "bu sayi da ornek-disi" gibi
+            # okunuyordu.
+            f"    secim        : {self.convention_selection}",
+            f"    Brier kapsami: {self.brier_scope}",
+            "    ornek disi Brier: "
+            + ("olculemedi (secim penceresi yok)"
+               if self.out_of_sample_model_brier is None
+               else f"model={self.out_of_sample_model_brier:.5f} piyasa="
+                    + ("yok" if self.out_of_sample_market_brier is None
+                       else f"{self.out_of_sample_market_brier:.5f}"))
+            + f"  (n={self.out_of_sample_n})  [kapi sartina GIRMEZ]",
             f"konvansiyonlarin GERCEKTEN ayristigi market: "
             f"{self.conventions_differ_on}",
             # PIYASA KOTASYONU NEREDEN GELDI. Brier'in piyasa tarafi uc
@@ -1114,12 +1137,22 @@ def run_proof_gate(
         data = load_research_data(archive, rc)
     wf = walk_forward_from_data(data, rc)
     selected = wf.selected
-    out_of_sample = selected is not None
     if selected is None:
         # Walk-forward aday SECEMEDI (dilim kurulamadi). Izgaranin ilk
         # adayiyla olculur ve bu ACIKCA raporlanir: ornek ici bir secim,
         # ornek disi bir secim gibi gorunmemeli.
         selected = rc.candidates()[0]
+        selection_text = (
+            "ORNEK ICI - walk-forward hicbir dilim kuramadi, izgaranin "
+            "ILK adayi kullanildi")
+        selection_end = None
+    else:
+        last = wf.folds[-1]
+        selection_text = (
+            f"walk-forward son diliminin EGITIM penceresi "
+            f"(dilim {last.index}, n={last.train_size}, "
+            f"son gozlem {last.train_end.isoformat()})")
+        selection_end = last.train_end
 
     by_convention = {
         conv.value: observations_for(
@@ -1132,6 +1165,22 @@ def run_proof_gate(
 
     model_brier = obs_set.model_brier()
     market_brier = obs_set.market_brier()
+
+    # GERCEKTEN ORNEK DISI BRIER. 1. sartin sayisi TUM gozlemler
+    # uzerinde hesaplaniyor - yani secimde kullanilan pencere DAHIL.
+    # Etiket bunu soylemek zorunda; ustelik secim penceresinden
+    # SONRAKI gozlemler ayri ayri puanlanabiliyor ve o sayi, kapi
+    # sartini degistirmeden YANINDA durabiliyor.
+    oos = ([o for o in observations if o.decided_at > selection_end]
+           if selection_end is not None else [])
+    oos_model = (brier_score([o.model_prob for o in oos],
+                             [o.outcome for o in oos]) if oos else None)
+    oos_market = (brier_score([o.market_prob for o in oos],
+                              [o.outcome for o in oos]) if oos else None)
+    brier_scope = (
+        "TUM gozlemler - secim penceresi DAHIL, yani 1. sartin sayisi "
+        "ORNEK ICIDIR" if selection_end is not None else
+        "TUM gozlemler - secim zaten ornek ici yapildi")
     curve = (reliability_curve([o.model_prob for o in observations],
                                [o.outcome for o in observations], bins=10)
              if observations else ())
@@ -1294,7 +1343,11 @@ def run_proof_gate(
         market_brier=market_brier,
         convention=selected.convention.value,
         vol_halflife_s=selected.vol_halflife_s,
-        convention_selected_out_of_sample=out_of_sample,
+        convention_selection=selection_text,
+        brier_scope=brier_scope,
+        out_of_sample_n=len(oos),
+        out_of_sample_model_brier=oos_model,
+        out_of_sample_market_brier=oos_market,
         per_convention=MappingProxyType({
             name: (s.model_brier(), s.market_brier())
             for name, s in by_convention.items()
