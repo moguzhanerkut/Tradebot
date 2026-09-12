@@ -1,9 +1,14 @@
 # tests/store/test_writer.py
+import ast
 import logging
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import polybot.store.schema as schema
 import polybot.store.writer as writer
 from polybot.core.types import Market, PriceTick, BookSnapshot, BookLevel
+from polybot.store.schema import MARKET_COLUMNS, SCHEMA
 from polybot.store.writer import Archive
 
 
@@ -472,3 +477,88 @@ def test_close_releases_the_file_lock_even_when_flush_explodes(tmp_path):
     except Exception:
         return
     raise AssertionError("flush patlayinca da baglanti kapatilmali")
+
+
+# ---------------------------------------- TAM SATIRIN TEK KAYNAGI OLMASI
+
+def _string_literals(path):
+    """Bir Python dosyasindaki TUM dize sabitleri (docstring'ler dahil)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+
+
+def test_the_market_column_list_matches_the_DDL():
+    """`MARKET_COLUMNS` ile `CREATE TABLE markets` AYNI SIRADA olmali.
+
+    `write_market` sutun adlarini bu listeden yaziyor; liste DDL'den
+    ayrisirsa yazim baska bir sutuna duser ve arsiv, okuyanin
+    goremeyecegi bicimde bozulur. Iki yer elle senkron tutulamaz - bag
+    burada zorlaniyor.
+    """
+    ddl = next(t for t in SCHEMA if "CREATE TABLE IF NOT EXISTS markets" in t)
+    body = ddl.split("(", 1)[1]
+    names = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("--") or line.startswith(")"):
+            continue
+        names.append(line.split()[0].rstrip(","))
+    assert tuple(names) == MARKET_COLUMNS, (names, MARKET_COLUMNS)
+
+
+def test_no_module_hand_writes_the_markets_column_list():
+    """`markets` tam satirini ELLE yazan ikinci bir SQL olamaz.
+
+    OLCULEN KUSUR: dort ayri yer (`api/server.py`, `research/calibration.py`,
+    `research/coverage_audit.py`, `shadow/engine.py`) sutun listesini elle
+    yaziyor ve satiri KONUMLA (`row[7]`, `row[8]`, ...) aciyordu. Biri
+    duzeltilince siralar AYRISTI: duzeltilmis uc `twap_lookback_s`i
+    token'lardan ONCE, otekiler SONRA sayiyordu - yani "duzeltilmis"
+    sirayi kopyalayan biri otekini bozardi. Kayma zaten tam boyle
+    olmustu.
+
+    Bu test, o dort kopyadan BESINCISININ dogmasini engelliyor: bir dize
+    sabiti `markets`ten okuyor/yaziyorsa ve sutun adlarindan BES ya da
+    fazlasini kendi icinde sayiyorsa, tam satiri elle yaziyor demektir.
+
+    ESIK OLCULDU, secilmedi: tam satir ONBIR ad sayar; kod tabanindaki
+    en "kalabalik" mesru sorgu `resolve.py`nin JOIN'i ve UC ad sayiyor
+    (`market_id`, `slug`, `range_end` - ama yalnizca `m.slug` OKUYOR).
+    Bes, ikisinin arasinda ve ikisine de uzak.
+
+    KOR NOKTASI YAZILI: dort ya da daha az ad sayan elle yazilmis bir
+    SELECT bu testten GECER. Oyle bir sorgu `Market` KURAMAZ (on bir
+    alan gerekiyor), yani bu dosyanin kusur sinifini uretemez - ama
+    baska bir kusur uretebilir ve bu test onu GORMEZ.
+    """
+    root = Path(__file__).resolve().parents[2] / "polybot"
+    schema_file = Path(schema.__file__).resolve()
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        if path.resolve() == schema_file:
+            continue
+        for text in _string_literals(path):
+            if "markets" not in text:
+                continue
+            named = [c for c in MARKET_COLUMNS
+                     if re.search(rf"\b{c}\b", text)]
+            if len(named) >= 5:
+                offenders.append((str(path.relative_to(root)), named))
+    assert not offenders, (
+        f"`markets` tam satirini elle yazan SQL: {offenders}. "
+        f"`store.schema.MARKET_SELECT` kullanin ve satiri "
+        f"`market_from_row` ile ADLARLA cozun.")
+
+
+def test_the_published_market_fields_are_a_subset_of_the_row():
+    """`/api/markets`in yayinladigi alanlar tam satirin ALT KUMESI.
+
+    Yayinlanan liste kendi SIRASINI koruyor (o sira JSON anahtar sirasi
+    ve yanit sozlesmesinin parcasi), ama ADLARI tam satirdan gelmek
+    ZORUNDA: listeye tabloda olmayan bir ad girerse SELECT calisma
+    aninda patlar ve bunu ancak o uca giden bir istek gosterir."""
+    from polybot.api.server import _MARKET_COLS
+
+    extra = set(_MARKET_COLS) - set(MARKET_COLUMNS)
+    assert not extra, f"`markets` tablosunda olmayan yayinlanan alan: {extra}"

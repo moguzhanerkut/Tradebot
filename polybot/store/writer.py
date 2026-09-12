@@ -9,7 +9,7 @@ import duckdb
 import pyarrow as pa
 
 from polybot.core.types import BookSnapshot, Market, PriceTick, Resolution
-from polybot.store.schema import SCHEMA
+from polybot.store.schema import MARKET_COLUMNS, SCHEMA
 
 log = logging.getLogger(__name__)
 
@@ -151,12 +151,15 @@ class Archive:
     def write_market(self, m: Market) -> None:
         """Marketi kaydeder. Ayni slug tekrar gelirse yok sayilir."""
         with self._lock:
+            # SUTUNLAR ADIYLA YAZILIR. Konumsal `VALUES (?,?,...)` sutun
+            # sirasina koru korune guveniyordu: DDL'de bir sutunun yeri
+            # degistiginde yazim sessizce BASKA bir sutuna duser ve arsiv,
+            # okuyanin goremeyecegi bicimde bozulurdu.
             self._con.execute(
-                "INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT (slug) DO NOTHING",
-                [m.market_id, m.slug, m.asset, m.horizon_s, m.range_start,
-                 m.range_end, m.twap_window_s, m.token_up, m.token_down,
-                 m.twap_lookback_s, m.resolution_source],
+                f"INSERT INTO markets ({', '.join(MARKET_COLUMNS)}) "
+                f"VALUES ({', '.join('?' * len(MARKET_COLUMNS))}) "
+                f"ON CONFLICT (slug) DO NOTHING",
+                [getattr(m, c) for c in MARKET_COLUMNS],
             )
 
     def write_resolution(self, r: Resolution) -> ResolutionWrite:

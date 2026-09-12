@@ -84,6 +84,7 @@ from polybot.research.calibration import (
     observations_for,
     ticks_between,
 )
+from polybot.store.schema import MARKET_SELECT, market_from_row
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -868,22 +869,13 @@ def _reason_for(
 
 
 def _full_market(archive: Archive, market_id: str):
-    from polybot.core.types import Market
-
+    # SUTUN LISTESI TEK KAYNAKTAN ve satir ADLARLA cozuluyor: elle
+    # yazilmis dort kopya siralari AYRISMISTI (bkz. `MARKET_COLUMNS`).
     rows = archive.query_params(
-        "SELECT market_id, slug, asset, horizon_s, range_start, range_end, "
-        "twap_window_s, token_up, token_down, twap_lookback_s, "
-        "resolution_source FROM markets WHERE market_id = ?",
-        [market_id])
+        f"{MARKET_SELECT} WHERE market_id = ?", [market_id])
     if not rows:
         return None
-    row = rows[0]
-    return Market(
-        market_id=row[0], slug=row[1], asset=row[2], horizon_s=row[3],
-        range_start=row[4], range_end=row[5], twap_window_s=row[6],
-        token_up=row[7], token_down=row[8], twap_lookback_s=row[9],
-        resolution_source=row[10] or "",
-    )
+    return market_from_row(rows[0])
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -149,6 +149,7 @@ from polybot.shadow.fees import (
     rebate_rate_for,
     taker_fee,
 )
+from polybot.store.schema import MARKET_SELECT, market_from_row
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -343,11 +344,9 @@ class _Level:
         return None
 
 
-_MARKET_SQL = (
-    "SELECT market_id, slug, asset, horizon_s, range_start, range_end, "
-    "twap_window_s, token_up, token_down, twap_lookback_s, resolution_source "
-    "FROM markets WHERE market_id = ?"
-)
+# SUTUN LISTESI TEK KAYNAKTAN (`store.schema.MARKET_SELECT`). Elle
+# yazilmis dort kopya siralari AYRISMISTI; bkz. `MARKET_COLUMNS` yorumu.
+_MARKET_SQL = f"{MARKET_SELECT} WHERE market_id = ?"
 
 _BOOK_AT_SQL = (
     "SELECT ts, side, price, size FROM books "
@@ -517,13 +516,8 @@ class ShadowEngine:
             raise _SkipMarket(
                 SkipReason.AMBIGUOUS_MARKET,
                 f"{len(rows)} satir: {sorted(r[1] for r in rows)}")
-        row = rows[0]
-        return Market(
-            market_id=row[0], slug=row[1], asset=row[2], horizon_s=row[3],
-            range_start=row[4], range_end=row[5], twap_window_s=row[6],
-            token_up=row[7], token_down=row[8], twap_lookback_s=row[9],
-            resolution_source=row[10] or "",
-        )
+        # SATIR ADLARLA COZULUR, konumla DEGIL.
+        return market_from_row(rows[0])
 
     def _load_outcome(self, market: Market) -> str:
         """`resolutions.outcome`. Yoksa ya da taninmiyorsa market ATLANIR.

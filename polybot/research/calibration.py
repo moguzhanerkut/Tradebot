@@ -28,6 +28,7 @@ from polybot.feed.rtds import symbols_for
 from polybot.pricing.conventions import StrikeConvention
 from polybot.pricing.fair_value import FairValueInputs, fair_value_from_inputs
 from polybot.pricing.vol import EwmaVolModel
+from polybot.store.schema import MARKET_SELECT, market_from_row
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -496,11 +497,9 @@ def _count(counter: dict[str, int], reason: str) -> None:
     counter[reason] = counter.get(reason, 0) + 1
 
 
-_MARKETS_SQL = (
-    "SELECT market_id, slug, asset, horizon_s, range_start, range_end, "
-    "twap_window_s, token_up, token_down, twap_lookback_s, resolution_source "
-    "FROM markets ORDER BY range_end, slug"
-)
+# SUTUN LISTESI TEK KAYNAKTAN (`store.schema.MARKET_SELECT`). Elle
+# yazilmis dort kopya siralari AYRISMISTI; bkz. `MARKET_COLUMNS` yorumu.
+_MARKETS_SQL = f"{MARKET_SELECT} ORDER BY range_end, slug"
 
 
 def quote_from_snapshot(
@@ -672,12 +671,8 @@ def load_research_data(
     decisions: dict[str, datetime] = {}
     markets_seen = 0
     for row in rows:
-        market = Market(
-            market_id=row[0], slug=row[1], asset=row[2], horizon_s=row[3],
-            range_start=row[4], range_end=row[5], twap_window_s=row[6],
-            token_up=row[7], token_down=row[8], twap_lookback_s=row[9],
-            resolution_source=row[10] or "",
-        )
+        # SATIR ADLARLA COZULUR, konumla DEGIL.
+        market = market_from_row(row)
         if market.horizon_s != config.horizon_s:
             _count(filtered, FilterReason.WRONG_HORIZON)
             continue

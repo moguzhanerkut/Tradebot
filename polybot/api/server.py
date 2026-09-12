@@ -23,7 +23,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from polybot.api.readonly import ArchiveUnavailable, ReadOnlyArchive
 from polybot.core.clock import utc_now
 from polybot.core.config import load_config
-from polybot.core.types import Market
 from polybot.pricing.conventions import StrikeConvention
 from polybot.pricing.fair_value import (
     DEFAULT_MAX_OBSERVED_GAP_RATIO,
@@ -43,6 +42,11 @@ from polybot.research.calibration import (
     reliability_curve,
 )
 from polybot.research.proof_gate import REQUIRED_MARKETS
+from polybot.store.schema import (
+    MARKET_SELECT,
+    market_from_row as _market_from_row,
+    market_row as _market_row,
+)
 
 log = logging.getLogger(__name__)
 
@@ -73,9 +77,6 @@ _MARKET_COLS = ["market_id", "slug", "asset", "horizon_s", "range_start",
                 "token_up", "token_down"]
 _TRADE_COLS = ["ts", "token_id", "price", "size", "side", "fee_rate_bps"]
 
-# `Market` kurmak icin gereken AMA disari verilmeyen sutunlar.
-_MARKET_EXTRA_COLS = ["resolution_source"]
-
 # `markets` tablosunun TAM satiri. SELECT LISTESI SUTUN ADI LISTESINDEN
 # URETILIR, elle yazilmaz.
 #
@@ -99,15 +100,16 @@ _MARKET_EXTRA_COLS = ["resolution_source"]
 # `FairValue.jsx`te GERCEKTEN OKUNUYOR ve kural
 # `tests/api/test_fairvalue.py`te bir testle kuruldu.
 #
-# ELLE SENKRON TUTMAK COZUM DEGIL: ayni kusuru davet eder. Tek kaynak
-# `_MARKET_ROW_COLS`tur; SQL ondan turer ve satir ADLARIYLA cozulur
-# (`_market_row`), yani sira DEGISSE BILE iki uc ayni alani ayni ada
-# baglar.
-_MARKET_ROW_COLS = [*_MARKET_COLS, *_MARKET_EXTRA_COLS]
-_MARKET_ROW_SQL = (
-    f"SELECT {', '.join(_MARKET_ROW_COLS)} "
-    "FROM markets WHERE market_id = ?"
-)
+# ELLE SENKRON TUTMAK COZUM DEGIL: ayni kusuru davet eder. Tam satirin
+# TEK KAYNAGI `store.schema.MARKET_COLUMNS`tir - dort ayri yerde elle
+# yazilan liste bu dosyada bir kez duzeltilmisti ve o zaman bu ucun
+# sirasi otekilerden AYRILMISTI; "duzeltilmis" sirayi kopyalayan biri
+# otekini bozardi. Simdi dordu de ayni kaynaktan turuyor.
+#
+# `_MARKET_COLS` (YAYINLANAN alt kume) kendi sirasini koruyor: o sira
+# JSON anahtar sirasidir ve yanit sozlesmesinin parcasi. Alt kume olma
+# bagini bir test zorluyor.
+_MARKET_ROW_SQL = f"{MARKET_SELECT} WHERE market_id = ?"
 
 # `fair_value._skip`in log satirinin ON EKI. Bagimlilik uzak ve bilerek
 # test ediliyor (bkz. tests/api/test_fairvalue.py): bicim degisirse sebep
@@ -221,35 +223,6 @@ class _ReasonCapture(logging.Filter):
     def take(self) -> str | None:
         reason, self.reason = self.reason, None
         return reason
-
-
-def _market_row(row) -> dict:
-    """`_MARKET_ROW_SQL` satirini ADLARLA cozer.
-
-    Konum yerine ad: sutun sirasi degistiginde sessizce baska bir alani
-    okumak yerine, tek kaynak olan `_MARKET_ROW_COLS` her iki ucu de
-    ayni ada baglar.
-    """
-    if len(row) != len(_MARKET_ROW_COLS):
-        # Sessiz kalmaz: kisa bir satir `zip` ile sessizce KIRPILIR ve
-        # eksik alan "yok" degil "hic sorulmamis" gibi gorunurdu.
-        raise ValueError(
-            f"markets satiri {len(_MARKET_ROW_COLS)} sutun bekliyordu, "
-            f"{len(row)} geldi")
-    return dict(zip(_MARKET_ROW_COLS, row))
-
-
-def _market_from_row(row) -> Market:
-    values = _market_row(row)
-    return Market(
-        market_id=values["market_id"], slug=values["slug"],
-        asset=values["asset"], horizon_s=values["horizon_s"],
-        range_start=values["range_start"], range_end=values["range_end"],
-        twap_window_s=values["twap_window_s"],
-        token_up=values["token_up"], token_down=values["token_down"],
-        twap_lookback_s=values["twap_lookback_s"],
-        resolution_source=values["resolution_source"] or "",
-    )
 
 
 def _grid(start: datetime, end: datetime, points: int) -> list[datetime]:

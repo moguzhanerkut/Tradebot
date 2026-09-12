@@ -118,3 +118,69 @@ SCHEMA = [
     )
     """,
 ]
+
+
+# `markets` TABLOSUNUN TAM SATIRI - TEK KAYNAK.
+#
+# OLCULEN KUSUR: dort ayri yer (`api/server.py`, `research/calibration.py`,
+# `research/coverage_audit.py`, `shadow/engine.py`) sutun listesini ELLE
+# yaziyor ve satiri KONUMLA (`row[7]`, `row[8]`, ...) acıyordu. Biri
+# duzeltildiginde siralari AYRISTI: duzeltilmis uc `twap_lookback_s`i
+# token'lardan ONCE sayiyordu, otekiler SONRA. "Duzeltilmis" sirayi
+# kopyalayan biri otekini bozardi - ve kayma zaten tam boyle olmustu:
+# `/api/fairvalue`nun market blogunda `twap_lookback_s` bir token id'si
+# tasidi.
+#
+# ELLE SENKRON COZUM DEGIL. SELECT buradan turer ve satir ADLARLA
+# cozulur; bir sutun eklendiginde ya da yeri degistiginde dort ucun
+# dordu de ayni anda dogru kalir.
+#
+# SIRA `CREATE TABLE markets` ILE AYNI OLMAK ZORUNDA: `write_market`
+# sutun adlarini bu listeden yaziyor, yani liste DDL'den ayrisirsa yazim
+# baska bir sutuna duser. Bag bir testle zorlaniyor
+# (`test_the_market_column_list_matches_the_DDL`).
+MARKET_COLUMNS = (
+    "market_id", "slug", "asset", "horizon_s", "range_start", "range_end",
+    "twap_window_s", "token_up", "token_down", "twap_lookback_s",
+    "resolution_source",
+)
+
+# Tam satiri getiren SELECT'in GOVDESI. Cagiran kendi `WHERE` / `ORDER BY`
+# kismini ekler; sutun listesi ASLA elle yazilmaz.
+MARKET_SELECT = f"SELECT {', '.join(MARKET_COLUMNS)} FROM markets"
+
+
+def market_row(row) -> dict:
+    """`MARKET_SELECT` satirini ADLARLA cozer.
+
+    Konum yerine ad: sutun sirasi degistiginde sessizce baska bir alani
+    okumak yerine iki uc da ayni ada baglanir.
+    """
+    if len(row) != len(MARKET_COLUMNS):
+        # SESSIZ KALMAZ: kisa bir satiri `zip` sessizce KIRPAR ve eksik
+        # alan "yok" degil "hic sorulmamis" gibi gorunurdu.
+        raise ValueError(
+            f"markets satiri {len(MARKET_COLUMNS)} sutun bekliyordu, "
+            f"{len(row)} geldi")
+    return dict(zip(MARKET_COLUMNS, row))
+
+
+def market_from_row(row):
+    """`MARKET_SELECT` satirindan `Market`.
+
+    `resolution_source` NULL ise bos dize: `Market` alani `str` ve
+    `None` tasimasi, "kaynak yok" ile "kaynak bilinmiyor"u ayni sekle
+    sokardi.
+    """
+    from polybot.core.types import Market
+
+    values = market_row(row)
+    return Market(
+        market_id=values["market_id"], slug=values["slug"],
+        asset=values["asset"], horizon_s=values["horizon_s"],
+        range_start=values["range_start"], range_end=values["range_end"],
+        twap_window_s=values["twap_window_s"],
+        token_up=values["token_up"], token_down=values["token_down"],
+        twap_lookback_s=values["twap_lookback_s"],
+        resolution_source=values["resolution_source"] or "",
+    )
