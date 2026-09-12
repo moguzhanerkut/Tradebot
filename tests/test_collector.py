@@ -624,6 +624,7 @@ async def test_run_starts_discovery_price_and_book_layers(monkeypatch, tmp_path)
     async def fake_rtds(config, symbols, on_tick, *args, **kwargs):
         seen["symbols"] = list(symbols)
         seen["on_tick"] = on_tick
+        seen["on_restart"] = kwargs.get("on_restart")
         rtds_started.set()
         await asyncio.Event().wait()
 
@@ -650,6 +651,9 @@ async def test_run_starts_discovery_price_and_book_layers(monkeypatch, tmp_path)
     assert seen["on_message"] == c.handle_book_message
     assert seen["symbols"] == config.assets
     assert seen["on_tick"] == c.handle_price
+    # Yeniden baglanma sayaci BAGLI OLMALI: baglanmazsa `rtds_restarts_*`
+    # sonsuza kadar 0 kalir ve sayacin var olmasi hicbir sey soylemez.
+    assert seen["on_restart"] == c.handle_rtds_restart
     archive.close()
 
 
@@ -1458,4 +1462,36 @@ def test_a_single_silent_symbol_is_visible_while_others_flow(tmp_path):
     assert st["price_symbols_silent"] == 1
     # En son KONUSAN sembolun yasi; toplam sayac hala taze.
     assert st["price_silent_s"] < collector.PRICE_SILENCE_S
+    archive.close()
+
+
+# ------------------- RTDS yeniden baglanmalari SAYILIR (sessizlik ayri)
+
+def test_feed_status_counts_rtds_silence_restarts_apart_from_errors(tmp_path):
+    """Watchdog'un hafiflettigi ariza panoda GORUNMELI.
+
+    Senaryo: sunucu akisi her 61 saniyede bir kesiyor. Watchdog her
+    seferinde yeniden baglaniyor, yani `price_silent_s` asla ~60
+    saniyeyi asmiyor, `price_symbols_silent` 0 kaliyor ve butun yuzeyler
+    "akiyor" diyor - arsiv tick'lerin buyuk kismini kaybederken. Bu
+    sayac, o arizanin TEK insan-okunur belirtisi.
+
+    Sessizlik ile baglanti hatasi AYRI sayilir: ilki "soket acik, yayin
+    kesildi", ikincisi "ag/sunucu dustu" ve ikisi ayni sayiya
+    indirgenirse pano hangisini gordugunu soyleyemez.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    assert c.feed_status()["rtds_restarts_silence"] == 0
+    assert c.feed_status()["rtds_restarts_error"] == 0
+
+    c.handle_rtds_restart(collector.rtds.RESTART_SILENCE)
+    c.handle_rtds_restart(collector.rtds.RESTART_SILENCE)
+    c.handle_rtds_restart(collector.rtds.RESTART_ERROR)
+
+    st = c.feed_status()
+    assert st["rtds_restarts_silence"] == 2
+    assert st["rtds_restarts_error"] == 1
+    # CLOB sayaci ayri kalmali: ucuncu bir besleme ikisine karismaz.
+    assert st["clob_restarts"] == 0
     archive.close()

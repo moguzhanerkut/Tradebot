@@ -8,7 +8,7 @@ import PriceChart from "./components/PriceChart";
 import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
-import { headerStatus } from "./lib/feed";
+import { headerStatus, rtdsRestartCell } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
 
@@ -28,6 +28,10 @@ function FeedStrip({ collector }) {
   const deadShard = collector.shards_silent > 0;
   const quiet = collector.tokens_silent > 0;
   const dropped = collector.dropped_total > 0;
+  // Spot akisinin KESINTILERI. Sessizlik yeniden baglanmalari baska hicbir
+  // hucrede gorunmez: watchdog her kesintide yeniden bagladigi icin
+  // `price_silent_s` esigi asmaz ve yandaki hucre "akiyor" demeye devam eder.
+  const rtds = rtdsRestartCell(collector);
   // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi" degil.
   const mute = collector.price_symbols_silent > 0;
   return (
@@ -72,6 +76,11 @@ function FeedStrip({ collector }) {
       <span className="text-dim">
         CLOB yeniden bağlanma{" "}
         <span className="num text-ink">{count(collector.clob_restarts)}</span>
+      </span>
+      <span className={rtds.warn ? "text-warn" : "text-dim"}>
+        Spot yeniden bağlanma{" "}
+        <span className="num text-ink">{rtds.text}</span>
+        {rtds.warn ? " · o süre arşive yazılmadı" : ""}
       </span>
     </div>
   );

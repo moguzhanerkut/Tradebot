@@ -181,6 +181,12 @@ class Collector:
         # Sink basina ardisik basarisiz arsiv yazimi sayisi (C4).
         self.sink_failures: dict[str, int] = {}
         self.clob_restarts = 0
+        # RTDS yeniden baglanmalari SEBEBE GORE ayri sayilir. Sessizlik
+        # yeniden baglanmasi ("soket acik, yayin kesildi") ile baglanti
+        # hatasi ("ag dustu") iki farkli ariza; tek sayaca toplansalardi
+        # panonun gordugu sayi iki soruya birden cevap verirdi.
+        self.rtds_restarts: dict[str, int] = {
+            rtds.RESTART_SILENCE: 0, rtds.RESTART_ERROR: 0}
         # Abone olunmayan bir token'dan gelen `last_trade_price` sayisi.
         # Olcumde sifir; sifir kalmazsa varsayim degismis demektir.
         self.foreign_trades = 0
@@ -379,6 +385,28 @@ class Collector:
         self._price_seen[tick.symbol] = time.monotonic()
         self._write("price", self.archive.write_price, tick)
 
+    def handle_rtds_restart(self, reason: str) -> None:
+        """RTDS'in yeniden baglandigini SEBEBIYLE sayar.
+
+        Bu sayac olmadan watchdog, hafiflettigi arizanin tek insan-okunur
+        belirtisini de siliyordu: sunucu her 61 saniyede bir yayini kesse
+        `price_silent_s` asla ~60 saniyeyi asmaz (her seferinde yeniden
+        baglanildigi icin), `price_symbols_silent` 0 kalir, baslik
+        "arsivliyor" der - ve arsiv tick'lerin buyuk kismini kaybeder.
+        """
+        if reason not in self.rtds_restarts:
+            # Bilinmeyen sebep SESSIZCE bir kovaya atilmaz: yeni bir
+            # yeniden baglanma sebebi eklenip burasi guncellenmezse sayilar
+            # dogru gorunurken bir ariza sinifi gorunmez olurdu.
+            log.error("RTDS yeniden baglanma sebebi taninmadi: %r", reason)
+            self.rtds_restarts[reason] = 0
+        self.rtds_restarts[reason] += 1
+        if reason == rtds.RESTART_SILENCE:
+            log.warning(
+                "RTDS sessizlikten yeniden baglandi (%d. kez): bu sure "
+                "boyunca arsive tick YAZILMADI.",
+                self.rtds_restarts[reason])
+
     # --- spot beslemesinin canliligi --------------------------------------
 
     def _silent_price_symbols(self, threshold_s: float) -> list[str]:
@@ -555,6 +583,16 @@ class Collector:
             "price_silence_threshold_s": PRICE_SILENCE_S,
             "clob_streaming": self._clob_started_at is not None,
             "clob_restarts": self.clob_restarts,
+            # SPOT AKISININ KESINTILERI. `price_silent_s` bunlari
+            # GOSTEREMEZ: watchdog her kesintide yeniden bagladigi icin
+            # olculen sessizlik hicbir zaman esigi asmaz.
+            "rtds_restarts_silence": self.rtds_restarts.get(
+                rtds.RESTART_SILENCE, 0),
+            "rtds_restarts_error": self.rtds_restarts.get(
+                rtds.RESTART_ERROR, 0),
+            # Her sessizlik-yeniden-baglanmasi EN AZ bu kadar sessizlik
+            # demek; panonun kaybi sure cinsinden yazabilmesi icin burada.
+            "rtds_silence_threshold_s": rtds.SILENCE_TIMEOUT_S,
             "dropped_rows": dict(dropped),
             "dropped_total": sum(dropped.values()),
             "sink_failures": dict(self.sink_failures),
@@ -802,7 +840,8 @@ class Collector:
             ("defter ornekleme", self._sample_books_loop()),
             ("CLOB supervizoru", self._clob_supervisor()),
             ("RTDS akisi",
-             rtds.stream(self.config, self.config.assets, self.handle_price)),
+             rtds.stream(self.config, self.config.assets, self.handle_price,
+                         on_restart=self.handle_rtds_restart)),
         )
 
 

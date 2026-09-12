@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BOOK_STALE_S, PRICE_STALE_S, headerStatus } from "./feed.js";
+import { BOOK_STALE_S, PRICE_STALE_S, headerStatus, rtdsRestartCell } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
 const NOW = Date.parse("2026-09-12T12:00:00Z");
@@ -121,4 +121,34 @@ test("hicbiri yoksa en son biten market secilir", () => {
 
 test("bos listede secim YOKTUR - bos bir nesne uydurulmaz", () => {
   assert.equal(pickDefault([], NOW), null);
+});
+
+
+// --- RTDS yeniden baglanmalari: watchdog'un hafiflettigi ariza gorunur mu
+
+test("sessizlik kaynakli yeniden baglanma, baglanti hatasindan AYRI okunur", () => {
+  // Iki ayri ariza: "soket acik ama yayin kesildi" ile "ag/sunucu dustu".
+  // Tek sayiya indirgenselerdi pano hangisini gordugunu soyleyemezdi.
+  const cell = rtdsRestartCell({ rtds_restarts_silence: 3, rtds_restarts_error: 1 });
+  assert.match(cell.text, /3/);
+  assert.match(cell.text, /1/);
+  assert.equal(cell.warn, true);
+});
+
+test("hic yeniden baglanma yoksa hucre sakin", () => {
+  const cell = rtdsRestartCell({ rtds_restarts_silence: 0, rtds_restarts_error: 0 });
+  assert.equal(cell.warn, false);
+});
+
+test("her 61 saniyede kesilen akis, yesil basligin arkasina saklanamaz", () => {
+  // Bulgunun tam sekli: watchdog her seferinde yeniden bagladigi icin
+  // `price_silent_s` ~60 saniyeyi asmaz, `price_symbols_silent` 0 kalir
+  // ve butun sessizlik olculeri TAZE gorunur - arsiv tick kaybederken.
+  const health = {
+    ...healthy,
+    collector: { ...healthy.collector, rtds_restarts_silence: 7, rtds_restarts_error: 0 },
+  };
+  const st = headerStatus(health, true, NOW);
+  assert.notEqual(st.text, "arşivliyor");
+  assert.match(st.detail, /7/);
 });

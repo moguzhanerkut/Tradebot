@@ -50,6 +50,29 @@ export function feedAges(health, nowMs) {
 }
 
 /**
+ * RTDS yeniden baglanmalarinin panoya cikan hali: `{text, warn}`.
+ *
+ * IKI SAYI, TEK HUCRE AMA TEK SAYI DEGIL. Sessizlik yeniden baglanmasi
+ * ("soket acik kaldi, sunucu yayini kesti") ile baglanti hatasi ("ag ya da
+ * sunucu dustu") ayri arizalar ve ayri yazilirlar. Sessizlik olani
+ * BASKA HICBIR YERDE gorunmuyor: watchdog her kesintide yeniden
+ * bagladigi icin `price_silent_s` esigi hic asmaz, `price_symbols_silent`
+ * 0 kalir ve arsiv tick kaybederken her yuzey "akiyor" der.
+ */
+export function rtdsRestartCell(collector) {
+  const silence = collector?.rtds_restarts_silence ?? 0;
+  const error = collector?.rtds_restarts_error ?? 0;
+  return {
+    silence,
+    error,
+    text: `${silence} sessizlik · ${error} hata`,
+    // Sessizlik SAYILDIGI anda anlatilir; baglanti hatasi olagan bir ag
+    // olayidir ve kendi basina uyari degildir.
+    warn: silence > 0,
+  };
+}
+
+/**
  * Basligin tek satirlik durumu: `{text, dot, detail}`.
  *
  * SIRALAMA BIR POLITIKADIR: once baglanti, sonra arsivin okunabilirligi,
@@ -120,6 +143,22 @@ export function headerStatus(health, connected, nowMs) {
     };
   }
 
+  // BESLEME SESSIZLIGININ IKINCI SEKLI: watchdog tarafindan HAFIFLETILMIS
+  // sessizlik. Yukaridaki iki kontrol de bunu goremez, cunku her kesintide
+  // yeniden bağlanılıyor ve ölçülen sessizlik eşiği hiç aşmıyor. Sayaç
+  // sıfırdan büyükse akış KESİLİYOR demektir ve o süre arşive yazılmamıştır.
+  const rtdsSilence = col?.rtds_restarts_silence ?? 0;
+  if (rtdsSilence > 0) {
+    const each = Math.round(col?.rtds_silence_threshold_s ?? 60);
+    return {
+      text: "spot akışı kesiliyor",
+      dot: "bg-warn",
+      detail: `Spot beslemesi sessizlikten ${rtdsSilence} kez yeniden bağlandı`
+        + ` (her kesinti en az ${each} saniye veri kaybı).`
+        + " Soket açık kalıp yayın kesildiğinde tek belirti budur:"
+        + " anlık sessizlik ölçüsü her yeniden bağlanmada sıfırlanır.",
+    };
+  }
   // Düşen satır KALICI kayıptır: arşivde iz bırakmaz, sadece burada görünür.
   if (col?.dropped_total > 0) {
     return {

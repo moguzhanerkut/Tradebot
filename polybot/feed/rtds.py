@@ -64,6 +64,19 @@ _MAX_BACKOFF_S = 30.0
 # (~1 saniye), kacirmanin bedeli saatlerce sessiz arsiv.
 SILENCE_TIMEOUT_S = 60.0
 
+# Yeniden baglanmanin SEBEBI. Iki ayri ariza, iki ayri sayac:
+#   RESTART_SILENCE : soket ACIK kaldi, sunucu yayini kesti. Hicbir hata
+#                     ortaya cikmaz; watchdog baglantiyi kendi kopartir.
+#                     Bu sayac, o arizanin TEK insan-okunur belirtisidir:
+#                     sunucu her 61 saniyede bir yayini kesse `price_silent_s`
+#                     asla 60 saniyeyi asmaz, `price_symbols_silent` 0 kalir,
+#                     butun yuzeyler "akiyor" der ve arsiv tick kaybeder.
+#   RESTART_ERROR   : baglanti gercekten koptu (ag, TLS, sunucu kapandi).
+# Tek sayaca indirgenselerdi pano hangisini gordugunu soyleyemezdi - ve bu
+# proje tam da "iki sey tek sayiya cokuyor" kusurunu kovaliyor.
+RESTART_SILENCE = "silence"
+RESTART_ERROR = "error"
+
 
 def symbols_for(assets) -> list[str]:
     """Varlik kodlarini ("btc") RTDS sembollerine ("btcusdt") cevirir.
@@ -148,12 +161,33 @@ def parse_price_message(raw: str) -> list[PriceTick]:
     return ticks
 
 
-async def stream(config, symbols, on_tick, should_run=lambda: True) -> None:
+def _note_restart(on_restart, reason: str) -> None:
+    """Yeniden baglanmayi sayan geri cagirma - ARIZASI AKISI DURDURMAZ.
+
+    `on_tick` icin gecerli olan gerekcenin aynisi: olcu aracinin patlamasi
+    akisin arizasi degildir ve disaridaki `except`e birakilsaydi bir sayac
+    hatasi "RTDS koptu" diye loglanip geri cekilmeyi tirmandiridi.
+    """
+    if on_restart is None:
+        return
+    try:
+        on_restart(reason)
+    except Exception:
+        log.exception("RTDS yeniden baglanma sayaci hata verdi: %s", reason)
+
+
+async def stream(config, symbols, on_tick, should_run=lambda: True,
+                 on_restart=None) -> None:
     """RTDS'e baglanir ve istenen sembollerin her tick'i icin on_tick cagirir.
 
     Baglanti koptugunda ustel geri cekilmeyle yeniden baglanir. Geri cekilme
     yalnizca gercek bir tick geldiginde sifirlanir: baglanti kurulup veri
     gelmeden dusuyorsa sifirlamak sicak yeniden baglanma dongusu yaratirdi.
+
+    `on_restart(reason)` her yeniden baglanmada SEBEBIYLE cagrilir
+    (`RESTART_SILENCE` / `RESTART_ERROR`). Bu geri cagirma olmadan
+    sessizlik-yeniden-baglanmasi hicbir sayacta gorunmez: watchdog arizayi
+    hafifletirken onun tek belirtisini de siler.
     """
     wanted = set(symbols_for(symbols))
     if not wanted:
@@ -206,11 +240,13 @@ async def stream(config, symbols, on_tick, should_run=lambda: True) -> None:
                 "akis OLU. Baglanti kapatilip %.1fs sonra yeniden "
                 "kurulacak.", SILENCE_TIMEOUT_S, backoff,
             )
+            _note_restart(on_restart, RESTART_SILENCE)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, _MAX_BACKOFF_S)
         except Exception:
             log.warning(
                 "RTDS koptu, %.1fs sonra yeniden denenecek", backoff, exc_info=True
             )
+            _note_restart(on_restart, RESTART_ERROR)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, _MAX_BACKOFF_S)

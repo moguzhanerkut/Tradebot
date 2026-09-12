@@ -345,3 +345,65 @@ async def test_silence_timeout_does_not_fire_while_data_flows(monkeypatch):
     assert len(ticks) == 3
     assert len(connect.urls) == 1
     assert delays == []
+
+
+# --- yeniden baglanmalarin SAYILMASI ------------------------------------
+
+async def test_silence_restart_is_counted_apart_from_a_connection_error(monkeypatch):
+    """Watchdog'un hafiflettigi ariza SAYILMALI - ve kendi adiyla.
+
+    Sessizlik yeniden baglanmasi, kopan bir baglantidan gelen yeniden
+    baglanmadan BASKA bir arizadir: ilki "sunucu soketi acik tutup
+    yayini kesti" (arsiv tick kaybeder, hicbir yerde hata gorunmez),
+    ikincisi "ag/sunucu dustu". Tek sayaca indirilselerdi pano ikisini
+    ayirt edemezdi - ve bu modulun butun mesele ettigi ayrim odur.
+    """
+    delays = []
+    silent = _FakeWS([])
+
+    async def hang():
+        await asyncio.Event().wait()
+    silent.recv = lambda: hang()
+    _install(monkeypatch, _FakeConnect(
+        OSError("reddedildi"), silent, _FakeWS([BTC_MSG])), delays)
+    monkeypatch.setattr(rtds, "SILENCE_TIMEOUT_S", 0.01)
+    ticks = []
+    restarts = []
+
+    await stream(_config(), ["btc"], ticks.append,
+                 should_run=_bounded(lambda: not ticks),
+                 on_restart=restarts.append)
+
+    assert restarts == [rtds.RESTART_ERROR, rtds.RESTART_SILENCE]
+
+
+async def test_a_failing_sink_is_not_counted_as_a_restart(monkeypatch):
+    """`on_tick` patlamasi yeniden baglanma DEGILDIR; sayac da oyle demeli."""
+    ws = _FakeWS([BTC_MSG, XRP_MSG])
+    _install(monkeypatch, _FakeConnect(ws))
+    restarts = []
+
+    def sink(tick):
+        raise RuntimeError("disk dolu")
+
+    await stream(_config(), ["btc", "xrp"], sink,
+                 should_run=_bounded(lambda: bool(ws.messages)),
+                 on_restart=restarts.append)
+
+    assert restarts == []
+
+
+async def test_a_failing_restart_counter_does_not_kill_the_stream(monkeypatch):
+    """Sayac patlarsa akis durmamali: olcu aracinin arizasi akisin arizasi degil."""
+    delays = []
+    _install(monkeypatch, _FakeConnect(
+        OSError("reddedildi"), _FakeWS([BTC_MSG])), delays)
+    ticks = []
+
+    def boom(reason):
+        raise RuntimeError("sayac bozuk")
+
+    await stream(_config(), ["btc"], ticks.append,
+                 should_run=_bounded(lambda: not ticks), on_restart=boom)
+
+    assert [t.symbol for t in ticks] == ["btcusdt"]
