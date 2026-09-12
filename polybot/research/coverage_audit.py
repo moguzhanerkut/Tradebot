@@ -495,16 +495,41 @@ class CoverageAudit:
         return self.by_verdict.get(VERDICT_DRIFT, 0)
 
     def causes_of(self, verdict: str) -> list[tuple[str, int]]:
-        """Bir hukmun ALTINDAKI olculememe sebepleri (cok -> az).
+        """Bir hukmun altindaki OLCULEMEME sebepleri (cok -> az).
+
+        "ARALIK NEDEN OLCULEMEDI" sorusunun ekseni budur:
+        `pencere_acilmamis` (olagan) ile `twap_penceresi_bilinmiyor`
+        (sema isi) ayni `reason`dan gelebilir, yani bu ayrimi `reason`
+        TASIYAMAZ.
 
         Her DIKKAT satiri YALNIZCA kendi sebeplerini adlandirir: ozet
         cumlesi baska bir hukmun sebebini sayarsa, okuyan yanlis isi
         yapar.
         """
+        return self._counts_of(verdict, lambda d: d.unmeasurable)
+
+    def reasons_of(self, verdict: str) -> list[tuple[str, int]]:
+        """Bir hukmun altindaki DUSUS SEBEPLERI (cok -> az).
+
+        SURUKLENME satirinin ekseni budur ve `causes_of` ile AYNI SEY
+        DEGIL - OLCULEN KUSUR: surukleme hukmune dusen her sebep
+        (`audit_ile_kapi_ayristi`, `bilinmeyen_defter`) esleme
+        tablosunda olmadigi icin `window_bounds`tan AYNI
+        `sebep_eslenmemis` adini aliyor, yani `causes_of` o satirda HER
+        ZAMAN `sebep_eslenmemis=N` basardi. Satirin kendi cumlesi "ya
+        ... ya ..." diyor; sayinin hangisi oldugunu SOYLEMESI sart,
+        cunku ikisi ayri INSAN ISIDIR.
+        """
+        return self._counts_of(verdict, lambda d: d.reason)
+
+    def _counts_of(self, verdict: str, key) -> list[tuple[str, int]]:
         counts: dict[str, int] = {}
         for d in self.dropped:
-            if d.verdict == verdict and d.unmeasurable:
-                counts[d.unmeasurable] = counts.get(d.unmeasurable, 0) + 1
+            if d.verdict != verdict:
+                continue
+            name = key(d)
+            if name:
+                counts[name] = counts.get(name, 0) + 1
         return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
     @property
@@ -586,8 +611,12 @@ class CoverageAudit:
                 f"bu marketlerde TUTMUYOR: sebep akisin sessizliginde degil "
                 f"baska yerde.")
         if self.drifted:
-            detail = ", ".join(f"{cause}={count}" for cause, count
-                               in self.causes_of(VERDICT_DRIFT))
+            # SEBEP ADIYLA, olculememe sebebiyle DEGIL: surukleme
+            # hukmune dusen her sebep ayni `sebep_eslenmemis` adini
+            # tasiyor ve o ad, satirin sordugu "HANGI insan isi"
+            # sorusunu cevaplayamiyordu.
+            detail = ", ".join(f"{reason}={count}" for reason, count
+                               in self.reasons_of(VERDICT_DRIFT))
             lines.append(
                 f"DIKKAT - SURUKLENME: {self.drifted} market, esleme "
                 f"tablosunda KARSILIGI OLMAYAN bir sebeple dustu "

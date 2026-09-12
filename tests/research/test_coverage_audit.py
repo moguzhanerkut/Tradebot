@@ -499,6 +499,62 @@ def test_the_summary_names_each_unmeasurable_cause_with_its_own_count():
     assert UNMEASURABLE_UNMAPPED not in calm_line
 
 
+def test_the_drift_line_names_WHICH_human_job_it_is():
+    """OLCULEN KUSUR: surukleme satiri IKI FARKLI INSAN ISINI tek sayiya
+    topluyordu.
+
+    `causes_of` `d.unmeasurable`'a gore grupluyor; ama surukleme
+    hukmune dusen HER sebep (`audit_ile_kapi_ayristi` ve
+    `bilinmeyen_defter`) ayni `unmeasurable=sebep_eslenmemis` degerini
+    tasiyor - cunku ikisi de esleme tablosunda YOK ve `window_bounds`
+    ikisine de ayni adi veriyor. Yani `detail` HER ZAMAN
+    `sebep_eslenmemis=N` basiyordu.
+
+    Satirin kendi cumlesi "ya audit kapinin yolundan baska bir cevap
+    aliyor YA DA bir sebep adlandirilamadi" diyor - ama sayi hangisi
+    oldugunu SOYLEYEMIYORDU. Ikisi ayri islerdir: birincisinde audit ile
+    kapi ayrismis (biri yanlis), ikincisinde bir defter sebebi
+    adlandirilamamis.
+    """
+    drifted = [
+        _row("audit_ile_kapi_ayristi", WINDOW_UNMAPPED,
+             UNMEASURABLE_UNMAPPED, VERDICT_DRIFT, slug="btc-updown-15m-0"),
+        _row("bilinmeyen_defter", WINDOW_UNMAPPED,
+             UNMEASURABLE_UNMAPPED, VERDICT_DRIFT, slug="btc-updown-15m-1"),
+    ]
+    line = next(x for x in _audit_of(drifted).describe().splitlines()
+                if "SURUKLENME" in x)
+    # IKI IS, IKI AD, IKI SAYI.
+    assert "audit_ile_kapi_ayristi=1" in line, line
+    assert "bilinmeyen_defter=1" in line, line
+    # Ve iki isi tek sayiya toplayan eski metin ARTIK YOK: o sayi
+    # hangisiyle ugrasildigini soyleyemiyordu.
+    assert "sebep_eslenmemis=2" not in line, line
+
+
+def test_the_unmeasurable_line_still_groups_by_the_CAUSE_not_the_reason():
+    """Iki DIKKAT satiri AYNI eksende gruplamaz - cunku sorulari ayri.
+
+    Surukleme satirinda soru "HANGI insan isi": cevabi SEBEP adi.
+    Olculemedi satirinda soru "aralik NEDEN olculemedi": cevabi
+    OLCULEMEME sebebi (`pencere_acilmamis` ile `twap_penceresi_bilinmiyor`
+    ayri isler ve ayni `reason`dan gelebilirler). Tek bir eksene
+    cekilselerdi biri kendi sorusunu cevaplayamaz olurdu.
+    """
+    rows = [
+        _row("sparse_window", WINDOW_SETTLEMENT,
+             UNMEASURABLE_WINDOW_NOT_OPEN, VERDICT_UNMEASURABLE,
+             slug="btc-updown-15m-0"),
+        _row("no_strike", WINDOW_STRIKE,
+             UNMEASURABLE_NO_TWAP_WINDOW, VERDICT_UNMEASURABLE,
+             slug="btc-updown-15m-1"),
+    ]
+    line = next(x for x in _audit_of(rows).describe().splitlines()
+                if "hic SINANMADI" in x)
+    assert f"{UNMEASURABLE_WINDOW_NOT_OPEN}=1" in line, line
+    assert f"{UNMEASURABLE_NO_TWAP_WINDOW}=1" in line, line
+
+
 def test_an_audit_that_only_failed_to_measure_does_not_claim_drift():
     """Surukleme satiri yalnizca gercekten surukleme varken basilmali:
     her kosumda basan bir uyari, hicbir kosumda okunmaz."""
