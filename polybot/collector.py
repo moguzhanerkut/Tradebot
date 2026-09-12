@@ -157,7 +157,7 @@ _KNOWN_RESTART_REASONS = (
 # degisince. Panodaki karsiligi `web/src/lib/feed.js`,
 # `EXPECTED_STATUS_SCHEMA`; esitligi
 # `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
-STATUS_SCHEMA = 2
+STATUS_SCHEMA = 3
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -661,6 +661,34 @@ class Collector:
                 silent.append(shard)
         return silent
 
+    def _twap_window_sources(self) -> tuple[int, int, dict[str, int]]:
+        """Izlenen marketlerin penceresi OLCULDU MU, VARSAYILDI MI.
+
+        Bugun tamamen gorunmez olan sey: `twap_window_s` iki bambaska
+        gercekligi tek alanda tasiyor - marketin KENDI yayinladigi
+        pencere ile `clock.twap_window_for` sabit tablosundan gelen
+        VARSAYIM. Ayrimi `twap_lookback_s` (None => varsayim) tasiyor ve
+        HICBIR YERDE okunmuyordu.
+
+        Varsayim orani yukselirse -Gamma `cryptoMarketConfig` yayinlamayi
+        birakirsa ya da alani yeniden adlandirirsa- her market sessizce
+        W=60 ile fiyatlanir, kapsama %100 kalir ve kanit kapisinin
+        Brier'i YANLIS fiyatlar uzerinde olculur. Bu sayilar o orani
+        gorunur kilar.
+        """
+        measured = assumed = 0
+        by_reason: dict[str, int] = {}
+        for market in self.markets.values():
+            if market.twap_lookback_s is not None:
+                measured += 1
+                continue
+            assumed += 1
+            # Sebep kaydedilmemisse (arsivden kurulmus bir Market)
+            # "olculmedi" denir; sessizce bilinen bir kovaya atilmaz.
+            reason = market.twap_window_reason or "unrecorded"
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        return measured, assumed, dict(sorted(by_reason.items()))
+
     def feed_status(self) -> dict:
         """Panonun ve `/api/health`in gordugu toplayici durumu.
 
@@ -676,6 +704,7 @@ class Collector:
         dropped = self.archive.dropped_rows() if hasattr(
             self.archive, "dropped_rows") else {}
         tracked = len(self.tracked_tokens)
+        twap_measured, twap_assumed, twap_by_reason = self._twap_window_sources()
         return {
             # ILK ALAN BILEREK: panonun geri kalan her alani dogru
             # OKUYABILDIGINI dogrulamasinin tek yolu (bkz. STATUS_SCHEMA).
@@ -765,6 +794,17 @@ class Collector:
             "dropped_rows": dict(dropped),
             "dropped_total": sum(dropped.values()),
             "sink_failures": dict(self.sink_failures),
+            # PENCERE OLCULDU MU, VARSAYILDI MI. Ayni sayi iki soruya
+            # cevap veremez: `twap_window_s` her markette dolu, ama
+            # yarisi marketin kendi konfigurasyonundan yarisi sabit
+            # tablodan geliyor olabilir ve bunu soyleyen hicbir yuzey
+            # yoktu (bkz. _twap_window_sources).
+            "twap_window_measured": twap_measured,
+            "twap_window_assumed": twap_assumed,
+            # ...ve NEDEN varsayildigi. Toplam tek basina "konfig hic
+            # gelmiyor" ile "alan yeniden adlandirilmis"i ayirt edemez;
+            # ikincisi sema degisikligidir ve acil.
+            "twap_window_assumed_by_reason": twap_by_reason,
             "empty_discovery_cycles": self.empty_discovery_cycles,
             "skipped_discovery_cycles": self.skipped_discovery_cycles,
         }

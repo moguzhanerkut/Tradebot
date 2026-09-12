@@ -10,7 +10,7 @@ import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
 import {
   clobCell, headerStatus, lossCell, measured, rtdsConnectCell,
-  rtdsRestartCell, spotCell, versionCell,
+  rtdsRestartCell, spotCell, twapWindowCell, versionCell,
 } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
@@ -42,6 +42,9 @@ function FeedStrip({ collector }) {
   // "soket acildi" varsayar. Acilis el sikismasi hic tamamlanmadiysa
   // ortada akis yoktur ve akisi suclamak yanlis teshistir.
   const connects = rtdsConnectCell(collector);
+  // Pencere OLCULDU MU, VARSAYILDI MI. `twap_window_s` her markette dolu
+  // oldugu icin bu ayrim hicbir yerde gorunmuyordu.
+  const twap = twapWindowCell(collector);
   // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi"
   // degil - ve olculmemis bir besleme AKIYOR sayilmaz (bkz. spotCell).
   const spot = spotCell(collector);
@@ -87,6 +90,9 @@ function FeedStrip({ collector }) {
         {" sembol · "}
         {spot.note}
       </span>
+      <span className={twap.warn || twap.unmeasured ? "text-warn" : "text-dim"}>
+        TWAP penceresi <span className="num text-ink">{twap.text}</span>
+      </span>
       <span className={loss.warn ? "text-ask" : loss.unmeasured ? "text-warn" : "text-dim"}>
         Arşive giremeyen <span className="num text-ink">{loss.text}</span>
         {loss.warn ? " · kalıcı kayıp" : ""}
@@ -109,6 +115,31 @@ function FeedStrip({ collector }) {
       </span>
     </div>
   );
+}
+
+/**
+ * Marketin TWAP penceresinin KAYNAGI: UC hal, uc ayri cumle.
+ *
+ *   sayi  -> market kendi penceresini yayinladi (OLCULMUS)
+ *   null  -> yayinlamadi, sabit ufuk tablosuna dusuldu (VARSAYIM)
+ *   yok   -> alan yanitta HIC yok (eski sunucu) - "olculmus" DEGIL
+ *
+ * Ucuncusu ikincisiyle birlestirilemez: "kaynak bilinmiyor" ile
+ * "varsayim" ayri gercekler.
+ */
+function twapNote(market) {
+  if (!("twap_lookback_s" in market)) {
+    return <span className="text-faint"> · penceresinin kaynağı bilinmiyor</span>;
+  }
+  if (market.twap_lookback_s == null) {
+    return (
+      <span className="text-warn">
+        {" "}· bu pencere VARSAYIM: market kendi TWAP penceresini
+        yayınlamadı, sabit ufuk tablosundan dolduruldu
+      </span>
+    );
+  }
+  return null;
 }
 
 function Counter({ label, value, foot }) {
@@ -271,6 +302,12 @@ export default function App() {
                     <p className="mt-1 text-micro text-dim">
                       {horizon(market.horizon_s)} ufuk · son{" "}
                       {market.twap_window_s} saniyenin TWAP’ı ile kapanır
+                      {/* PENCERE NEREDEN GELIYOR. `twap_window_s` her
+                          markette dolu, ama degeri marketin KENDI
+                          konfigurasyonundan da sabit ufuk tablosundaki
+                          VARSAYIMDAN da gelmis olabilir - ve varsayim
+                          yanlissa fiyatin tamami yanlistir. */}
+                      {twapNote(market)}
                     </p>
                   </div>
                   <div className="text-right">

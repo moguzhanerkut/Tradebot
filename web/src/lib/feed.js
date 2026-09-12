@@ -48,7 +48,7 @@ export const PRICE_STALE_S = 30;
  * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
  * `test_the_dashboard_status_schema_matches_the_collectors`).
  */
-export const EXPECTED_STATUS_SCHEMA = 2;
+export const EXPECTED_STATUS_SCHEMA = 3;
 
 /**
  * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.
@@ -228,6 +228,48 @@ export function rtdsRestartCell(collector) {
     // olayidir ve kendi basina uyari degildir. Olculmemis sayi uyari
     // uretmez - onu `surum_uyusmazligi` durumu ADIYLA anlatir.
     warn: (silence ?? 0) > 0 || (other ?? 0) > 0,
+  };
+}
+
+/**
+ * TWAP penceresi OLCULDU MU, VARSAYILDI MI: `{measured, assumed, ...}`.
+ *
+ * `market.twap_window_s` her markette DOLU ve o yuzden sakin okunuyor -
+ * ama degerin yarisi marketin kendi `cryptoMarketConfig`inden, yarisi
+ * `clock.twap_window_for` sabit tablosundan gelmis olabilir. Ayrimi
+ * tasiyan alan (`twap_lookback_s`) semada vardi, yaziliyordu, uc yerde
+ * OKUNUYORDU ve HICBIR YERDE KULLANILMIYORDU.
+ *
+ * Varsayim orani yukselirse (Gamma konfig yayinlamayi birakirsa) her
+ * market sessizce W=60 ile fiyatlanir, kapsama %100 kalir ve kanit
+ * kapisinin Brier'i YANLIS fiyatlar uzerinde olculur.
+ *
+ * `unexpected`: varsayimin sebebi "konfig yok" degil de "alan yeniden
+ * adlandirilmis / tip yanlis / <= 0" ise SEMA DEGISMISTIR - bu ayri ve
+ * daha acil bir gercektir, toplamin icinde kaybolmamali.
+ */
+export function twapWindowCell(collector) {
+  const measuredCount = measured(collector, "twap_window_measured");
+  const assumed = measured(collector, "twap_window_assumed");
+  const reasons = Object.entries(collector?.twap_window_assumed_by_reason ?? {})
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const unexpected = reasons.filter(([reason]) => reason !== "no_config");
+  if (measuredCount == null || assumed == null) {
+    return { measured: null, assumed: null, reasons, unexpected,
+             unmeasured: true, text: "—", warn: false };
+  }
+  const total = measuredCount + assumed;
+  return {
+    measured: measuredCount, assumed, reasons, unexpected, unmeasured: false,
+    text: total === 0 ? "market yok"
+      : assumed === 0 ? `${measuredCount} ölçülmüş`
+        : `${measuredCount} ölçülmüş · ${assumed} varsayım`
+          + (reasons.length ? ` (${reasons.map(([r, n]) => `${n} ${r}`).join(" · ")})` : ""),
+    // IKI ESIK, IKI AYRI GERCEK: sema degismisse (beklenmeyen sebep)
+    // TEK market bile yeter; "konfig hic gelmiyor" ise ancak COGUNLUK
+    // varsayimla fiyatlaniyorsa alarmdir.
+    warn: unexpected.length > 0 || (total > 0 && assumed > measuredCount),
   };
 }
 
@@ -412,6 +454,26 @@ export const HEADER_STATES = [
     when: (c) => c.connected && c.loss.warn,
     detail: (c) => `Arşive giremeyen veri: ${c.loss.text}.`
       + " Sink yazmıyor: disk dolu ya da DB kolu kapalı olabilir.",
+  },
+  {
+    id: "twap_varsayim",
+    dot: "bg-warn",
+    text: () => "TWAP penceresi varsayım",
+    // BU BIR BESLEME ARIZASI DEGIL, OLCUM ARIZASI - ve bu yuzden
+    // besleme durumlarinin USTUNDE degil ALTINDA degil, tam
+    // "satir kaybi"nin ardinda duruyor: susan bir besleme HIC olcum
+    // uretmez (gorunur), yanlis pencere ise YANLIS olcum uretir ve
+    // hicbir sayac artmaz. Kapsama %100 kalirken kapinin Brier'i
+    // sistematik olarak yanlis fiyatlar uzerinde olculur.
+    when: (c) => c.connected && c.twap.warn,
+    detail: (c) => (c.twap.unexpected.length
+      ? "Gamma'nın cryptoMarketConfig ŞEMASI DEĞİŞMİŞ olabilir:"
+        + ` ${c.twap.unexpected.map(([r, n]) => `${n} market ${r}`).join(", ")}.`
+      : `${c.twap.assumed}/${c.twap.measured + c.twap.assumed} marketin`
+        + " TWAP penceresi market konfigürasyonundan değil sabit ufuk"
+        + " tablosundan geliyor.")
+      + " Varsayılan pencere yanlışsa fiyat da yanlıştır ve bunu"
+      + " söyleyen başka hiçbir ölçü yok: kapsama %100 kalır.",
   },
   {
     id: "spot_sustu",
@@ -609,6 +671,7 @@ function headerContext(health, connected, nowMs) {
     spot: spotCell(col),
     loss: lossCell(col),
     cuts: rtdsRestartCell(col),
+    twap: twapWindowCell(col),
     connects: rtdsConnectCell(col),
     // `null` = OLCULMEDI. Olculmemis tazelik TAZE sayilmaz: simdiki
     // zaman cumlesi olculmemis bir veriden kurulamaz.

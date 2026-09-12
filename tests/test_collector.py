@@ -24,6 +24,7 @@ import polybot.store.writer as writer
 from polybot.collector import Collector
 from polybot.core.config import Config
 from polybot.core.types import BookLevel, BookSnapshot, Market, PriceTick
+from polybot.feed import gamma
 from polybot.feed.clob_ws import OrderBook
 from polybot.feed.rtds import symbols_for
 from polybot.store.writer import Archive
@@ -1565,6 +1566,43 @@ def test_the_dashboard_price_threshold_matches_the_collectors(tmp_path):
     match = re.search(r"export const PRICE_STALE_S = ([0-9.]+);", src)
     assert match, "feed.js icinde PRICE_STALE_S bulunamadi"
     assert float(match.group(1)) == collector.PRICE_SILENCE_S
+
+
+def test_an_assumed_twap_window_is_counted_and_published(tmp_path):
+    """VARSAYILMIS pencere GORUNUR olmali - bugun tamamen gorunmez.
+
+    SENARYO: Polymarket bazi event'lerde `cryptoMarketConfig` yayinlamayi
+    birakir ya da alani yeniden adlandirir. Her market SESSIZCE W=60 ile
+    fiyatlanir. Gercek pencere 120 sn ise `decided_at = range_end - 90`
+    artik pencerenin ICINDEDIR, `settlement_moments` pencere-ONCESI
+    dalini kullanir, `observed_mean_log` hic hesaplanmaz ve varyans
+    YANLIS olur. Kapsama %100 kalir, hicbir sayac artmaz, hicbir log
+    satiri dusmez - kapinin Brier'i sistematik olarak YANLIS FIYATLAR
+    uzerinde olculur.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    start = datetime(2026, 9, 12, 12, 0, tzinfo=timezone.utc)
+
+    def mkt(slug, lookback, reason):
+        return Market(slug, slug, "btc", 900, start,
+                      start + timedelta(seconds=900),
+                      lookback if lookback is not None else 60,
+                      f"{slug}_up", f"{slug}_down",
+                      twap_lookback_s=lookback, twap_window_reason=reason)
+
+    c.markets["a"] = mkt("a", 120, gamma.TWAP_MEASURED)
+    c.markets["b"] = mkt("b", None, gamma.TWAP_NO_CONFIG)
+    c.markets["c"] = mkt("c", None, gamma.TWAP_NO_FIELD)
+
+    st = c.feed_status()
+    archive.close()
+    assert st["twap_window_measured"] == 1
+    assert st["twap_window_assumed"] == 2
+    # ...ve HANGI sebeple varsayildigi: toplam tek basina "konfig hic
+    # gelmiyor" ile "alan yeniden adlandirilmis"i ayirt edemez.
+    assert st["twap_window_assumed_by_reason"] == {
+        gamma.TWAP_NO_CONFIG: 1, gamma.TWAP_NO_FIELD: 1}
 
 
 def test_the_dashboard_status_schema_matches_the_collectors(tmp_path):

@@ -11,7 +11,7 @@ import { test } from "node:test";
 import {
   BOOK_STALE_S, EXPECTED_STATUS_SCHEMA, HEADER_SEVERITY, PRICE_STALE_S,
   clobCell, headerStatus, lossCell, rtdsConnectCell, rtdsRestartCell,
-  spotCell,
+  spotCell, twapWindowCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
@@ -390,6 +390,8 @@ const base = () => ({
       rtds_silence_threshold_s: 60, last_rtds_cut_age_s: null,
       rtds_restarts_connect_timeout: 0, rtds_restarts_connect_error: 0,
       rtds_connect_timeout_s: 20, last_rtds_connect_fail_age_s: null,
+      twap_window_measured: 12, twap_window_assumed: 0,
+      twap_window_assumed_by_reason: {},
     },
   },
 });
@@ -403,6 +405,12 @@ const SETUPS = {
   satir_kaybi: (c) => {
     c.health.collector.dropped_total = 1240;
     c.health.collector.dropped_rows = { books: 1240 };
+    return c;
+  },
+  twap_varsayim: (c) => {
+    c.health.collector.twap_window_measured = 0;
+    c.health.collector.twap_window_assumed = 12;
+    c.health.collector.twap_window_assumed_by_reason = { no_config: 12 };
     return c;
   },
   spot_sustu: (c) => { c.health.last_price_ts = ago(600); return c; },
@@ -639,4 +647,48 @@ test("yayinlanmamis baglanamama sayaclari 'yok' diye okunamaz", () => {
   assert.equal(cell.unmeasured, true);
   assert.equal(cell.total, null);
   assert.notEqual(cell.text, "yok");
+});
+
+
+// --- OLCULMUS pencere ile VARSAYILMIS pencere AYRI okunur --------------
+
+test("cogunlugu varsayim pencereyle fiyatlanan bir arsiv yesil kalamaz", () => {
+  // SENARYO: Gamma `cryptoMarketConfig` yayinlamayi birakir. Her market
+  // SESSIZCE W=60 ile fiyatlanir, kapsama %100 kalir, hicbir sayac
+  // artmaz - ve kapinin Brier'i YANLIS fiyatlar uzerinde olculur.
+  const cell = twapWindowCell({
+    twap_window_measured: 0, twap_window_assumed: 36,
+    twap_window_assumed_by_reason: { no_config: 36 },
+  });
+  assert.equal(cell.warn, true);
+  assert.match(cell.text, /36/);
+  assert.match(cell.text, /varsayım/);
+});
+
+test("TEK bir beklenmeyen sebep bile alarm: sema degismis demektir", () => {
+  // "konfig hic gelmiyor" olagan olabilir; "alan yeniden adlandirilmis"
+  // olamaz. Ikisi tek sayida toplanirsa ikincisi birincinin icinde
+  // kaybolur.
+  const cell = twapWindowCell({
+    twap_window_measured: 35, twap_window_assumed: 1,
+    twap_window_assumed_by_reason: { no_field: 1 },
+  });
+  assert.equal(cell.warn, true);
+  assert.deepEqual(cell.unexpected, [["no_field", 1]]);
+});
+
+test("hepsi olculmus pencereyse hucre sakin", () => {
+  const cell = twapWindowCell({
+    twap_window_measured: 36, twap_window_assumed: 0,
+    twap_window_assumed_by_reason: {},
+  });
+  assert.equal(cell.warn, false);
+});
+
+test("yayinlanmamis pencere sayaclari 'hepsi olculmus' diye okunamaz", () => {
+  const cell = twapWindowCell({ clob_streaming: true });
+  assert.equal(cell.unmeasured, true);
+  assert.equal(cell.measured, null);
+  assert.equal(cell.warn, false);
+  assert.equal(cell.text, "—");
 });

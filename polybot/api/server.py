@@ -62,8 +62,15 @@ MAX_POINTS = 240
 # Guvenilirlik egrisinin kova sayisi.
 DEFAULT_BINS = 10
 
+# `twap_lookback_s` LISTEDE, cunku `twap_window_s` IKI bambaska
+# gercekligi tek alanda tasiyor: marketin KENDI yayinladigi pencere ile
+# `clock.twap_window_for` sabit tablosundan gelen VARSAYIM. Ayrimi
+# yalnizca `twap_lookback_s` (None => varsayim) tasiyor ve panoya hic
+# cikmiyordu - yani kullanici bir marketin fiyatinin varsayima
+# dayandigini goremiyordu.
 _MARKET_COLS = ["market_id", "slug", "asset", "horizon_s", "range_start",
-                "range_end", "twap_window_s", "token_up", "token_down"]
+                "range_end", "twap_window_s", "twap_lookback_s",
+                "token_up", "token_down"]
 _TRADE_COLS = ["ts", "token_id", "price", "size", "side", "fee_rate_bps"]
 
 # `markets` tablosunun TAM satiri: `Market` kurmak icin `_MARKET_COLS`

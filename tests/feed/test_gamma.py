@@ -2,6 +2,7 @@
 import json
 import logging
 from pathlib import Path
+import polybot.feed.gamma as gamma
 from polybot.feed.gamma import parse_slug, market_from_event
 
 FIX = Path(__file__).parent.parent / "fixtures" / "gamma_events.json"
@@ -340,3 +341,74 @@ async def test_discover_warns_when_the_whole_cycle_is_empty(monkeypatch, caplog)
     said = " | ".join(r.getMessage() for r in caplog.records)
     assert "kesif dongusu hicbir market dondurmedi" in said
     assert "slug semasi" in said        # nedenini soylemeli
+
+
+# --- OLCULMUS pencere ile VARSAYILMIS pencere ---------------------------
+
+def _event_with_config(config) -> dict:
+    """Verilen `cryptoMarketConfig` ile tek marketlik bir event."""
+    inner = {
+        "id": "m-twap",
+        "clobTokenIds": json.dumps(["tok_up", "tok_down"]),
+        "outcomes": json.dumps(["Up", "Down"]),
+    }
+    if config is not _ABSENT:
+        inner["cryptoMarketConfig"] = config
+    return {"slug": "btc-updown-15m-1789152300", "markets": [inner]}
+
+
+_ABSENT = object()
+
+
+def test_a_measured_window_is_marked_as_measured():
+    m = market_from_event(_event_with_config({"twapLookbackSeconds": 120}))
+    assert m.twap_window_s == 120
+    assert m.twap_lookback_s == 120
+    assert m.twap_window_reason == gamma.TWAP_MEASURED
+
+
+def test_a_missing_config_names_its_own_reason():
+    """UC AYRI GERCEKLIK tek `None`a iniyordu: konfig yok / tip yanlis /
+    deger <= 0. Ucu de "pencere varsayildi" diye ayni sessiz sonuca
+    varirken hangisi oldugunu soyleyen hicbir sey yoktu."""
+    m = market_from_event(_event_with_config(_ABSENT))
+    assert m.twap_lookback_s is None
+    assert m.twap_window_reason == gamma.TWAP_NO_CONFIG
+
+
+def test_a_config_without_the_field_is_loud_and_named(caplog):
+    """Alan YENIDEN ADLANDIRILMIS olabilir: semanin degistigi anlamina
+    gelir ve her market SESSIZCE W=60 ile fiyatlanirdi."""
+    with caplog.at_level("WARNING", logger="polybot.feed.gamma"):
+        m = market_from_event(_event_with_config({"someOtherField": 1}))
+    assert m.twap_window_reason == gamma.TWAP_NO_FIELD
+    assert caplog.records, "beklenmeyen sema degisikligi sessiz kalamaz"
+
+
+def test_a_non_integer_window_is_loud_and_named(caplog):
+    with caplog.at_level("WARNING", logger="polybot.feed.gamma"):
+        m = market_from_event(_event_with_config({"twapLookbackSeconds": "60"}))
+    assert m.twap_window_reason == gamma.TWAP_BAD_TYPE
+    assert caplog.records
+
+
+def test_a_non_positive_window_is_loud_and_named(caplog):
+    """Fiyatlama varyansi pencereye BOLUYOR: 0 sessiz bir sifira bolme."""
+    with caplog.at_level("WARNING", logger="polybot.feed.gamma"):
+        m = market_from_event(_event_with_config({"twapLookbackSeconds": 0}))
+    assert m.twap_window_reason == gamma.TWAP_NOT_POSITIVE
+    assert caplog.records
+
+
+def test_a_config_that_is_not_a_dict_is_loud_and_named(caplog):
+    with caplog.at_level("WARNING", logger="polybot.feed.gamma"):
+        m = market_from_event(_event_with_config("60"))
+    assert m.twap_window_reason == gamma.TWAP_BAD_CONFIG
+    assert caplog.records
+
+
+def test_true_is_not_a_one_second_window():
+    """bool int'tir; True'nun 1 saniyelik pencereye donusmesi engellenir."""
+    m = market_from_event(_event_with_config({"twapLookbackSeconds": True}))
+    assert m.twap_lookback_s is None
+    assert m.twap_window_reason == gamma.TWAP_BAD_TYPE

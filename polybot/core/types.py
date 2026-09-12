@@ -20,6 +20,14 @@ class Market:
     # olculmus mu varsayilmis mi oldugunu bu alandan ayirt eder.
     twap_lookback_s: int | None = None
     resolution_source: str = ""
+    # Pencerenin NEDEN olculmus ya da varsayilmis oldugu (bkz.
+    # gamma.TWAP_*). YALNIZCA KESIF ANINDA doldurulur; arsivden yeniden
+    # kurulan bir Market'te `None` olur ve bu "kaydedilmedi" demektir,
+    # "olculdu" ya da "varsayildi" DEGIL - ucu ayri gerceklerdir.
+    # Olculmus/varsayilmis ayrimini `twap_lookback_s` (None => varsayim)
+    # zaten tasiyor ve o alan arsivde de duruyor; burasi yalnizca
+    # varsayimin SEBEBINI tasir.
+    twap_window_reason: str | None = None
 
 
 @dataclass(frozen=True)

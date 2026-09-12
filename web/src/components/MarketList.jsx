@@ -80,6 +80,15 @@ function MarketRow({ market, selected, onSelect, nowMs }) {
       <div className="mt-1 flex items-baseline justify-between gap-3 text-micro text-dim">
         <span>
           {horizon(market.horizon_s)} · TWAP {market.twap_window_s}sn
+          {/* VARSAYILMIS PENCERE ISARETLENIR. `twap_window_s` her
+              markette dolu oldugu icin varsayim, olcumden ayirt
+              edilemiyordu; kullanici bir marketin fiyatinin varsayima
+              dayandigini GOREBILMELI. */}
+          {!("twap_lookback_s" in market)
+            ? <span className="text-faint"> ?</span>
+            : market.twap_lookback_s == null
+              ? <span className="text-warn"> varsayım</span>
+              : null}
         </span>
         <span className="num text-faint">
           {market.slug.split("-").pop()}

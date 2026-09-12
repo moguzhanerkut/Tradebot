@@ -51,21 +51,59 @@ def _json_list(raw) -> list | None:
     return raw if isinstance(raw, list) else None
 
 
-def _twap_lookback(inner: dict) -> int | None:
+# TWAP penceresinin NEREDEN geldigi. Her biri AYRI BIR GERCEKLIK ve
+# ayri bir insanin isi; eskiden altisi da tek bir `None`a iniyordu.
+#
+# NEDEN ONEMLI (senaryo): Polymarket bazi event'lerde
+# `cryptoMarketConfig` yayinlamayi birakir ya da alani yeniden
+# adlandirir. Her market SESSIZCE `twap_window_for(horizon_s)` = 60 ile
+# fiyatlanir. Gercek pencere 120 sn ise `decided_at = range_end - 90`
+# artik pencerenin ICINDEDIR, `settlement_moments` pencere-ONCESI
+# dalini kullanir, `observed_mean_log` hic hesaplanmaz ve varyans
+# YANLIS olur. Kapsama %100 kalir, hicbir sayac artmaz, hicbir log
+# satiri dusmez - kanit kapisinin Brier'i sistematik olarak YANLIS
+# FIYATLAR uzerinde olculur.
+TWAP_MEASURED = "measured"          # market kendi penceresini yayinladi
+TWAP_NO_CONFIG = "no_config"        # `cryptoMarketConfig` alani HIC yok
+TWAP_BAD_CONFIG = "bad_config"      # var ama sozluk degil -> SEMA DEGISMIS
+TWAP_NO_FIELD = "no_field"          # sozluk var, alan yok -> SEMA DEGISMIS
+TWAP_BAD_TYPE = "bad_type"          # alan var, int degil -> SEMA DEGISMIS
+TWAP_NOT_POSITIVE = "not_positive"  # int ama <= 0 -> sifira bolme
+
+# BEKLENMEYEN sebepler: bunlarin biri bile "Gamma'nin semasi degisti"
+# demektir ve GURULTULU olmalidir. `TWAP_NO_CONFIG` bu listede DEGIL:
+# konfig tasimayan event bugun de olagan, onun sinyali log degil SAYIDIR
+# (feed_status.twap_window_assumed).
+_UNEXPECTED_TWAP_REASONS = (
+    TWAP_BAD_CONFIG, TWAP_NO_FIELD, TWAP_BAD_TYPE, TWAP_NOT_POSITIVE)
+
+
+def _twap_lookback(inner: dict) -> tuple[int | None, str]:
     """Market'in cryptoMarketConfig'indeki otoriter TWAP penceresi (saniye).
 
-    Konfig yoksa ya da deger kullanilamazsa None doner; cagiran sabit ufuk
-    tablosuna duser. Pozitif olmayan bir pencere kabul edilmez: fiyatlama
-    varyansi pencereye BOLUYOR, yani 0 sessiz bir sifira bolme demek.
+    `(pencere, sebep)` doner. Pencere `None` ise cagiran sabit ufuk
+    tablosuna duser - ve SEBEP, bunun hangi gerceklikten geldigini
+    soyler. Eskiden dort ayri basarisizlik tek `None`a cokuyordu:
+    "konfig yok" (bugun olagan) ile "alan yeniden adlandirilmis" (sema
+    degisti) ayirt edilemiyordu.
+
+    Pozitif olmayan bir pencere kabul edilmez: fiyatlama varyansi
+    pencereye BOLUYOR, yani 0 sessiz bir sifira bolme demek.
     """
+    if "cryptoMarketConfig" not in inner:
+        return None, TWAP_NO_CONFIG
     config = inner.get("cryptoMarketConfig")
     if not isinstance(config, dict):
-        return None
+        return None, TWAP_BAD_CONFIG
+    if "twapLookbackSeconds" not in config:
+        return None, TWAP_NO_FIELD
     raw = config.get("twapLookbackSeconds")
     if isinstance(raw, bool) or not isinstance(raw, int):
         # bool int'tir; True'nun 1 saniyelik pencereye donusmesi engellenir.
-        return None
-    return raw if raw > 0 else None
+        return None, TWAP_BAD_TYPE
+    if raw <= 0:
+        return None, TWAP_NOT_POSITIVE
+    return raw, TWAP_MEASURED
 
 
 def market_from_event(event: dict) -> Market | None:
@@ -94,7 +132,18 @@ def market_from_event(event: dict) -> Market | None:
         # Ornegin milisaniye epoch'lu slug. Tek bozuk event tum kesfi durdurmamali.
         log.warning("gecersiz epoch: %s", event.get("slug"))
         return None
-    lookback = _twap_lookback(inner)
+    lookback, twap_reason = _twap_lookback(inner)
+    if twap_reason in _UNEXPECTED_TWAP_REASONS:
+        # BEKLENMEYEN = sema degismis. Sessiz kalirsa her market
+        # varsayilan pencereyle fiyatlanir ve hicbir yuzey bunu
+        # soylemez; sayac da artmis olur ama sayaci OKUYAN insana
+        # nedenini ancak bu satir verir.
+        log.warning(
+            "TWAP penceresi okunamadi (%s): %s - market sabit ufuk "
+            "tablosundaki VARSAYIM pencereyle fiyatlanacak. Bu, "
+            "cryptoMarketConfig semasinin degistigi anlamina gelir.",
+            twap_reason, event.get("slug"),
+        )
     return Market(
         market_id=str(inner.get("id") or event.get("slug")),
         slug=event["slug"],
@@ -110,6 +159,7 @@ def market_from_event(event: dict) -> Market | None:
         token_down=tokens[1],
         twap_lookback_s=lookback,
         resolution_source=str(inner.get("resolutionSource") or ""),
+        twap_window_reason=twap_reason,
     )
 
 

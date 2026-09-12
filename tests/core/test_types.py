@@ -10,7 +10,7 @@ def test_market_field_names():
     assert tuple(f.name for f in fields(Market)) == (
         "market_id", "slug", "asset", "horizon_s", "range_start",
         "range_end", "twap_window_s", "token_up", "token_down",
-        "twap_lookback_s", "resolution_source",
+        "twap_lookback_s", "resolution_source", "twap_window_reason",
     )
 
 
