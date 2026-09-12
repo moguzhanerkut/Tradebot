@@ -213,128 +213,222 @@ export function lossCell(collector) {
 }
 
 /**
- * Basligin tek satirlik durumu: `{text, dot, detail}`.
+ * Baslik durumlarinin TEK SIRALI SIDDET LISTESI - en ciddi en ustte.
  *
- * SIRALAMA BIR POLITIKADIR: once baglanti, sonra arsivin okunabilirligi,
- * sonra BESLEMELER, sonra kalici satir kaybi, en sonda kismi arsivleme.
- * Besleme sessizligi satir kaybinin ONUNDE: susmus bir besleme hicbir
- * satir dusurmez, yani sessiz kalirsa hicbir sayac onu ele vermez.
+ * NEDEN LISTE, NEDEN IF ZINCIRI DEGIL. Dagilmis bir if zincirinde
+ * siralama hicbir yerde YAZILI DEGILDIR: yeni bir dal, kendisinden daha
+ * ciddi iki durumun onune konabilir ve bunu soyleyen hicbir sey olmaz.
+ * Olculen sekli: `rtds_restarts_silence:1` + `dropped_total:1240` ->
+ * "spot akisi kesiliyor"/bg-warn, yani 1240 kalici satir kaybindan TEK
+ * KELIME yok ve baslik bg-ask'tan bg-warn'a DUSUYOR. Sayac monoton
+ * oldugu icin de maskeleme surec omru boyunca geri donmuyordu.
+ *
+ * IKI KURAL BU LISTEYE BAGLI ve ikisini de test zorluyor:
+ *   1. Bir durum, listede kendisinden YUKARIDAKI hicbir durumu
+ *      maskeleyemez (bkz. feed.test.mjs, siddet sirasi testleri).
+ *   2. BASLIGI tek bir durum yazar ama DETAYI hepsi yazar: daha ciddi
+ *      olanin kazanmasi, daha hafif olanin cumlesini SILMEZ.
+ *
+ * Nokta rengi de sirayla uyumlu olmali (ask -> warn -> faint -> bid):
+ * ayrisirlarsa listede yukari tasinan bir durum basligi SAKINLESTIRIR.
+ */
+export const HEADER_STATES = [
+  {
+    id: "baglanti_yok",
+    dot: "bg-ask",
+    text: () => "bağlantı yok",
+    when: (c) => !c.connected,
+    detail: () => "Sunucu kapalı. Başlatmak için:"
+      + " uvicorn polybot.api.server:app_factory --factory",
+  },
+  {
+    id: "veri_durdu",
+    dot: "bg-ask",
+    text: () => "veri durdu",
+    // ONCE IKISI BIRDEN. Ayri ayri sorulsaydi tam kesintide yalnizca
+    // ilki gorunur ve oteki beslemenin de olmus oldugu hic yazilmazdi.
+    when: (c) => c.connected && c.bookStopped && c.priceStopped,
+    detail: (c) => `Defter akışı ${c.bookAge == null ? "hiç yazmadı" : span(c.bookAge) + " önce"}`
+      + `, spot beslemesi ${c.priceAge == null ? "hiç yazmadı" : span(c.priceAge) + " önce"}`
+      + " kayıt yazdı.",
+  },
+  {
+    id: "satir_kaybi",
+    dot: "bg-ask",
+    text: () => "satır kaybı",
+    // Dusen satir KALICI kayiptir: arsivde iz birakmaz, sadece burada
+    // gorunur. Ardisik yazim hatasi da ayni sonucu verir (bkz. lossCell).
+    when: (c) => c.connected && c.loss.warn,
+    detail: (c) => `Arşive giremeyen veri: ${c.loss.text}.`
+      + " Sink yazmıyor: disk dolu ya da DB kolu kapalı olabilir.",
+  },
+  {
+    id: "spot_sustu",
+    dot: "bg-warn",
+    text: () => "spot beslemesi sustu",
+    when: (c) => c.connected && c.priceStopped,
+    detail: (c) => `Son fiyat tick'i ${c.priceAge == null ? "hiç gelmedi" : span(c.priceAge) + " önce"}`
+      + (c.bookAge == null ? "" : `; defter akışı sağlıklı (${Math.round(c.bookAge)} sn)`)
+      + "."
+      + " Model bu süre boyunca fiyatlanamaz: strike, spot ve sigma"
+      + " bu beslemeden gelir.",
+  },
+  {
+    id: "defter_durdu",
+    dot: "bg-warn",
+    text: () => "defter akışı durdu",
+    when: (c) => c.connected && c.bookStopped,
+    detail: (c) => `Son defter satırı ${c.bookAge == null ? "hiç yazılmadı" : span(c.bookAge) + " önce"}`
+      + (c.priceAge == null ? "." : `; spot beslemesi sağlıklı (${Math.round(c.priceAge)} sn).`),
+  },
+  {
+    id: "spot_kismi_sessiz",
+    dot: "bg-warn",
+    text: () => "spot sembolleri susuyor",
+    // KISMI SESSIZLIGIN BASLIKTA HIC DALI YOKTU. `last_price_ts` butun
+    // sembollerin MAX'i, `price_silent_s` de EN TAZE sembolun yasi:
+    // btcusdt akarken eth/sol/xrp bir saattir olu olsa bile yukaridaki
+    // iki durum da sakin kalir ve baslik, hepsi saglikliyken uretilen
+    // satirla BAYT BAYT AYNI cikiyordu.
+    when: (c) => c.connected && c.spot.tracked > 0
+      && (c.col?.price_symbols_silent ?? 0) > 0,
+    detail: (c) => `Spot sembollerinin ${c.col.price_symbols_silent}/`
+      + `${c.spot.tracked} tanesi susuyor (${c.spot.note}).`
+      + " O sembollerdeki hiçbir market fiyatlanamaz.",
+  },
+  {
+    id: "parca_sessiz",
+    dot: "bg-warn",
+    text: () => "kısmi arşivleme",
+    // Olcut token degil PARCA: tek bir token'in susmasi olagandir (henuz
+    // islem gormeyen market hic guncelleme uretmez). Bir baglanti
+    // parcasinin TAMAMEN susmasi ise olu baglanti demektir.
+    when: (c) => c.connected && (c.col?.shards_silent ?? 0) > 0,
+    detail: (c) => `${c.col.shards_tracked} CLOB bağlantısının ${c.col.shards_silent} tanesi `
+      + `${Math.round(c.col.silence_threshold_s ?? 30)} saniyedir tek mesaj getirmiyor. `
+      + "O token'lar arşivde \"defter değişmedi\" ile aynı şekle bürünür; "
+      + "toplayıcı aboneliği yeniliyor.",
+  },
+  {
+    id: "spot_kesiliyor",
+    dot: "bg-warn",
+    text: () => "spot akışı kesiliyor",
+    // BESLEME SESSIZLIGININ IKINCI SEKLI: watchdog tarafindan
+    // HAFIFLETILMIS sessizlik. Yukaridaki olculer bunu goremez, cunku her
+    // kesintide yeniden baglanildigi icin olculen sessizlik esigi hic
+    // asmaz.
+    //
+    // SIMDIKI ZAMAN, SIMDIKI ZAMANA AIT VERIDEN kurulur: sayac surec omru
+    // boyunca artar, tazeligi ayri bir alan tasir.
+    when: (c) => c.connected && c.cuts.warn && c.cutFresh === true,
+    detail: (c) => cutSentence(c) + " Soket açık kalıp yayın kesildiğinde"
+      + " tek belirti budur: anlık sessizlik ölçüsü her yeniden"
+      + " bağlanmada sıfırlanır.",
+  },
+  {
+    id: "spot_kesilmisti",
+    dot: "bg-warn",
+    text: () => "spot akışı kesilmişti",
+    // Sayac MONOTON: taze bir kesinti yoksa olay GECMISTE kalmistir ama
+    // KAYBOLMAZ - o sure boyunca arsive tick yazilmadi ve arsivi okuyan
+    // bunu baska hicbir yerden ogrenemez.
+    when: (c) => c.connected && c.cuts.warn && c.cutFresh !== true,
+    detail: (c) => cutSentence(c),
+  },
+  {
+    id: "arsiv_kilitli",
+    dot: "bg-warn",
+    text: () => "arşiv kilitli",
+    // DuckDB tek yazarli: toplayici dosyayi tutarken `/api/health`
+    // `ok:false` doner, yani bu sistemin EN SIK bulundugu durumdur. Tam
+    // da bu yuzden erken donen bir dal olamaz: oyleyken yukaridaki butun
+    // toplayici olculerini yutuyordu (40 kesintiden tek kelime yok).
+    when: (c) => c.connected && c.locked,
+    detail: () => "Toplayıcı arşiv dosyasını yazarken tutuyor;"
+      + " okuma kilidi kalkınca bağlanır.",
+  },
+  {
+    id: "arsiv_bos",
+    dot: "bg-faint",
+    text: () => "arşiv boş",
+    when: (c) => c.connected && c.empty,
+    detail: () => null,
+  },
+  {
+    id: "arsivliyor",
+    dot: "bg-bid",
+    text: () => "arşivliyor",
+    // SON DURUM her zaman eslesir: eslesmeyen bir baslik, durumu olmayan
+    // bir pano demektir.
+    when: (c) => c.connected,
+    detail: () => null,
+  },
+];
+
+/** Siddet sirasi, yalnizca kimlikler: testin gezdigi liste. */
+export const HEADER_SEVERITY = HEADER_STATES.map((state) => state.id);
+
+/** Kesinti cumlesi: SAYAC + TAZELIK. Ikisi ayri sorudur. */
+function cutSentence(c) {
+  const each = Math.round(c.col?.rtds_silence_threshold_s ?? 60);
+  return `Spot beslemesi sessizlikten ${c.cuts.silence} kez yeniden bağlandı`
+    + (c.cuts.other ? `, ${c.cuts.other} kez tanınmayan bir sebeple` : "")
+    + ` (her kesinti en az ${each} saniye veri kaybı)`
+    + (c.cutAge == null ? ", son kesintinin ne zaman olduğu ölçülmedi."
+      : `; sonuncusu ${span(c.cutAge)} önce.`);
+}
+
+/**
+ * Durumlarin sordugu butun olculer TEK YERDE hesaplanir.
+ *
+ * `null` yasin IKI okumasi var ve ayrimi arsivin okunabilirligi tasir:
+ * arsiv okunabiliyorken damga YOKLUGU "hic satir yazilmadi"dir (yani
+ * sessizlik), kilitliyken "OLCULMEDI"dir.
+ */
+function headerContext(health, connected, nowMs) {
+  const col = health?.collector;
+  const locked = health?.ok === false;
+  const { bookAge, priceAge } = feedAges(health, nowMs);
+  const empty = !locked && bookAge == null && priceAge == null;
+  const unknownIsStopped = !locked;
+  const cutAge = typeof col?.last_rtds_cut_age_s === "number"
+    ? col.last_rtds_cut_age_s : null;
+  // TAZELIK PENCERESI kesintinin kendi olcusunden turer: art arda gelen
+  // kesintiler en az bir sessizlik esigi arayla olur; bes periyot boyunca
+  // yenisi gelmediyse akis SU AN kesilmiyordur.
+  const recent = (col?.rtds_silence_threshold_s ?? 60) * 5;
+  return {
+    connected, col, locked, bookAge, priceAge, empty, cutAge,
+    bookStopped: !empty && (bookAge == null
+      ? unknownIsStopped : bookAge > BOOK_STALE_S),
+    priceStopped: !empty && (priceAge == null
+      ? unknownIsStopped : priceAge > PRICE_STALE_S),
+    // Serit hucreleriyle AYNI fonksiyonlardan okunur: iki yuzey ayni
+    // sayaca farkli cevap vermemeli.
+    spot: spotCell(col),
+    loss: lossCell(col),
+    cuts: rtdsRestartCell(col),
+    // `null` = OLCULMEDI. Olculmemis tazelik TAZE sayilmaz: simdiki
+    // zaman cumlesi olculmemis bir veriden kurulamaz.
+    cutFresh: cutAge == null ? null : cutAge <= recent,
+  };
+}
+
+/**
+ * Basligin tek satirlik durumu: `{id, text, dot, detail}`.
+ *
+ * BASLIGI EN CIDDI DURUM YAZAR, DETAYI HEPSI YAZAR. Ikinci yari en az
+ * birincisi kadar onemli: bir durumun basligi kazanmasi digerlerinin
+ * cumlesini SILMEZ - yoksa her yeni dal, altindaki her seyi
+ * sessizlestiren bir kapak olur. Olculen kusur tam olarak buydu.
  */
 export function headerStatus(health, connected, nowMs) {
-  if (!connected) {
-    return {
-      text: "bağlantı yok",
-      dot: "bg-ask",
-      detail: "Sunucu kapalı. Başlatmak için: uvicorn polybot.api.server:app_factory --factory",
-    };
-  }
-  const col = health?.collector;
-  const { bookAge, priceAge } = feedAges(health, nowMs);
-
-  if (health?.ok === false) {
-    // Arsiv kilitli: sayaclar okunamaz ama TOPLAYICI kendi beslemesini
-    // biliyor. Kilit satiri sessizligi gizlememeli.
-    // IKI SESSIZLIK, IKI CUMLE. Olculmus sessizlik (`price_silent_s` bir
-    // sayi) ile HIC OLCULMEMIS besleme ayri seyler; eskiden ikincisi
-    // `typeof === "number"` kosuluna takilip HICBIR SEY yazdirmiyordu,
-    // yani "arsiv kilitli + feed hic baslamadi" tamamen sessiz bir
-    // panoydu - ve o pano dururken her market `no_ticks` ile duser.
-    const quiet = typeof col?.price_silent_s === "number"
-      && col.price_silent_s > PRICE_STALE_S;
-    const cell = spotCell(col);
-    const symbols = col?.price_symbols_silent
-      ? ` (${col.price_symbols_silent} sembol)` : "";
-    let spot = "";
-    if (quiet) spot = ` Spot beslemesi ${span(col.price_silent_s)}dır sessiz${symbols}.`;
-    else if (cell.never && cell.warn) spot = ` Spot beslemesi hiç tick getirmedi${symbols}.`;
-    return {
-      text: "arşiv kilitli",
-      dot: "bg-warn",
-      detail: "Toplayıcı arşiv dosyasını yazarken tutuyor; okuma kilidi kalkınca bağlanır."
-        + spot,
-    };
-  }
-
-  if (bookAge == null && priceAge == null) {
-    return { text: "arşiv boş", dot: "bg-faint", detail: null };
-  }
-
-  // ONCE IKISI BIRDEN. Ayri ayri sorulsaydi tam kesintide yalnizca ilki
-  // gorunur ve oteki beslemenin de olmus oldugu hic yazilmazdi.
-  const bookStopped = bookAge == null || bookAge > BOOK_STALE_S;
-  const priceStopped = priceAge == null || priceAge > PRICE_STALE_S;
-  if (bookStopped && priceStopped) {
-    return {
-      text: "veri durdu",
-      dot: "bg-ask",
-      detail: `Defter akışı ${bookAge == null ? "hiç yazmadı" : span(bookAge) + " önce"}`
-        + `, spot beslemesi ${priceAge == null ? "hiç yazmadı" : span(priceAge) + " önce"}`
-        + " kayıt yazdı.",
-    };
-  }
-  if (priceStopped) {
-    return {
-      text: "spot beslemesi sustu",
-      dot: "bg-warn",
-      detail: `Son fiyat tick'i ${priceAge == null ? "hiç gelmedi" : span(priceAge) + " önce"}`
-        + `; defter akışı sağlıklı (${Math.round(bookAge)} sn).`
-        + " Model bu süre boyunca fiyatlanamaz: strike, spot ve sigma"
-        + " bu beslemeden gelir.",
-    };
-  }
-  if (bookStopped) {
-    return {
-      text: "defter akışı durdu",
-      dot: "bg-warn",
-      detail: `Son defter satırı ${span(bookAge)} önce`
-        + `; spot beslemesi sağlıklı (${Math.round(priceAge)} sn).`,
-    };
-  }
-
-  // BESLEME SESSIZLIGININ IKINCI SEKLI: watchdog tarafindan HAFIFLETILMIS
-  // sessizlik. Yukaridaki iki kontrol de bunu goremez, cunku her kesintide
-  // yeniden bağlanılıyor ve ölçülen sessizlik eşiği hiç aşmıyor. Sayaç
-  // sıfırdan büyükse akış KESİLİYOR demektir ve o süre arşive yazılmamıştır.
-  // Serit hucresiyle AYNI fonksiyondan okunur: iki yuzey ayni sayaca
-  // farkli cevap vermemeli.
-  const cuts = rtdsRestartCell(col);
-  if (cuts.warn) {
-    const each = Math.round(col?.rtds_silence_threshold_s ?? 60);
-    return {
-      text: "spot akışı kesiliyor",
-      dot: "bg-warn",
-      detail: `Spot beslemesi sessizlikten ${cuts.silence} kez yeniden bağlandı`
-        + (cuts.other ? `, ${cuts.other} kez tanınmayan bir sebeple` : "")
-        + ` (her kesinti en az ${each} saniye veri kaybı).`
-        + " Soket açık kalıp yayın kesildiğinde tek belirti budur:"
-        + " anlık sessizlik ölçüsü her yeniden bağlanmada sıfırlanır.",
-    };
-  }
-  // Düşen satır KALICI kayıptır: arşivde iz bırakmaz, sadece burada görünür.
-  if (col?.dropped_total > 0) {
-    return {
-      text: "satır kaybı",
-      dot: "bg-ask",
-      detail: `Arşiv tamponu ${col.dropped_total} satırı kalıcı olarak düşürdü.`
-        + " Sink yazmıyor: disk dolu ya da DB kolu kapalı olabilir.",
-    };
-  }
-  // "Kısmi" ile "tam" toplama ayırt edilebilmeli: son kayıt zamanı bütün
-  // token'ların MAX'ı olduğu için 48 token'ın 8'i tamamen sussa bile taze
-  // kalır ve bu satır yeşil görünürdü.
-  //
-  // Ölçüt token değil PARÇA: tek bir token'ın susması olağandır (henüz işlem
-  // görmeyen market hiç güncelleme üretmez, defteri gerçekten değişmiyordur).
-  // Bir bağlantı parçasının TAMAMEN susması ise ölü bağlantı demektir.
-  if (col?.shards_silent > 0) {
-    return {
-      text: "kısmi arşivleme",
-      dot: "bg-warn",
-      detail: `${col.shards_tracked} CLOB bağlantısının ${col.shards_silent} tanesi `
-        + `${Math.round(col.silence_threshold_s ?? 30)} saniyedir tek mesaj getirmiyor. `
-        + `O token'lar arşivde "defter değişmedi" ile aynı şekle bürünür; `
-        + "toplayıcı aboneliği yeniliyor.",
-    };
-  }
-  return { text: "arşivliyor", dot: "bg-bid", detail: null };
+  const ctx = headerContext(health, connected, nowMs);
+  const matched = HEADER_STATES.filter((state) => state.when(ctx));
+  const top = matched[0] ?? HEADER_STATES[HEADER_STATES.length - 1];
+  const detail = matched
+    .map((state) => state.detail(ctx))
+    .filter(Boolean)
+    .join(" ");
+  return { id: top.id, text: top.text(ctx), dot: top.dot, detail: detail || null };
 }

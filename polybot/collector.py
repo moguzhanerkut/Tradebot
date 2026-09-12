@@ -208,6 +208,12 @@ class Collector:
         # panonun gordugu sayi iki soruya birden cevap verirdi.
         self.rtds_restarts: dict[str, int] = {
             rtds.RESTART_SILENCE: 0, rtds.RESTART_ERROR: 0}
+        # EN SON KESINTININ ANI (monotonic), hic yoksa None. Sayacin
+        # kendisi kumulatif: "son bir saatte 40 kez" ile "9 saat once bir
+        # kez" AYNI sayiyi uretir ve pano ikisine de SIMDIKI ZAMAN
+        # cumlesi kuruyordu. Simdiki zaman cumlesi ancak simdiki zamana
+        # ait bir olcuden kurulabilir.
+        self._rtds_last_cut: float | None = None
         # Abone olunmayan bir token'dan gelen `last_trade_price` sayisi.
         # Olcumde sifir; sifir kalmazsa varsayim degismis demektir.
         self.foreign_trades = 0
@@ -435,6 +441,11 @@ class Collector:
             # iniyordu. Log satiri sayisi ariza sayisini tutmali.
             log.error("RTDS yeniden baglanma sebebi taninmadi: %r (%d. kez)",
                       reason, self.rtds_restarts[reason])
+        if reason != rtds.RESTART_ERROR:
+            # KESINTI = sessizlik ya da taninmayan sebep. Baglanti hatasi
+            # ("ag/sunucu dustu") olagan bir ag olayidir ve akisin
+            # kesildigini tek basina soylemez.
+            self._rtds_last_cut = time.monotonic()
         if reason == rtds.RESTART_SILENCE:
             log.warning(
                 "RTDS sessizlikten yeniden baglandi (%d. kez): bu sure "
@@ -682,6 +693,12 @@ class Collector:
             # Her sessizlik-yeniden-baglanmasi EN AZ bu kadar sessizlik
             # demek; panonun kaybi sure cinsinden yazabilmesi icin burada.
             "rtds_silence_threshold_s": rtds.SILENCE_TIMEOUT_S,
+            # SAYACIN YANINDAKI TAZELIK. Yukaridaki sayaclar surec omru
+            # boyunca artar; bu alan olmadan pano dunku tek bir olayi
+            # "akis kesiliyor" diye SIMDIKI ZAMANDA anlatir.
+            "last_rtds_cut_age_s": (
+                None if self._rtds_last_cut is None
+                else time.monotonic() - self._rtds_last_cut),
             "dropped_rows": dict(dropped),
             "dropped_total": sum(dropped.values()),
             "sink_failures": dict(self.sink_failures),

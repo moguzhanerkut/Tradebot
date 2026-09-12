@@ -9,8 +9,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  BOOK_STALE_S, PRICE_STALE_S, clobCell, headerStatus, lossCell,
-  rtdsRestartCell, spotCell,
+  BOOK_STALE_S, HEADER_SEVERITY, PRICE_STALE_S, clobCell, headerStatus,
+  lossCell, rtdsRestartCell, spotCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
@@ -79,9 +79,13 @@ test("arsiv kilitliyken toplayicinin kendi olcusu okunur", () => {
                  shards_tracked: 6, shards_silent: 0 },
   };
   const st = headerStatus(health, true, NOW);
-  assert.equal(st.text, "arşiv kilitli");
-  // Kilitli arsiv, susan bir spot beslemesini GIZLEMEZ.
+  // KILIT ARTIK BASLIGI KAPATMIYOR. DuckDB tek yazarli oldugu icin
+  // `ok:false` sistemin EN SIK bulundugu durum; 400 saniyedir susan bir
+  // spot beslemesi ondan daha ciddidir ve basligi O yazar. Kilit cumlesi
+  // yine de kaybolmaz - detay HEPSINI anlatir.
+  assert.equal(st.text, "spot beslemesi sustu");
   assert.match(st.detail, /spot/i);
+  assert.match(st.detail, /kilid|kilit/i);
 });
 
 // --------------------------------------------------------- uc market hali
@@ -200,9 +204,12 @@ test("arsiv kilitliyken HIC tick gelmemis besleme de gorunur", () => {
                  shards_tracked: 6, shards_silent: 0 },
   };
   const st = headerStatus(health, true, NOW);
-  assert.equal(st.text, "arşiv kilitli");
+  // Baslik en ciddi durumu yazar (dort sembolun dordu de sessiz), kilit
+  // cumlesi detayda durur: hicbiri otekini yutmaz.
+  assert.equal(st.id, "spot_kismi_sessiz");
   assert.match(st.detail, /spot/i);
   assert.match(st.detail, /tick/i);
+  assert.match(st.detail, /kilid|kilit/i);
 });
 
 test("taninmayan bir yeniden baglanma sebebi de hucrede gorunur", () => {
@@ -343,4 +350,155 @@ test("ARDISIK yazim hatasi, hic satir dusmemis olsa bile gorunur", () => {
 test("saglikli arsivde kayip hucresi sakin", () => {
   const cell = lossCell({ dropped_total: 0, dropped_rows: {}, sink_failures: {} });
   assert.equal(cell.warn, false);
+});
+
+// --- baslik durumlari TEK BIR SIRALI SIDDET LISTESIDIR ----------------
+//
+// Olculen kusur: yeni bir baslik dali, KENDISINDEN DAHA CIDDI iki durumu
+// maskeliyordu. `dropped_total:1240` (kalici kayip, bg-ask) ve
+// `shards_silent:2` (olu CLOB parcasi), `rtds_restarts_silence:1` ile
+// birlikteyken tamamen gorunmez oluyordu - ve sayac MONOTON oldugu icin
+// maskeleme surec omru boyunca geri donmuyordu. Dagilmis bir if zinciri,
+// hangi durumun hangisinden once geldigini hicbir yerde YAZMIYOR.
+//
+// Bu setup tablosu listenin AYNASIDIR: feed.js'e yeni bir durum eklemek,
+// buraya da bir kurulum yazmaya ve SIRALAMADA YER SECMEYE mecbur birakir.
+
+const base = () => ({
+  connected: true,
+  health: {
+    ok: true,
+    last_book_ts: ago(1),
+    last_price_ts: ago(1),
+    collector: {
+      clob_streaming: true, shards_tracked: 6, shards_silent: 0,
+      dropped_total: 0, dropped_rows: {}, sink_failures: {},
+      price_symbols_tracked: 4, price_symbols_silent: 0,
+      price_silent_s: 1, price_silent_max_s: 1, price_never_ticked: false,
+      uptime_s: 3600, price_startup_grace_s: 60,
+      rtds_restarts_silence: 0, rtds_restarts_error: 0, rtds_restarts_other: 0,
+      rtds_silence_threshold_s: 60, last_rtds_cut_age_s: null,
+    },
+  },
+});
+
+const SETUPS = {
+  baglanti_yok: (c) => { c.connected = false; return c; },
+  veri_durdu: (c) => {
+    c.health.last_book_ts = ago(600); c.health.last_price_ts = ago(600); return c;
+  },
+  satir_kaybi: (c) => {
+    c.health.collector.dropped_total = 1240;
+    c.health.collector.dropped_rows = { books: 1240 };
+    return c;
+  },
+  spot_sustu: (c) => { c.health.last_price_ts = ago(600); return c; },
+  defter_durdu: (c) => { c.health.last_book_ts = ago(600); return c; },
+  spot_kismi_sessiz: (c) => {
+    c.health.collector.price_symbols_silent = 3;
+    c.health.collector.price_silent_max_s = 3600;
+    return c;
+  },
+  parca_sessiz: (c) => { c.health.collector.shards_silent = 2; return c; },
+  spot_kesiliyor: (c) => {
+    c.health.collector.rtds_restarts_silence = 7;
+    c.health.collector.last_rtds_cut_age_s = 5;
+    return c;
+  },
+  spot_kesilmisti: (c) => {
+    c.health.collector.rtds_restarts_silence = 1;
+    c.health.collector.last_rtds_cut_age_s = 9 * 3600;
+    return c;
+  },
+  arsiv_kilitli: (c) => {
+    c.health.ok = false;
+    c.health.last_book_ts = null; c.health.last_price_ts = null;
+    return c;
+  },
+  arsiv_bos: (c) => {
+    c.health.last_book_ts = null; c.health.last_price_ts = null;
+    c.health.collector.price_silent_s = null;
+    c.health.collector.price_silent_max_s = null;
+    c.health.collector.price_never_ticked = true;
+    c.health.collector.uptime_s = 5;
+    return c;
+  },
+  arsivliyor: (c) => c,
+};
+
+const of = (ctx) => headerStatus(ctx.health, ctx.connected, NOW);
+
+test("her baslik durumunun sıralamada bir yeri VAR", () => {
+  // Listeye yeni bir durum eklemek, siddet sirasinda yer secmeyi ZORUNLU
+  // kilar: aksi halde yeni dal, kendisinden ciddi olanlarin onune
+  // sessizce gecebilir - olculen kusurun tam sekli.
+  assert.deepEqual(Object.keys(SETUPS), HEADER_SEVERITY);
+});
+
+test("her durum TEK BASINA kuruldugunda basligi kendisi yazar", () => {
+  for (const id of HEADER_SEVERITY) {
+    assert.equal(of(SETUPS[id](base())).id, id, `tek basina: ${id}`);
+  }
+});
+
+test("daha ciddi durum, daha hafifiyle BIRLIKTEYKEN de basligi yazar", () => {
+  for (let i = 0; i < HEADER_SEVERITY.length; i += 1) {
+    for (let j = i + 1; j < HEADER_SEVERITY.length; j += 1) {
+      // Once HAFIF olani kur, sonra CIDDI olani: maskeleme ancak bu
+      // yonde olur.
+      const ctx = SETUPS[HEADER_SEVERITY[i]](SETUPS[HEADER_SEVERITY[j]](base()));
+      const rank = HEADER_SEVERITY.indexOf(of(ctx).id);
+      assert.ok(rank <= i,
+        `${HEADER_SEVERITY[j]} + ${HEADER_SEVERITY[i]} -> ${of(ctx).id}`);
+    }
+  }
+});
+
+test("hicbir durum, kendisinden hafif bir durumun DETAYINI yutmaz", () => {
+  // Basligi tek bir durum yazar ama detay HEPSINI anlatir: 1240 kalici
+  // satir kaybi, dunku tek bir yeniden baglanmanin arkasinda kaybolmaz.
+  const ctx = SETUPS.spot_kesiliyor(SETUPS.satir_kaybi(base()));
+  const st = of(ctx);
+  assert.equal(st.id, "satir_kaybi");
+  assert.match(st.detail, /1240/);
+  assert.match(st.detail, /7/);
+});
+
+test("nokta rengi de sirayla UYUMLU: liste asagi indikce sakinlesir", () => {
+  // Siddet sirasi ile renk sirasi ayrisirsa, listede yukari tasinan bir
+  // durum basligi SAKINLESTIREBILIR (olculen: bg-ask -> bg-warn).
+  const rank = { "bg-ask": 0, "bg-warn": 1, "bg-faint": 2, "bg-bid": 3 };
+  let previous = -1;
+  for (const id of HEADER_SEVERITY) {
+    const dot = rank[of(SETUPS[id](base())).dot];
+    assert.ok(dot >= previous, `${id} rengi sirayi bozuyor`);
+    previous = dot;
+  }
+});
+
+test("KISMI spot sessizligi basligi yesil birakamaz", () => {
+  // Olculen: btcusdt akarken eth/sol/xrp BIR SAATTIR olu iken baslik
+  // "arsivliyor"/bg-bid idi - hepsi saglikliyken uretilen satirla BAYT
+  // BAYT AYNI. Serit "1/4 sembol" diye uyarirken en sakin okuma yesildi.
+  const st = of(SETUPS.spot_kismi_sessiz(base()));
+  assert.notEqual(st.text, "arşivliyor");
+  assert.notEqual(st.dot, "bg-bid");
+  assert.match(st.detail, /3/);
+});
+
+test("DUNKU tek bir kesinti, SIMDIKI ZAMAN cumlesi kurduramaz", () => {
+  const now = of(SETUPS.spot_kesiliyor(base()));
+  const old = of(SETUPS.spot_kesilmisti(base()));
+  assert.notEqual(now.text, old.text);
+  // Ama eski olay da KAYBOLMAZ: sayac hala yaziliyor.
+  assert.match(old.detail, /1/);
+});
+
+test("arsiv kilitliyken kesinti sayaci HALA sorulur", () => {
+  // Olculen: `ok:false` dali erken donup `rtdsRestartCell`'i hic
+  // cagirmiyordu. DuckDB tek yazarli, yani bu sistemin EN SIK bulundugu
+  // durum - ve 40 kesintiden tek kelime cikmiyordu.
+  const st = of(SETUPS.spot_kesiliyor(SETUPS.arsiv_kilitli(base())));
+  assert.match(st.detail, /7/);
+  assert.match(st.detail, /kilid|kilit/i);
 });

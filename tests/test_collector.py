@@ -1758,3 +1758,32 @@ def test_every_published_feed_status_field_is_read_by_a_surface(tmp_path):
     assert not stale, f"artik yayinlanmayan alanlar icin gerekce var: {sorted(stale)}"
     # Ve gerekce BOS OLAMAZ.
     assert all(len(reason) > 40 for reason in _UNREAD_BY_DESIGN.values())
+
+
+def test_the_cut_counter_carries_its_own_freshness(tmp_path):
+    """Kumulatif bir sayac SIMDIKI ZAMAN cumlesi kuramaz.
+
+    "Son bir saatte 40 kez kesildi" ile "9 saat once bir kez kesildi"
+    ayni sayaci uretiyor; baslik ikisine de "spot akisi kesiliyor" -
+    SIMDIKI ZAMAN - diyordu. Cumlenin kurulabilmesi icin sayacin yaninda
+    SIMDIKI ZAMANA ait bir olcu durmali.
+
+    Olcu KESINTILERIN yasi: baglanti hatasi ("ag dustu") olagan bir ag
+    olayidir ve akisin kesildigini soylemez.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    assert c.feed_status()["last_rtds_cut_age_s"] is None
+
+    c.handle_rtds_restart(collector.rtds.RESTART_ERROR)
+    assert c.feed_status()["last_rtds_cut_age_s"] is None
+
+    c.handle_rtds_restart(collector.rtds.RESTART_SILENCE)
+    assert c.feed_status()["last_rtds_cut_age_s"] < 1.0
+
+    # Taninmayan bir sebep de kesintidir: sessizce "eski" sayilamaz.
+    c._rtds_last_cut = time.monotonic() - 9 * 3600
+    assert c.feed_status()["last_rtds_cut_age_s"] >= 9 * 3600
+    c.handle_rtds_restart("proxy-reset")
+    assert c.feed_status()["last_rtds_cut_age_s"] < 1.0
+    archive.close()
