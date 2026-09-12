@@ -739,3 +739,28 @@ def test_every_UNMEASURABLE_reason_is_reachable_and_named_separately():
     assert produced == set(UNMEASURABLE_REASONS), (
         f"uretilemeyen sebep: {sorted(set(UNMEASURABLE_REASONS) - produced)}; "
         f"kumede olmayan: {sorted(produced - set(UNMEASURABLE_REASONS))}")
+def test_a_run_with_no_drops_does_not_claim_anything_about_dropped_markets():
+    """SIFIR market hakkinda "hepsi OLCULDU" cumlesi kurulamaz.
+
+    OLCULEN KUSUR: `by_unmeasurable` bos oldugunda `describe()` her
+    zaman "olculemeyen aralik yok: dusen her market kendi araliginda
+    OLCULDU" basiyordu - HIC dusen market olmadiginda da. O kosumda
+    rapor ayni anda hem "dusen her market olculdu" hem "dusen market
+    yok" diyordu: bos bir kume hakkinda kurulan olumlu bir cumle, sifir
+    olcumu tam kapsama gibi gosteriyordu.
+
+    UC HAL, UC AYRI CUMLE: dusen yok / dustu ve hepsi olculdu / bazisi
+    olculemedi.
+    """
+    empty = _audit_of([])
+    assert not empty.dropped
+    text = empty.describe()
+    assert "dusen her market" not in text, text
+    line = next(x for x in text.splitlines()
+                if x.startswith("olculemeyen aralik"))
+    assert "dusen market YOK" in line, line
+
+    # ...ve gercekten dusen ama hepsi olculen bir kosumda cumle DURUYOR.
+    measured_drop = _row("stale_spot", WINDOW_SPOT, None, VERDICT_EXPLAINED)
+    text = _audit_of([measured_drop]).describe()
+    assert "dusen her market kendi araliginda OLCULDU" in text, text

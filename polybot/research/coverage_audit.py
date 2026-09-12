@@ -635,13 +635,21 @@ class CoverageAudit:
             for cause, count in sorted(self.by_unmeasurable.items(),
                                        key=lambda kv: (-kv[1], kv[0])):
                 lines.append(f"    {cause:<32} {count}")
-        else:
+        elif self.dropped:
             # BOLUMUN YOKLUGU ile "hicbiri olculemedi degil" ayni sey
             # DEGIL. Ustteki tablolar (`aile`, `aralik`) kosulsuz
             # basiliyor; bu bolum sessizce atlansaydi okuyan "sayildi mi"
             # diye soramazdi.
             lines.append("olculemeyen aralik yok: dusen her market kendi "
                          "araliginda OLCULDU")
+        else:
+            # HIC DUSEN MARKET YOKKEN "dusen her market OLCULDU" demek,
+            # BOS BIR KUME hakkinda olumlu bir cumle kurmaktir: sifir
+            # olcum, tam kapsama gibi okunurdu. Ustelik rapor o kosumda
+            # ayni anda "dusen market yok" da diyordu - birbirini
+            # yalanlayan iki satir.
+            lines.append("olculemeyen aralik yok: dusen market YOK, yani "
+                         "olculecek bir aralik da yok")
         lines.append("sebep dagilimi:")
         for reason, count in sorted(self.by_reason.items(),
                                     key=lambda kv: (-kv[1], kv[0])):
