@@ -210,12 +210,19 @@ def brier_by_bucket(
     out: dict[str, BucketBrier] = {}
     for name in BUCKET_ORDER:
         rows = groups.pop(name, [])
-        if rows:
-            outcomes = [o.outcome for o in rows]
-            out[name] = BucketBrier(
-                len(rows),
-                brier_score([o.market_prob for o in rows], outcomes),
-                brier_score([o.model_prob for o in rows], outcomes))
+        # BOS KOVA DA DONER - `reliability_curve` ile ayni gerekce:
+        # kotasyonun HIC bulunmadigi bolge, raporu okuyan icin en
+        # degerli bilgidir. Atlanirsa, kotasyonlarin %100'unun bayat
+        # oldugu bir kosum (olculen medyan defter yasi 12,8 sn, taze
+        # esigi 2,0 sn) "tek kova" diye EN SAKIN satiri yazdirir.
+        if not rows:
+            out[name] = BucketBrier(0, None, None)
+            continue
+        outcomes = [o.outcome for o in rows]
+        out[name] = BucketBrier(
+            len(rows),
+            brier_score([o.market_prob for o in rows], outcomes),
+            brier_score([o.model_prob for o in rows], outcomes))
     for name, rows in sorted(groups.items()):
         # Taninmayan bir kova SESSIZCE dusmez: `book_sides`e yeni bir
         # deger eklenip burasi guncellenmezse o gozlemler raporda hic
@@ -489,11 +496,21 @@ class ProofGateReport:
             edge = ("yok" if stat.edge is None else f"{stat.edge:+.5f}")
             lines.append(f"    {name:<20} n={stat.n:<6} piyasa={market}"
                          f"  model={model}  model-piyasa={edge}")
-        measured = [b.market_brier for b in buckets.values()
-                    if b.market_brier is not None]
-        if len(measured) < 2:
-            lines.append("    (tek kova - karsilastirilacak fark yok)")
+        filled = [name for name, b in buckets.items()
+                  if b.market_brier is not None]
+        if len(filled) < 2:
+            # TEK KOVA SESSIZ BIR SONUC DEGIL. Butun kotasyonlarin ayni
+            # kovadan gelmesi, 1. sartin piyasa tarafinin tek bir
+            # yastan/genislikten olculdugu anlamina gelir; hangi kovalarin
+            # BOS oldugu da yazilir, cunku esas bilgi odur.
+            empty = ", ".join(name for name in BUCKET_ORDER
+                              if name not in filled)
+            where = filled[0] if filled else "hicbir kova"
+            lines.append(f"    TEK KOVA: gozlemlerin tamami {where} "
+                         f"kovasinda; {empty} BOS - kovalar arasi fark "
+                         "olculemedi.")
             return lines
+        measured = [buckets[name].market_brier for name in filled]
         spread = max(measured) - min(measured)
         verdict = ("KOVALAR AYRISIYOR: piyasa tarafi tek bir sayiyla "
                    "ozetlenemez" if spread >= BUCKET_BRIER_GAP

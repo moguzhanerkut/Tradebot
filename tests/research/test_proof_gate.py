@@ -701,3 +701,39 @@ def test_the_one_sided_freshness_boundary_is_the_two_sided_one(tmp_path):
     buckets = brier_by_bucket(obs)
     assert buckets["tek_tarafli_taze"].n == 1
     assert buckets["tek_tarafli_bayat"].n == 1
+
+
+def test_known_buckets_are_reported_even_when_empty():
+    """BOS kova da doner: modelin/piyasanin HIC kotasyon uretmedigi
+    bolge, raporu okuyan icin en degerli bilgidir.
+
+    Olculen kosumda medyan defter yasi 12,8 saniye, taze esigi 2,0
+    saniye: taze kova HIC bulunmayabilir. Atlanirsa rapor "tek kova"
+    diyip susuyordu - yani kotasyonlarin %100'unun BAYAT oldugu kosum,
+    en sakin satiri yazdiriyordu.
+    """
+    buckets = brier_by_bucket(_bucketed(4, sides="two_sided", age_s=25.0,
+                                        market_prob=0.6))
+    assert set(buckets) == {"cift_tarafli_taze", "cift_tarafli_bayat",
+                            "tek_tarafli_taze", "tek_tarafli_bayat"}
+    assert buckets["cift_tarafli_taze"].n == 0
+    assert buckets["cift_tarafli_taze"].market_brier is None
+    assert buckets["cift_tarafli_taze"].edge is None
+    assert buckets["cift_tarafli_bayat"].n == 4
+
+
+def test_a_run_with_only_stale_quotes_says_so_loudly(tmp_path):
+    """Butun kotasyonlar bayatken rapor bunu ACIKCA yazmali.
+
+    Eski hali "(tek kova - karsilastirilacak fark yok)" idi: olculebilir
+    bir carpitmanin EN SAKIN cumlesi. Taze kotasyonun HIC olmadigi bir
+    kosumda 1. sartin piyasa tarafi tek bir yastan geliyor demektir.
+    """
+    report = _gate_with_n_markets(tmp_path, n=24)
+    stale = tuple(_bucketed(40, sides="two_sided", age_s=25.0,
+                            market_prob=0.6))
+    text = replace(report, observations=stale).describe()
+
+    assert "n=0" in text
+    assert "TEK KOVA" in text
+    assert "cift_tarafli_taze" in text
