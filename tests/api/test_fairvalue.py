@@ -280,6 +280,55 @@ def test_one_sided_book_has_no_mid(tmp_path):
     assert all(p["mid"] is None for p in body["points"])
 
 
+def test_a_one_sided_instant_uses_the_last_two_sided_book_in_the_window(
+        tmp_path):
+    """Kanit kapisi ile grafik AYNI kurali uygular.
+
+    Kapi tek tarafli bir ani bayatlik penceresindeki en yeni iki tarafli
+    goruntuden okuyor (bkz. `calibration._book_top`). Grafik bunu
+    yapmasaydi, kapinin OLCTUGU bir market panoda "kotasyon yok" diye
+    gorunurdu - ayni veri, iki farkli cevap.
+    """
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    for offset in range(-TWAP_S, HORIZON_S + 1, 5):
+        ts = S + timedelta(seconds=offset)
+        # Her 30 saniyede bir iki tarafli, arasinda yalnizca alis tarafi.
+        two_sided = offset % 30 == 0
+        a.write_book(BookSnapshot(
+            ts, "tok_up", [BookLevel(0.48, 100.0)],
+            [BookLevel(0.52, 100.0)] if two_sided else [],
+            int(ts.timestamp() * 1000)))
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=20).json()
+    a.close()
+    assert body["market_skipped"].get("one_sided_book", 0) == 0
+    assert all(p["mid"] == pytest.approx(0.5) for p in body["points"])
+    # Kullanilan goruntunun yasi HER NOKTADA duruyor: daha eski bir
+    # kotasyon en tazesi gibi gorunmemeli.
+    assert max(p["book_age_s"] for p in body["points"]) > 0
+
+
+def test_a_grid_edge_one_sided_book_is_quoted_and_named(tmp_path):
+    """Alis 0.999'da ve satis izgarada YOK: kotasyon tek tick genisliginde."""
+    a = Archive(tmp_path, flush_every=100_000)
+    a.write_market(_market())
+    _ticks(a, -TWAP_S, HORIZON_S)
+    for offset in range(-TWAP_S, HORIZON_S + 1, 5):
+        ts = S + timedelta(seconds=offset)
+        a.write_book(BookSnapshot(ts, "tok_up", [BookLevel(0.999, 100.0)], [],
+                                  int(ts.timestamp() * 1000)))
+    a.flush()
+    body = _get(TestClient(create_app(a)), points=20).json()
+    a.close()
+    assert body["market_skipped"].get("one_sided_book", 0) == 0
+    assert all(p["mid"] == pytest.approx(0.9995) for p in body["points"])
+    # EKSIK TARAF GOZLENMIS BIR EMIR DEGIL. `book_sides` bunu soyleyen tek
+    # alan; olmasaydi 1.0'lik bir "satis" gercek bir emir gibi okunurdu.
+    assert all(p["book_sides"] == "bid_only" for p in body["points"])
+
+
 def test_side_selects_the_token(client):
     body = _get(client, side="down", points=5).json()
     assert body["token_id"] == "tok_down"

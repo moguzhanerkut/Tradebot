@@ -34,7 +34,11 @@ const TEXT = {
   // --- defter (piyasa tarafi)
   no_book: "bu token için hiç defter satırı yok",
   stale_book: "defter bayat — akış durmuş",
-  one_sided_book: "defterin tek tarafı dolu — orta fiyat yok",
+  // Tek taraflilik TEK BASINA atlama sebebi DEGIL: bayatlik penceresinde
+  // iki tarafli bir goruntu varsa o kullanilir, eksik taraf izgarada
+  // imkansizsa (alis 0,999) kotasyon tek tick genisligindedir. Bu etiket
+  // artik yalnizca GERIYE KALANI anlatiyor.
+  one_sided_book: "defterin tek tarafı dolu — eksik taraf geniş bir aralık bırakıyor",
   bad_book_price: "defter fiyatı 0-1 dışında ya da çapraz",
 
   // --- kalibrasyon: gozleme donusmeyen marketler

@@ -18,11 +18,12 @@ import math
 
 import pytest
 
-from polybot.research.calibration import ResearchConfig
+from polybot.research.calibration import Observation, ResearchConfig
 from polybot.research.proof_gate import (
     DEFAULT_QUOTE_SIZE,
     GateConfig,
     GateFailure,
+    build_orders,
     main,
     pnl_null_sigma,
     quote_for,
@@ -35,7 +36,22 @@ from tests.research.synthetic import (
     build_archive,
     last_range_end,
 )
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+
+
+def _observation(**kwargs) -> Observation:
+    """Tek bir gozlem; yalnizca sinanan alanlar verilir."""
+    at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    fields = dict(
+        market_id="m0", slug="btc-updown-15m-0", token_up="up0",
+        token_down="dn0", range_start=at, range_end=at + timedelta(seconds=900),
+        decided_at=at + timedelta(seconds=810), outcome=1, model_prob=0.9,
+        market_prob=0.9995, convention="spot_at_open", sigma=1e-4,
+        spot=65536.0, strike=65000.0, book_bid=0.999, book_ask=1.0,
+        vol_ticks=13, vol_span_s=120.0,
+    )
+    fields.update(kwargs)
+    return Observation(**fields)
 
 # mid=0.500 defterinde (alis 0.495 / satis 0.505) strateji satis tarafini
 # 0.001 iyilestirerek 0.504'e alis koyar. Burada BAGIMSIZ olarak yazildi:
@@ -528,6 +544,22 @@ def test_zero_required_markets_is_rejected_not_treated_as_enough():
         GateConfig(min_coverage=0.0)
     with pytest.raises(ValueError):
         GateConfig(quote_margin=0.6)
+
+
+def test_no_order_is_placed_against_a_grid_bounded_one_sided_book():
+    """Izgara kenarindaki tek tarafli defterde KOTASYON VERILEMEZ.
+
+    Alis 0.999'da ve satis tarafi izgarada yoksa, defteri iyilestiren bir
+    maker emri de yoktur: alis icin 0.999'un ustu, satis icin 0.999'un
+    kendisi gerekirdi ve ikisi de gecersiz. Bu bir VERI EKSIGI degil bir
+    KARARDIR - market gozlem olarak sayilir (piyasanin kotasyonu tek tick
+    genisliginde bilinir), ama emirsiz kalir.
+
+    Alternatif - `quote_for`i 1.0'lik bir "satis" ile cagirmak - orada
+    `ValueError` uretirdi; yani kapi, olctugu markette carpardi.
+    """
+    obs = _observation(book_bid=0.999, book_ask=1.0, book_sides="bid_only")
+    assert build_orders([obs], GateConfig()) == {}
 
 
 def test_quote_rejects_a_crossed_book():

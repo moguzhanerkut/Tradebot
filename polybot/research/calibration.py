@@ -149,6 +149,15 @@ DEFAULT_FOLDS = 4
 DEFAULT_MIN_TRAIN = 100
 DEFAULT_MIN_TEST = 50
 
+# Polymarket CLOB'un fiyat izgarasi. Gecerli emir fiyatlari 0.001 ile
+# 0.999 arasindadir; 1.0 (ve 0.0) izgara DISIDIR.
+#
+# BU SABIT BIR ESIK DEGIL, BIR OLCUM: `_book_top` tek tarafli bir
+# defterin eksik tarafinin GELMEDIGINI mi yoksa OLAMAYACAGINI mi
+# ayirmak icin kullaniyor. Alis 0.999'daysa uzerinde gecerli fiyat
+# kalmamistir - o defterin satis tarafi eksik degildir, imkansizdir.
+CLOB_PRICE_TICK = 0.001
+
 
 class ExcludeReason(StrEnum):
     """Bir marketin gozleme DONUSMEME sebepleri.
@@ -167,7 +176,11 @@ class ExcludeReason(StrEnum):
     NO_FAIR_VALUE = "no_fair_value"          # sebebi okunamadi (asagiya bkz.)
     NO_BOOK = "no_book"                      # token icin hic defter satiri yok
     STALE_BOOK = "stale_book"                # en yeni goruntu esikten eski
-    ONE_SIDED_BOOK = "one_sided_book"        # alis ya da satis tarafi bos
+    # Bayatlik penceresinin TAMAMINDA iki tarafli goruntu yok VE en yeni
+    # goruntunun var olan tarafi izgara kenarinda degil: piyasanin fiyati
+    # bir aralikta, ama o aralik bir kotasyon sayilamayacak kadar genis.
+    # Bkz. `_book_top`.
+    ONE_SIDED_BOOK = "one_sided_book"
     BAD_BOOK_PRICE = "bad_book_price"        # 0-1 disi ya da capraz defter
 
 
@@ -211,6 +224,14 @@ class Observation:
     `vol_ticks` ve `vol_span_s` DENETIM icindir (Gorev 5'in R1'i): sigma'nin
     besleme yogunlugundan kirlenip kirlenmedigi ancak sigma ile tick
     yogunlugu YAN YANA durursa gorulebilir.
+
+    `book_sides` ve `book_age_s` de DENETIM icindir ve AYNI sebeple:
+    `market_prob` uc ayri yoldan gelebiliyor (karar anindaki iki tarafli
+    defter; ayni pencerede daha eski bir iki tarafli defter; izgara
+    kenarindaki tek tarafli defter). Ucu de gecerli ama AYNI DEGIL, ve
+    tek bir `market_prob` sayisi ucunu de ayni sekle sokardi. `book_ask`
+    1.0 ya da `book_bid` 0.0 ise o taraf GOZLENMIS bir emir degil izgara
+    sinriridir - `book_sides` bunu soyleyen tek alandir.
     """
 
     market_id: str
@@ -231,6 +252,9 @@ class Observation:
     book_ask: float
     vol_ticks: int
     vol_span_s: float
+    # "two_sided" | "bid_only" | "ask_only"
+    book_sides: str = "two_sided"
+    book_age_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -397,6 +421,39 @@ class _FairValueReasons(logging.Handler):
 
 
 @dataclass(frozen=True)
+class BookQuote:
+    """Piyasanin `at` anindaki kotasyonu - ve o kotasyonun NEREDEN geldigi.
+
+    `sides`:
+        "two_sided" : gozlenmis alis VE satis. `age_s` kullanilan
+                      goruntunun yasi; 0 degilse kotasyon karar aninin
+                      kendisinden degil, ayni bayatlik penceresindeki daha
+                      eski bir goruntuden geliyor.
+        "bid_only"  : satis tarafi IZGARADA YOK (alis izgaranin son
+                      basamaginda). `ask` 1.0'dir ve gozlenmis bir emir
+                      DEGILDIR, izgara sinridir.
+        "ask_only"  : ayni sey ters yonde; `bid` 0.0'dir.
+
+    `mid` uc durumda da ayni bicimde hesaplanir, ama uc durum AYNI DEGIL
+    ve `sides` olmadan ayirt edilemezlerdi.
+    """
+
+    bid: float
+    ask: float
+    age_s: float
+    sides: str
+
+    @property
+    def mid(self) -> float:
+        return (self.bid + self.ask) / 2.0
+
+    @property
+    def width(self) -> float:
+        """Piyasa fiyatinin icinde bulundugu araligin genisligi."""
+        return self.ask - self.bid
+
+
+@dataclass(frozen=True)
 class ResearchData:
     """Arsivden BIR KEZ okunan her sey.
 
@@ -409,7 +466,7 @@ class ResearchData:
     outcomes: Mapping[str, int]
     decisions: Mapping[str, datetime]
     ticks: Mapping[str, tuple[PriceTick, ...]]
-    book_top: Mapping[str, tuple[float, float]]
+    book_top: Mapping[str, BookQuote]
     excluded: Mapping[str, int]
     filtered: Mapping[str, int]
     markets_seen: int
@@ -427,16 +484,78 @@ _MARKETS_SQL = (
 )
 
 
+def quote_from_snapshot(
+    bids: Sequence[float], asks: Sequence[float]
+) -> tuple[float, float, str] | str:
+    """TEK bir defter goruntusunden kotasyon: `(bid, ask, sides)` ya da sebep.
+
+    IKI YUZEY, TEK KURAL. Ayni karar hem kanit kapisinda
+    (`_book_top`) hem panonun fair value grafiginde
+    (`api/server.py::_top_at`) veriliyor. Iki yerde iki kopya dursaydi
+    biri degistiginde oteki sessizce eski kurala gore cizmeye devam
+    ederdi - ve grafik, kapinin olctugu marketi "kotasyon yok" diye
+    gosterirdi.
+
+    Donusler:
+        (bid, ask, "two_sided")  gozlenmis iki taraf
+        (bid, 1.0, "bid_only")   satis izgarada YOK (alis son basamakta)
+        (0.0, ask, "ask_only")   alis izgarada YOK (satis ilk basamakta)
+        ExcludeReason            olculemez; sebebiyle
+    """
+    if bids and asks:
+        bid, ask = max(bids), min(asks)
+        if not (0.0 < bid < 1.0 and 0.0 < ask < 1.0) or ask <= bid:
+            return str(ExcludeReason.BAD_BOOK_PRICE)
+        return bid, ask, "two_sided"
+    if bids and not asks:
+        bid = max(bids)
+        # Alis izgaranin son basamagindaysa uzerinde gecerli bir satis
+        # fiyati KALMAMISTIR: eksik taraf gelmemis degil, imkansiz.
+        if 1.0 - CLOB_PRICE_TICK <= bid < 1.0:
+            return bid, 1.0, "bid_only"
+        return str(ExcludeReason.ONE_SIDED_BOOK)
+    if asks and not bids:
+        ask = min(asks)
+        if 0.0 < ask <= CLOB_PRICE_TICK:
+            return 0.0, ask, "ask_only"
+        return str(ExcludeReason.ONE_SIDED_BOOK)
+    return str(ExcludeReason.ONE_SIDED_BOOK)
+
+
 def _book_top(
     archive: Archive, token_id: str, at: datetime, max_staleness_s: float
-) -> tuple[tuple[float, float] | None, str | None, int]:
-    """`at` anindaki en iyi alis/satis; yoksa (None, sebep, sorgu sayisi).
+) -> tuple[BookQuote | None, str | None, int]:
+    """`at` anindaki piyasa kotasyonu; yoksa (None, sebep, sorgu sayisi).
 
     IKI AYRI SORU, IKI AYRI SEBEP. "Bu token icin hic defter satiri yok"
     (toplayici o token'i hic gormedi) ile "en yeni goruntu cok eski"
     (akis oldu) bambaska arizalardir. Tek bir alt sinirli sorgu ikisini de
     bos donerdi; bu yuzden bos donerse sinirsiz bir `max(ts)` sorgusu
     ayrimi yapar - ve YALNIZCA o zaman kosar, saglikli yolda maliyeti yok.
+
+    PENCERE ARANIR, PENCERENIN SON SATIRINA BAKILMAZ. `max_staleness_s`
+    zaten "bu kadar eski bir defter piyasanin o andaki halini temsil eder"
+    demektir. Onceki hali pencerenin YALNIZCA en yeni goruntusune bakiyor,
+    o goruntu tek tarafliysa vazgeciyordu - yani politikanin kabul ettigi
+    bir veri, uygulama ayrintisi yuzunden kullanilmiyordu. Canli arsivde
+    olculdu (2026-09-12, 316 tamamlanmis market): karar aninda tek tarafli
+    gorunen 59 marketin 32'sinde ayni 30 saniyelik pencerede iki tarafli
+    bir goruntu duruyordu (medyan yas 12,8 sn). Esik GEVSEMEDI; aranan
+    aralik onun ta kendisi.
+
+    TEK TARAFLI DEFTER HER ZAMAN OLCULEMEZ DEMEK DEGILDIR. Alis
+    `1 - CLOB_PRICE_TICK` (0.999) ise, uzerinde gecerli bir satis fiyati
+    KALMAMISTIR: o defterin satis tarafi eksik degil IMKANSIZDIR ve
+    piyasanin fiyati [0.999, 1.0] araligindadir - genisligi tek tick, yani
+    iki tarafli yolun kabul ettigi EN DAR spread kadar. Boyle marketleri
+    dusurmek, piyasanin en emin oldugu marketleri ornekten silmek ve kalan
+    ornegi belirsiz marketlere kaydirmak olurdu; %80 kapsama sarti tam da
+    bu tur bir alt kume secimine karsi var.
+
+    Alis 0.99'da ve satis yoksa durum BASKADIR: 0.991..0.999 arasi
+    fiyatlar mumkundu ve gelmedi, yani piyasanin fiyati [0.99, 1.0]
+    araligindadir. Bu bir kotasyon degil bir belirsizliktir ve
+    `one_sided_book` olarak DUSER.
     """
     floor = at - timedelta(seconds=max_staleness_s)
     rows = archive.query_params(
@@ -455,20 +574,43 @@ def _book_top(
         return None, (ExcludeReason.STALE_BOOK if exists
                       else ExcludeReason.NO_BOOK), queries
 
-    snapshot_ts = rows[0][0]
-    bids = [float(p) for ts, side, p, size in rows
-            if ts == snapshot_ts and side == "bid" and float(size) > 0.0]
-    asks = [float(p) for ts, side, p, size in rows
-            if ts == snapshot_ts and side == "ask" and float(size) > 0.0]
-    if not bids or not asks:
-        # TEK TARAFLI DEFTERDE ORTA FIYAT YOK. Var olan tarafi orta fiyat
-        # saymak, spread'i sifir varsaymak olurdu - piyasanin en bilgisiz
-        # oldugu anda en kesin fiyati uretirdi.
-        return None, ExcludeReason.ONE_SIDED_BOOK, queries
-    bid, ask = max(bids), min(asks)
-    if not (0.0 < bid < 1.0 and 0.0 < ask < 1.0) or ask <= bid:
-        return None, ExcludeReason.BAD_BOOK_PRICE, queries
-    return (bid, ask), None, queries
+    # Goruntuye gore grupla, YENIDEN ESKIYE. Sorgu zaten `ts DESC`
+    # sirali; sozluk ekleme sirasini korudugu icin ayrica siralanmaz.
+    bids: dict[datetime, list[float]] = {}
+    asks: dict[datetime, list[float]] = {}
+    for ts, side, price, size in rows:
+        if ts not in bids:
+            bids[ts], asks[ts] = [], []
+        if float(size) <= 0.0:
+            continue
+        if side == "bid":
+            bids[ts].append(float(price))
+        elif side == "ask":
+            asks[ts].append(float(price))
+
+    for ts in bids:
+        if not bids[ts] or not asks[ts]:
+            continue
+        quote = quote_from_snapshot(bids[ts], asks[ts])
+        if isinstance(quote, str):
+            # CAPRAZ DEFTER ARAMAYI BITIRIR. Devam edip daha eski saglam
+            # bir goruntu bulmak, bir sema/feed arizasini sessizce
+            # atlamak olurdu - bu modul tam da onu yapmamak icin var.
+            return None, quote, queries
+        bid, ask, sides = quote
+        return (BookQuote(bid, ask, (at - ts).total_seconds(), sides),
+                None, queries)
+
+    # Pencerenin tamaminda iki tarafli goruntu yok. Geriye tek soru
+    # kaliyor: en yeni goruntunun eksik tarafi GELMEMIS mi, yoksa
+    # izgarada OLAMAZ mi?
+    newest_ts = next(iter(bids))
+    quote = quote_from_snapshot(bids[newest_ts], asks[newest_ts])
+    if isinstance(quote, str):
+        return None, quote, queries
+    bid, ask, sides = quote
+    return (BookQuote(bid, ask, (at - newest_ts).total_seconds(), sides),
+            None, queries)
 
 
 def load_research_data(
@@ -538,7 +680,7 @@ def load_research_data(
 
     ticks = _load_ticks(archive, markets, decisions, config)
 
-    book_top: dict[str, tuple[float, float]] = {}
+    book_top: dict[str, BookQuote] = {}
     book_queries = 0
     kept: list[Market] = []
     for market in markets:
@@ -651,7 +793,7 @@ def observations_for(
                 reason = _fair_value_reason(capture.take())
                 _count(excluded, reason)
                 continue
-            bid, ask = data.book_top[market.market_id]
+            quote = data.book_top[market.market_id]
             vol_floor = at - timedelta(seconds=config.vol_lookback_s)
             vol_ticks = ticks_between(slice_, vol_floor, at)
             span = ((vol_ticks[-1].ts - vol_ticks[0].ts).total_seconds()
@@ -666,15 +808,17 @@ def observations_for(
                 decided_at=at,
                 outcome=data.outcomes[market.market_id],
                 model_prob=fair.prob_up,
-                market_prob=(bid + ask) / 2.0,
+                market_prob=quote.mid,
                 convention=candidate.convention.value,
                 sigma=fair.sigma,
                 spot=fair.spot,
                 strike=fair.strike,
-                book_bid=bid,
-                book_ask=ask,
+                book_bid=quote.bid,
+                book_ask=quote.ask,
                 vol_ticks=len(vol_ticks),
                 vol_span_s=span,
+                book_sides=quote.sides,
+                book_age_s=quote.age_s,
             ))
     finally:
         fv_log.removeHandler(capture)

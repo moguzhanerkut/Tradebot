@@ -39,6 +39,7 @@ from polybot.research.calibration import (
     ResearchConfig,
     brier_score,
     collect_observations,
+    quote_from_snapshot,
     reliability_curve,
 )
 from polybot.research.proof_gate import REQUIRED_MARKETS
@@ -237,7 +238,16 @@ def _book_series(archive, token_id: str, lo: datetime, hi: datetime):
 
 
 def _top_at(stamps, snapshots, first_ts, at: datetime, staleness_s: float):
-    """`at` anindaki en iyi alis/satis, ya da (None, SEBEP)."""
+    """`at` anindaki kotasyon: `((bid, ask), yas, sides)` ya da `(None, yas, SEBEP)`.
+
+    KURAL KANIT KAPISININKININ AYNISI ve ayni fonksiyondan geliyor
+    (`calibration.quote_from_snapshot`): bayatlik penceresi ARANIR,
+    penceredeki en yeni IKI TARAFLI goruntu kullanilir, o da yoksa en
+    yeni goruntunun eksik tarafi izgarada IMKANSIZ mi diye bakilir. Iki
+    yuzeyin ayni veriye farkli cevap vermesi - kapinin olctugu bir market
+    icin panonun "kotasyon yok" demesi - bu projenin tekrar tekrar
+    bulunan defekt seklinin ta kendisi olurdu.
+    """
     idx = bisect.bisect_right(stamps, at) - 1
     if idx < 0:
         # Cekilen pencerede bu andan once goruntu yok. IKI AYRI ARIZA:
@@ -246,21 +256,34 @@ def _top_at(stamps, snapshots, first_ts, at: datetime, staleness_s: float):
         # kovaya atilsalardi "kesif calismiyor" ile "baglanti oldu" tek
         # satirda toplanirdi - ve ikisi farkli insanlarin isi.
         if first_ts is not None and first_ts <= at:
-            return None, None, str(ExcludeReason.STALE_BOOK)
-        return None, None, str(ExcludeReason.NO_BOOK)
-    ts = stamps[idx]
-    age_s = (at - ts).total_seconds()
-    if age_s > staleness_s:
-        return None, age_s, str(ExcludeReason.STALE_BOOK)
-    bids, asks = snapshots[ts]
-    if not bids or not asks:
-        # TEK TARAFLI DEFTERDE ORTA FIYAT YOK: var olan tarafi orta
-        # saymak spread'i sifir varsaymak olurdu.
-        return None, age_s, str(ExcludeReason.ONE_SIDED_BOOK)
-    bid, ask = max(bids), min(asks)
-    if not (0.0 < bid < 1.0 and 0.0 < ask < 1.0) or ask <= bid:
-        return None, age_s, str(ExcludeReason.BAD_BOOK_PRICE)
-    return (bid, ask), age_s, None
+            return None, None, None, str(ExcludeReason.STALE_BOOK)
+        return None, None, None, str(ExcludeReason.NO_BOOK)
+    newest_age_s = (at - stamps[idx]).total_seconds()
+    if newest_age_s > staleness_s:
+        return None, newest_age_s, None, str(ExcludeReason.STALE_BOOK)
+    # Pencereyi YENIDEN ESKIYE ara; ilk iki tarafli goruntu kazanir.
+    for i in range(idx, -1, -1):
+        ts = stamps[i]
+        age_s = (at - ts).total_seconds()
+        if age_s > staleness_s:
+            break
+        bids, asks = snapshots[ts]
+        if not bids or not asks:
+            continue
+        quote = quote_from_snapshot(bids, asks)
+        if isinstance(quote, str):
+            # Capraz defter ARAMAYI BITIRIR: daha eskisine gecmek bir
+            # sema/feed arizasini sessizce atlamak olurdu.
+            return None, age_s, None, quote
+        bid, ask, sides = quote
+        return (bid, ask), age_s, sides, None
+    # Iki tarafli goruntu yok: eksik taraf GELMEDI mi, IMKANSIZ mi?
+    bids, asks = snapshots[stamps[idx]]
+    quote = quote_from_snapshot(bids, asks)
+    if isinstance(quote, str):
+        return None, newest_age_s, None, quote
+    bid, ask, sides = quote
+    return (bid, ask), newest_age_s, sides, None
 
 
 def _implied_prob_up(top: tuple[float, float], side: str) -> tuple[float, float]:
@@ -559,7 +582,7 @@ def create_app(archive, status=None, *,
                     reason = load_reason
                 else:
                     reason = capture.take() or _UNNAMED_SKIP
-                top, age_s, book_reason = _top_at(
+                top, age_s, book_sides, book_reason = _top_at(
                     stamps, snapshots, first_book_ts, at,
                     DEFAULT_MAX_BOOK_STALENESS_S)
                 if reason:
@@ -600,6 +623,12 @@ def create_app(archive, status=None, *,
                     "ask": None if quote is None else quote[1],
                     "mid": mid,
                     "book_age_s": age_s,
+                    # KOTASYON NEREDEN GELDI. "two_sided" gozlenmis iki
+                    # taraf; "bid_only"/"ask_only" eksik tarafin izgara
+                    # siniri oldugu (yani gozlenmis bir emir OLMADIGI)
+                    # anlamina gelir. Alan olmasaydi 1.0'lik bir "satis"
+                    # gercek bir emir gibi okunurdu.
+                    "book_sides": book_sides,
                     "market_skipped": book_reason,
                     # Fark yalnizca IKISI DE olcuduyse vardir.
                     # Eksik tarafi son bilinen degerle doldurmak,

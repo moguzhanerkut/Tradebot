@@ -286,3 +286,147 @@ def test_walk_forward_picks_a_candidate_deterministically(tmp_path):
         archive.close()
     assert first.selected == second.selected
     assert first.selected is not None
+
+
+# ---------------------------------------- tek tarafli defter: NE zaman kotasyon
+
+def _insert_snapshot(archive, token_id, ts, bid, ask, size=100.0):
+    """Tek bir defter goruntusu yazar; `None` verilen taraf HIC yazilmaz."""
+    seq = int(ts.timestamp() * 1000)
+    for side, price in (("bid", bid), ("ask", ask)):
+        if price is None:
+            continue
+        archive.query_params(
+            "INSERT INTO books VALUES (?,?,?,?,?,?)",
+            [ts, token_id, side, price, size, seq])
+
+
+def test_one_sided_snapshot_falls_back_to_the_newest_two_sided_one_in_window(
+        tmp_path):
+    """Karar aninin goruntusu tek tarafliysa, AYNI bayatlik penceresindeki
+    en yeni IKI TARAFLI goruntu kullanilir.
+
+    Esik degismez: `max_book_staleness_s` hala 30 saniye ve kullanilan
+    goruntu o pencerenin ICINDE. Degisen tek sey, penceredeki TEK bir
+    satira (en yenisine) bakip vazgecmek yerine pencerenin ARANMASI.
+    Canli arsivde olculdu: tek tarafli epizotlar medyan 233 saniye
+    suruyor, yani karar ani onlardan birine denk geldiginde piyasanin
+    iki tarafli kotasyonu ayni pencerede duruyor ve okunmuyordu.
+    """
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    at = decision_at(market)
+    # Karar aninin goruntusunu tek tarafli birak, 10 saniye oncesine
+    # saglam bir iki tarafli goruntu koy.
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ? AND ts = ? AND side = 'ask'",
+        [market.token_up, at])
+    _insert_snapshot(archive, market.token_up,
+                     at - timedelta(seconds=10), 0.40, 0.44)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert ExcludeReason.ONE_SIDED_BOOK not in obs.excluded
+    assert len(obs.observations) == 3
+    picked = next(o for o in obs.observations if o.market_id == market.market_id)
+    assert picked.market_prob == pytest.approx(0.42)
+    assert picked.book_sides == "two_sided"
+    # Kullanilan goruntunun YASI gozlemde durur: daha eski bir kotasyon
+    # sessizce en tazesi gibi gorunmemeli.
+    assert picked.book_age_s == pytest.approx(10.0)
+
+
+def test_one_sided_book_on_the_last_tick_of_the_grid_is_a_quote(tmp_path):
+    """Alis 0.999'da ve satis tarafi YOK: eksik taraf imkansizdir.
+
+    Izgaranin ustunde 0.999'dan buyuk gecerli fiyat yoktur, yani bu
+    defterin satis tarafi "gelmemis" degil OLAMAZ. Piyasanin fiyati
+    [0.999, 1.0] araligindadir - genisligi TEK TICK, yani kabul edilen
+    iki tarafli defterlerin en dar spread'i kadar. Boyle bir marketi
+    dusurmek, piyasanin EN EMIN oldugu marketleri ornekten silmek
+    demektir ve kalan ornek kendiliginden belirsiz marketlere kayar.
+    """
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ?", [market.token_up])
+    at = decision_at(market)
+    for offset in range(0, 60, 5):
+        _insert_snapshot(archive, market.token_up,
+                         at - timedelta(seconds=offset), 0.999, None)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert ExcludeReason.ONE_SIDED_BOOK not in obs.excluded
+    picked = next(o for o in obs.observations if o.market_id == market.market_id)
+    assert picked.market_prob == pytest.approx(0.9995)
+    assert picked.book_sides == "bid_only"
+    # Eksik taraf IZGARA SINIRI olarak duruyor; gozlenmis bir emir DEGIL
+    # ve `book_sides` tam da bu yuzden var.
+    assert picked.book_ask == pytest.approx(1.0)
+
+
+def test_one_sided_book_below_the_grid_edge_stays_dropped(tmp_path):
+    """Alis 0.99 ve satis yok: 0.991..0.999 arasi fiyatlar MUMKUNDU.
+
+    Yani eksik taraf imkansiz degil, YOK - piyasanin fiyati [0.99, 1.0]
+    araligindadir ve bu aralik bir kotasyon degil bir belirsizliktir.
+    Ortasini almak, olculmemis bir sayiyi olculmus gibi gosterirdi.
+    """
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ?", [market.token_up])
+    at = decision_at(market)
+    for offset in range(0, 60, 5):
+        _insert_snapshot(archive, market.token_up,
+                         at - timedelta(seconds=offset), 0.99, None)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1
+    assert len(obs.observations) == 2
+
+
+def test_crossed_book_in_the_window_still_alarms(tmp_path):
+    """Pencereyi aramak, CAPRAZ bir defteri sessizce atlamaya donusmemeli.
+
+    En yeni IKI TARAFLI goruntu caprazsa cevap `bad_book_price`tir;
+    arama devam edip daha eski saglam bir goruntu bulsaydi sema/feed
+    arizasi gorunmez olurdu.
+    """
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    at = decision_at(market)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ? AND ts = ?",
+        [market.token_up, at])
+    _insert_snapshot(archive, market.token_up, at, 0.60, 0.40)
+    _insert_snapshot(archive, market.token_up,
+                     at - timedelta(seconds=10), 0.40, 0.44)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.BAD_BOOK_PRICE] == 1
+
+
+def test_a_two_sided_book_outside_the_window_does_not_rescue(tmp_path):
+    """Bayatlik esigi GEVSEMEDI: penceresinin disindaki iki tarafli
+    goruntu hala kurtarmaz."""
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    at = decision_at(market)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ? AND ts = ? AND side = 'ask'",
+        [market.token_up, at])
+    _insert_snapshot(archive, market.token_up,
+                     at - timedelta(seconds=45), 0.40, 0.44)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1

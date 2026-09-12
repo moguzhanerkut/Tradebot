@@ -41,6 +41,7 @@ from types import MappingProxyType
 
 from polybot.core.types import Market
 from polybot.research.calibration import (
+    CLOB_PRICE_TICK,
     Candidate,
     Observation,
     ObservationSet,
@@ -82,7 +83,12 @@ DEFAULT_QUOTE_SIZE = 10.0
 # CLOB fiyat adimi (0.001 $). Kotasyon izgaraya OTURTULUR; izgara disi bir
 # fiyat gercekte kabul edilmez ve simulasyonda dolan bir emir gercekte hic
 # var olmazdi.
-PRICE_TICK = 0.001
+#
+# TEK KAYNAKTAN: `calibration` ayni izgarayi tek tarafli bir defterin
+# eksik tarafinin IMKANSIZ olup olmadigini sormak icin kullaniyor. Iki
+# modulde iki ayri 0.001 dursaydi biri degistiginde oteki sessizce eski
+# izgaraya gore karar vermeye devam ederdi.
+PRICE_TICK = CLOB_PRICE_TICK
 
 # Tamamlanmis marketlerin en az bu orani gozleme donusmeli.
 DEFAULT_MIN_COVERAGE = 0.80
@@ -252,6 +258,16 @@ def build_orders(
     """Gozlemlerden maker emirleri. Kenar yoksa emir YOK."""
     orders: dict[str, tuple[MakerOrder, ...]] = {}
     for obs in observations:
+        if obs.book_sides != "two_sided":
+            # TEK TARAFLI DEFTERDE KOTASYON VERILEMEZ - ve bu bir veri
+            # eksigi degil, izgaranin kendisidir: alis 0.999'daysa onu
+            # iyilestiren bir alis fiyati yoktur, satis tarafi da o
+            # seviyede carpma olurdu. Gozlem GECERLIDIR (piyasanin fiyati
+            # tek tick genisliginde biliniyor, bkz. `_book_top`) ve Brier
+            # kiyasina girer; yalnizca emri yoktur - `quote_for`a 1.0'lik
+            # bir "satis" gondermek orada `ValueError` uretirdi, yani kapi
+            # olctugu markette carpardi.
+            continue
         quote = quote_for(
             obs.model_prob, obs.book_bid, obs.book_ask,
             margin=config.quote_margin, tick=config.price_tick,
@@ -331,6 +347,20 @@ class ProofGateReport:
     def excluded_total(self) -> int:
         return sum(self.excluded.values())
 
+    def _quote_line(self) -> str:
+        """Piyasa kotasyonlarinin BILESIMI: kaci iki tarafli, kaci degil."""
+        if not self.observations:
+            return "piyasa kotasyonu: gozlem yok"
+        sides: dict[str, int] = {}
+        for obs in self.observations:
+            sides[obs.book_sides] = sides.get(obs.book_sides, 0) + 1
+        ages = sorted(o.book_age_s for o in self.observations)
+        median = ages[len(ages) // 2]
+        parts = [f"{name}={count}" for name, count in sorted(sides.items())]
+        return ("piyasa kotasyonu: " + ", ".join(parts)
+                + f"  (defter yasi medyan {median:.1f}s, "
+                f"en buyuk {ages[-1]:.1f}s)")
+
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
         head = "GECTI" if self.passed else "GECMEDI"
@@ -380,6 +410,14 @@ class ProofGateReport:
                else "  [ORNEK ICI - walk-forward secemedi]"),
             f"konvansiyonlarin GERCEKTEN ayristigi market: "
             f"{self.conventions_differ_on}",
+            # PIYASA KOTASYONU NEREDEN GELDI. Brier'in piyasa tarafi uc
+            # ayri yoldan gelebiliyor (bkz. `calibration._book_top`) ve
+            # ucu ayni sayiya dusuyor. Kotasyonlarin kacinin karar aninin
+            # kendi goruntusunden, kacinin ayni penceredeki daha eski bir
+            # goruntuden, kacinin izgara kenarindaki tek tarafli bir
+            # defterden geldigi RAPORDA durmali: aksi halde "piyasa
+            # Brier'i" satiri, nasil olculdugu gorunmeden okunur.
+            self._quote_line(),
         ]
         for name, (m_brier, k_brier) in sorted(self.per_convention.items()):
             lines.append(
