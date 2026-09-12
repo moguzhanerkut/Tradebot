@@ -1588,3 +1588,50 @@ def test_an_unknown_restart_reason_reaches_the_dashboard_too(tmp_path, caplog):
     assert any("izgarada-olmayan-sebep" in r.getMessage()
                for r in caplog.records)
     archive.close()
+
+
+def test_unrecognised_restart_reasons_are_published_one_by_one(tmp_path):
+    """`rtds_restarts_other` birden fazla sebebi TEK sayida topluyordu.
+
+    Kirilim `self.rtds_restarts` sozlugunde DURUYOR ama yayinlanmiyordu:
+    "3 bilinmeyen" yazan bir pano, tek bir sebebin uc kez mi yoksa uc
+    ayri arizanin birer kez mi oldugunu SOYLEYEMEZ. Bir onceki dalga ayni
+    sekli bir seviye yukarida kapatip bir seviye asagida yeniden yaratti.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c.handle_rtds_restart("sunucu-kapatti")
+    c.handle_rtds_restart("sunucu-kapatti")
+    c.handle_rtds_restart("proxy-reset")
+    c.handle_rtds_restart(collector.rtds.RESTART_SILENCE)
+
+    st = c.feed_status()
+    assert st["rtds_restarts_other_by_reason"] == {
+        "proxy-reset": 1, "sunucu-kapatti": 2}
+    # Bilinen ikisi kendi alanlarinda kalir: adlarini panoya gecirmek,
+    # iki dilde kopyalanmis yeni bir sabit demek olurdu.
+    assert st["rtds_restarts_silence"] == 1
+    # Toplam da DURUYOR: kirilim eklendi diye ozet sayi kaybolmamali.
+    assert st["rtds_restarts_other"] == 3
+    archive.close()
+
+
+def test_every_unrecognised_restart_is_logged_not_just_the_first(tmp_path, caplog):
+    """Sebep basina OMUR BOYU BIR KEZ loglamak, 40 kesintiyi 1 satira indirir.
+
+    Onceki hali `if reason not in self.rtds_restarts` dalinin icindeydi:
+    ikinci kesintiden itibaren sebep artik sozlukte oldugu icin log
+    susuyordu. Log satiri sayisi ile ariza sayisi arasindaki bag kopuyordu.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    with caplog.at_level(logging.ERROR):
+        c.handle_rtds_restart("proxy-reset")
+        c.handle_rtds_restart("proxy-reset")
+        c.handle_rtds_restart("proxy-reset")
+
+    hits = [r for r in caplog.records if "proxy-reset" in r.getMessage()]
+    assert len(hits) == 3
+    # Kacinci oldugu da yazilmali: "yine oldu" ile "3. kez oldu" ayri.
+    assert "3" in hits[-1].getMessage()
+    archive.close()

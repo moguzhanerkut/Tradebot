@@ -126,6 +126,11 @@ PRICE_SILENCE_S = 30.0
 # hic kurulamamistir ya da kurulup susmus ve bir kez kopartilmistir;
 # iki halde de "henuz" savunulabilir bir okuma degildir.
 PRICE_STARTUP_GRACE_S = rtds.SILENCE_TIMEOUT_S
+
+# `feed_status`in "taninan" kovalari. Tek yerde durur: sayimin ve logun
+# "bu sebebi taniyor muyuz" sorusuna AYRI cevap vermesi, tam da bu
+# dosyanin kovaladigi kusurun sekli olurdu.
+_KNOWN_RESTART_REASONS = (rtds.RESTART_SILENCE, rtds.RESTART_ERROR)
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -415,14 +420,21 @@ class Collector:
         baglanildigi icin), `price_symbols_silent` 0 kalir, baslik
         "arsivliyor" der - ve arsiv tick'lerin buyuk kismini kaybeder.
         """
-        if reason not in self.rtds_restarts:
+        known = reason in self.rtds_restarts
+        if not known:
             # Bilinmeyen sebep SESSIZCE bir kovaya atilmaz: yeni bir
             # yeniden baglanma sebebi eklenip burasi guncellenmezse sayilar
             # dogru gorunurken bir ariza sinifi gorunmez olurdu. Kendi
-            # kovasinda sayilir VE `rtds_restarts_other` ile panoya cikar.
-            log.error("RTDS yeniden baglanma sebebi taninmadi: %r", reason)
+            # kovasinda sayilir VE `rtds_restarts_by_reason` ile panoya cikar.
             self.rtds_restarts[reason] = 0
         self.rtds_restarts[reason] += 1
+        if not known or reason not in _KNOWN_RESTART_REASONS:
+            # HER KESINTI LOGLANIR, sebep basina bir kez DEGIL: eskiden
+            # bu satir "sozlukte yok mu" dalinin icindeydi, yani ikinci
+            # kesintiden itibaren susuyordu ve 40 kesinti tek satira
+            # iniyordu. Log satiri sayisi ariza sayisini tutmali.
+            log.error("RTDS yeniden baglanma sebebi taninmadi: %r (%d. kez)",
+                      reason, self.rtds_restarts[reason])
         if reason == rtds.RESTART_SILENCE:
             log.warning(
                 "RTDS sessizlikten yeniden baglandi (%d. kez): bu sure "
@@ -630,7 +642,16 @@ class Collector:
             # baglanma sebebi eklendiginde pano iki sifir gosterirdi.
             "rtds_restarts_other": sum(
                 n for reason, n in self.rtds_restarts.items()
-                if reason not in (rtds.RESTART_SILENCE, rtds.RESTART_ERROR)),
+                if reason not in _KNOWN_RESTART_REASONS),
+            # ...ve KIRILIMIN KENDISI. Toplam tek basina "uc ayri ariza
+            # birer kez mi, tek ariza uc kez mi" sorusunu cevaplayamaz;
+            # kirilim zaten bellekte duruyordu ve yalnizca yayinlanmiyordu.
+            # YALNIZCA taninmayanlar: bilinen ikisinin ADI panoya
+            # gecseydi, iki dilde kopyalanmis ve hicbir seyin zorlamadigi
+            # bir sabit daha olurdu.
+            "rtds_restarts_other_by_reason": {
+                reason: n for reason, n in sorted(self.rtds_restarts.items())
+                if reason not in _KNOWN_RESTART_REASONS},
             # Her sessizlik-yeniden-baglanmasi EN AZ bu kadar sessizlik
             # demek; panonun kaybi sure cinsinden yazabilmesi icin burada.
             "rtds_silence_threshold_s": rtds.SILENCE_TIMEOUT_S,

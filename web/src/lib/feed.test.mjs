@@ -211,3 +211,24 @@ test("taninmayan bir yeniden baglanma sebebi de hucrede gorunur", () => {
   assert.match(cell.text, /2/);
   assert.equal(cell.warn, true);
 });
+
+test("taninmayan sebeplerin KIRILIMI hucrede ADIYLA gorunur", () => {
+  // "3 bilinmeyen" tek bir sebebin uc kez mi, uc ayri arizanin birer kez
+  // mi oldugunu SOYLEYEMEZ. Kirilim toplayicida zaten duruyordu.
+  const cell = rtdsRestartCell({
+    rtds_restarts_silence: 0, rtds_restarts_error: 0, rtds_restarts_other: 3,
+    rtds_restarts_other_by_reason: { "proxy-reset": 2, "sunucu-kapatti": 1 },
+  });
+  assert.match(cell.text, /proxy-reset/);
+  assert.match(cell.text, /sunucu-kapatti/);
+  assert.deepEqual(cell.unknown, [["proxy-reset", 2], ["sunucu-kapatti", 1]]);
+  assert.equal(cell.warn, true);
+});
+
+test("kirilim yoksa hucre yine de toplami yazar", () => {
+  const cell = rtdsRestartCell({
+    rtds_restarts_silence: 0, rtds_restarts_error: 0, rtds_restarts_other: 2,
+  });
+  assert.match(cell.text, /2/);
+  assert.equal(cell.warn, true);
+});

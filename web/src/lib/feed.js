@@ -97,12 +97,22 @@ export function rtdsRestartCell(collector) {
   // Taninmayan sebep de GORUNUR: toplayiciya yeni bir yeniden baglanma
   // sebebi eklendiginde bu hucre iki sifir gostermemeli.
   const other = collector?.rtds_restarts_other ?? 0;
+  // ...ve KAC SEBEP oldugu da gorunur. "3 bilinmeyen" tek bir sebebin uc
+  // kez mi yoksa uc ayri arizanin birer kez mi oldugunu soylemez - iki
+  // ayri gerceklik, tek bir sayi. Kirilim toplayicida zaten duruyordu.
+  const unknown = Object.entries(collector?.rtds_restarts_other_by_reason ?? {})
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const named = unknown.map(([reason, n]) => `${n} ${reason}`).join(" · ");
   return {
     silence,
     error,
     other,
+    unknown,
     text: `${silence} sessizlik · ${error} hata`
-      + (other ? ` · ${other} bilinmeyen` : ""),
+      // Kirilim varsa ADLARLA, yoksa toplamla: yayinlanmamis bir kirilim
+      // sayiyi da yutmamali.
+      + (named ? ` · ${named}` : (other ? ` · ${other} bilinmeyen` : "")),
     // Sessizlik SAYILDIGI anda anlatilir; baglanti hatasi olagan bir ag
     // olayidir ve kendi basina uyari degildir.
     warn: silence > 0 || other > 0,
