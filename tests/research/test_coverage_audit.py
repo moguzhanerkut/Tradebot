@@ -26,6 +26,7 @@ from polybot.research.coverage_audit import (
     UNMEASURABLE_SYMBOL_UNMAPPED,
     UNMEASURABLE_UNMAPPED,
     UNMEASURABLE_WINDOW_NOT_OPEN,
+    VERDICT_DRIFT,
     VERDICT_EXPLAINED,
     VERDICT_MISCONFIGURED,
     VERDICT_NO_GAP,
@@ -37,6 +38,8 @@ from polybot.research.coverage_audit import (
     WINDOW_SPOT,
     WINDOW_STRIKE,
     WINDOW_UNMAPPED,
+    CoverageAudit,
+    DroppedMarket,
     audit_coverage,
     main,
     reason_family,
@@ -184,8 +187,9 @@ def test_an_unmapped_reason_does_NOT_fall_into_a_default_window():
     assert window_feed(WINDOW_UNMAPPED) == FEED_NONE
     assert verdict_for(FAMILY_OTHER, WINDOW_NONE, None) == VERDICT_OFF_FEED
     # Ve eslenmemis sebep "kesinti disi" DIYE SAYILMAZ: bilinmiyor.
-    assert verdict_for(FAMILY_OTHER, WINDOW_UNMAPPED, None) == (
-        VERDICT_UNMEASURABLE)
+    # Ustelik "olculemedi" de DEGIL - o sayacta yapilacak is YOKTUR,
+    # burada bir INSAN eslemeyi tamamlamak zorundadir.
+    assert verdict_for(FAMILY_OTHER, WINDOW_UNMAPPED, None) == VERDICT_DRIFT
     assert window_bounds(
         WINDOW_UNMAPPED, range_start=T0, range_end=T0, decided=T0,
         window_s=60.0, vol_lookback_s=600.0, book_staleness_s=30.0,
@@ -438,3 +442,67 @@ def test_the_symbol_gap_verdict_is_its_own_name_not_folded_into_others():
     assert verdict_for(
         FAMILY_PRICE, WINDOW_SPAN, None,
         unmeasurable=UNMEASURABLE_SYMBOL_UNMAPPED) == VERDICT_MISCONFIGURED
+# ---- "olculemedi" IKI FARKLI ISI birlestirmez -------------------------
+
+def _row(reason, window, unmeasurable, verdict, slug="btc-updown-15m-0"):
+    from datetime import datetime, timezone
+    return DroppedMarket(
+        market_id=reason, slug=slug,
+        decided_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        reason=reason, family=FAMILY_PRICE, feed=FEED_NONE, window=window,
+        observations=None, max_gap_s=None, unmeasurable=unmeasurable,
+        verdict=verdict)
+
+
+def _audit_of(rows):
+    by_verdict, by_unmeasurable = {}, {}
+    for r in rows:
+        by_verdict[r.verdict] = by_verdict.get(r.verdict, 0) + 1
+        if r.unmeasurable:
+            by_unmeasurable[r.unmeasurable] = (
+                by_unmeasurable.get(r.unmeasurable, 0) + 1)
+    return CoverageAudit(
+        markets_completed=len(rows) + 1, measured=1, dropped=tuple(rows),
+        by_reason={r.reason: 1 for r in rows}, by_family={FAMILY_PRICE: len(rows)},
+        by_verdict=by_verdict, by_window={}, by_unmeasurable=by_unmeasurable,
+        gate_counts={}, mismatch={}, feed_gap_s=FEED_GAP_S)
+
+
+def test_a_drift_signal_is_not_counted_as_an_ordinary_unmeasurable():
+    """OLCULEN KUSUR: `WINDOW_UNMAPPED` (`audit_ile_kapi_ayristi`,
+    `bilinmeyen_defter` -> SURUKLENME isareti, INSAN ISI) ile
+    `UNMEASURABLE_WINDOW_NOT_OPEN` (olagan, hicbir is yok) ayni
+    `by_verdict["olculemedi"]` sayacina dusuyordu; ozet DIKKAT satiri
+    ise yalnizca IKINCISINI adlandiriyordu. Yani surukleniyor olan bir
+    arac, "pencere daha acilmamis" cumlesiyle okunuyordu."""
+    assert VERDICT_DRIFT != VERDICT_UNMEASURABLE
+    assert verdict_for(FAMILY_OTHER, WINDOW_UNMAPPED, None) == VERDICT_DRIFT
+    assert verdict_for(
+        FAMILY_PRICE, WINDOW_SETTLEMENT, None,
+        unmeasurable=UNMEASURABLE_WINDOW_NOT_OPEN) == VERDICT_UNMEASURABLE
+
+
+def test_the_summary_names_each_unmeasurable_cause_with_its_own_count():
+    drift = _row("audit_ile_kapi_ayristi", WINDOW_UNMAPPED,
+                 UNMEASURABLE_UNMAPPED, VERDICT_DRIFT)
+    not_open = _row("sparse_window", WINDOW_SETTLEMENT,
+                    UNMEASURABLE_WINDOW_NOT_OPEN, VERDICT_UNMEASURABLE)
+    text = _audit_of([drift, not_open]).describe()
+    # IKI SEBEP, IKI SATIR, IKI SAYI.
+    assert UNMEASURABLE_UNMAPPED in text
+    assert UNMEASURABLE_WINDOW_NOT_OPEN in text
+    # Ve DIKKAT satirlari birbirinin isini anlatmaz.
+    drift_line = next(x for x in text.splitlines() if "SURUKLENME" in x)
+    assert UNMEASURABLE_WINDOW_NOT_OPEN not in drift_line
+    calm_line = next(x for x in text.splitlines()
+                     if "hic SINANMADI" in x)
+    assert UNMEASURABLE_UNMAPPED not in calm_line
+
+
+def test_an_audit_that_only_failed_to_measure_does_not_claim_drift():
+    """Surukleme satiri yalnizca gercekten surukleme varken basilmali:
+    her kosumda basan bir uyari, hicbir kosumda okunmaz."""
+    not_open = _row("sparse_window", WINDOW_SETTLEMENT,
+                    UNMEASURABLE_WINDOW_NOT_OPEN, VERDICT_UNMEASURABLE)
+    text = _audit_of([not_open]).describe()
+    assert "SURUKLENME" not in text

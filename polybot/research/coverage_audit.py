@@ -349,6 +349,16 @@ VERDICT_UNMEASURABLE = "olculemedi"    # olculebilir aralik yok
 # burada bir INSAN `config.assets`i duzeltmek zorundadir. Tek sayaca
 # cokselerdi, sessizce bozuk bir yapilandirma "olagan" gorunurdu.
 VERDICT_MISCONFIGURED = "yapilandirma_hatasi"
+# ...ve ARACIN KENDISI SURUKLENIYOR. Sebep esleme tablosunda YOK: ya
+# audit kapinin yolundan baska bir cevap aldi (`audit_ile_kapi_ayristi`),
+# ya da defter sebebi adlandirilamadi (`bilinmeyen_defter`).
+#
+# OLCULEN KUSUR: bu hal `olculemedi` sayacinda, "pencere daha acilmamis"
+# ile AYNI SATIRDA duruyordu ve ozet DIKKAT cumlesi yalnizca ikincisini
+# adlandiriyordu. Ikisi bambaska ISLERDIR: biri hicbir sey yapmayi
+# gerektirmez (olagan), oteki bir INSANIN eslemeyi tamamlamasini ya da
+# audit ile kapinin neden ayristigini bulmasini gerektirir.
+VERDICT_DRIFT = "surukleniyor"
 
 
 def verdict_for(
@@ -374,7 +384,10 @@ def verdict_for(
         # hangi araliga bagli oldugunu secmedi, yani ailesi de bir
         # varsayimdir; "bir kesintiden gelmiyor" demek, yapilmamis bir
         # secimi yapilmis gibi gostermek olurdu.
-        return VERDICT_UNMEASURABLE
+        #
+        # "Olculemedi" de DEGILDIR: orada yapilacak is yoktur (pencere
+        # acilmamis), burada bir INSAN ISI vardir.
+        return VERDICT_DRIFT
     if family not in GAP_FAMILIES:
         return VERDICT_OFF_FEED
     if window == WINDOW_NONE or max_gap_s is None:
@@ -445,6 +458,10 @@ class CoverageAudit:
     # Hangi aralikta kac market olculdu. Iki farkli aralik ayni etiketle
     # basilmasin diye aralik adlari burada da gorunur.
     by_window: Mapping[str, int]
+    # HANGI OLCULEMEME SEBEBI KAC KEZ. Tek bir "olculemedi" sayisi,
+    # bir SURUKLENME isaretini olagan bir "pencere acilmamis" ile ayni
+    # satira toplardi.
+    by_unmeasurable: Mapping[str, int]
     # Kapinin KENDI sayimi (sebep -> adet) ve bu audit ile FARKI.
     gate_counts: Mapping[str, int]
     mismatch: Mapping[str, tuple[int, int]]
@@ -471,6 +488,23 @@ class CoverageAudit:
     @property
     def misconfigured(self) -> int:
         return self.by_verdict.get(VERDICT_MISCONFIGURED, 0)
+
+    @property
+    def drifted(self) -> int:
+        return self.by_verdict.get(VERDICT_DRIFT, 0)
+
+    def causes_of(self, verdict: str) -> list[tuple[str, int]]:
+        """Bir hukmun ALTINDAKI olculememe sebepleri (cok -> az).
+
+        Her DIKKAT satiri YALNIZCA kendi sebeplerini adlandirir: ozet
+        cumlesi baska bir hukmun sebebini sayarsa, okuyan yanlis isi
+        yapar.
+        """
+        counts: dict[str, int] = {}
+        for d in self.dropped:
+            if d.verdict == verdict and d.unmeasurable:
+                counts[d.unmeasurable] = counts.get(d.unmeasurable, 0) + 1
+        return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
     @property
     def unexplained(self) -> int:
@@ -511,6 +545,14 @@ class CoverageAudit:
         for window, count in sorted(self.by_window.items(),
                                     key=lambda kv: (-kv[1], kv[0])):
             lines.append(f"    {window:<22} {count}")
+        if self.by_unmeasurable:
+            # OLCULEMEME SEBEPLERI AYRI AYRI. "olculemedi" tek sayisi
+            # DORT ayri gercegi tasiyor (bkz. UNMEASURABLE_*) ve ucu
+            # farkli isler gerektiriyor.
+            lines.append("olculemeyen aralik dagilimi (sebep -> adet):")
+            for cause, count in sorted(self.by_unmeasurable.items(),
+                                       key=lambda kv: (-kv[1], kv[0])):
+                lines.append(f"    {cause:<32} {count}")
         lines.append("sebep dagilimi:")
         for reason, count in sorted(self.by_reason.items(),
                                     key=lambda kv: (-kv[1], kv[0])):
@@ -535,6 +577,17 @@ class CoverageAudit:
                 f"{self.feed_gap_s:g}s'lik bir bosluk BULUNMADI. Iddia tam "
                 f"bu marketlerde TUTMUYOR: sebep akisin sessizliginde degil "
                 f"baska yerde.")
+        if self.drifted:
+            detail = ", ".join(f"{cause}={count}" for cause, count
+                               in self.causes_of(VERDICT_DRIFT))
+            lines.append(
+                f"DIKKAT - SURUKLENME: {self.drifted} market, esleme "
+                f"tablosunda KARSILIGI OLMAYAN bir sebeple dustu "
+                f"({detail or 'sebep adi yok'}). Bu marketlerin hangi "
+                f"aralikta olculecegini kimse SECMEDI; ailesi de bir "
+                f"varsayimdir. Ya audit kapinin yolundan baska bir cevap "
+                f"aliyor ya da bir sebep adlandirilamadi - ikisi de INSAN "
+                f"ISIDIR ve 'pencere henuz acilmamis' ile ayni sey DEGIL.")
         if self.misconfigured:
             assets = ", ".join(self.unmapped_assets) or "adi okunamadi"
             lines.append(
@@ -546,12 +599,19 @@ class CoverageAudit:
                 f"`config.assets`i (ya da `rtds.RTDS_SYMBOLS`i) "
                 f"duzeltmektir; bir bosluk beklemek DEGIL.")
         if self.unexplained_unmeasurable:
+            # SEBEPLER ADIYLA VE SAYISIYLA - ve YALNIZCA BU HUKMUN
+            # sebepleri. Onceki bicimde cumle sabit bir parantez
+            # tasiyordu ("pencere hic acilmamis, ya da...") ve o
+            # parantez, ayni sayaca dusen SURUKLENME isaretini de
+            # kapsiyormus gibi okunuyordu.
+            detail = ", ".join(f"{cause}={count}" for cause, count
+                               in self.causes_of(VERDICT_UNMEASURABLE))
             lines.append(
                 f"DIKKAT - {self.unexplained_unmeasurable} market bir "
                 f"kesinti ailesinden dustu AMA sebebinin bagli oldugu "
-                f"aralik OLCULEMEDI (pencere hic acilmamis, ya da sebep bir "
-                f"sessizlikle ilgili degil). Bu marketlerde iddia tutmuyor "
-                f"DEGIL - hic SINANMADI; ikisi ayri islerdir.")
+                f"aralik OLCULEMEDI ({detail or 'sebep adi yok'}). Bu "
+                f"marketlerde iddia tutmuyor DEGIL - hic SINANMADI; ikisi "
+                f"ayri islerdir.")
         if not self.dropped:
             lines.append("dusen market yok - iddia edilecek bir tavan da yok.")
         elif not self.unexplained:
@@ -704,11 +764,15 @@ def audit_coverage(
     by_family: dict[str, int] = {}
     by_verdict: dict[str, int] = {}
     by_window: dict[str, int] = {}
+    by_unmeasurable: dict[str, int] = {}
     for d in dropped:
         by_family[d.family] = by_family.get(d.family, 0) + 1
         by_verdict[d.verdict] = by_verdict.get(d.verdict, 0) + 1
         key = f"{d.feed}/{d.window}"
         by_window[key] = by_window.get(key, 0) + 1
+        if d.unmeasurable:
+            by_unmeasurable[d.unmeasurable] = (
+                by_unmeasurable.get(d.unmeasurable, 0) + 1)
 
     gate_counts = dict(obs_set.excluded)
     mismatch = {
@@ -724,6 +788,7 @@ def audit_coverage(
         by_family=MappingProxyType(by_family),
         by_verdict=MappingProxyType(by_verdict),
         by_window=MappingProxyType(by_window),
+        by_unmeasurable=MappingProxyType(by_unmeasurable),
         gate_counts=MappingProxyType(gate_counts),
         mismatch=MappingProxyType(mismatch),
         feed_gap_s=FEED_GAP_S,
