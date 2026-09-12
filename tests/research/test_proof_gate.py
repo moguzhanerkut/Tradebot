@@ -1131,6 +1131,54 @@ def test_the_stamp_says_what_it_covers(tmp_path, monkeypatch):
     assert any("modul sabiti" in x for x in head), head
 
 
+def test_the_stamp_scope_sentence_is_printed_WITHOUT_a_stamp_too(tmp_path):
+    """OLCULEN KUSUR: kapsam cumlesi `if self.non_default_thresholds:`
+    blogunun ICINDEYDI.
+
+    Kendi yorumu ("baslikta damga yoksa okuyan 'butun esikler varsayilan'
+    diye okur") tam da DAMGASIZ kosumu tarif ediyor - ama o kosumda satir
+    HIC BASILMIYORDU. Yani cumle, yalnizca baska bir esik ZATEN
+    bozulmusken gorunuyordu: en cok gerektigi yerde susuyordu.
+    """
+    import polybot.research.proof_gate as pg
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    assert dict(report.non_default_thresholds) == {}
+    text = report.describe()
+    assert "VARSAYILAN DISI ESIKLER" not in text
+    head = text.splitlines()[:4]
+    assert any("damga kapsami" in x for x in head), head
+    # KAPSAM DISI kalanlar ADIYLA yazili: "kapsam" cumlesi neyi
+    # kapsadigini soyleyip neyi KAPSAMADIGINI sessiz birakirsa,
+    # kapsamadigi sey hakkinda yine yanlis guvence verir.
+    for name in pg.UNCERTIFIED_MODULE_THRESHOLDS:
+        assert name in text, name
+
+
+def test_the_constants_the_stamp_calls_uncovered_are_really_uncovered():
+    """Kapsam disi listesi CURUYEBILIR: bir sabit onay listesine
+    alindiginda burada da durursa, damga kapsadigi seyi kapsamiyor diye
+    yazar. Ikisi de yaniltici; bag testle zorlaniyor."""
+    import importlib
+
+    import polybot.research.proof_gate as pg
+
+    modules = {
+        "proof_gate": "polybot.research.proof_gate",
+        "calibration": "polybot.research.calibration",
+        "fair_value": "polybot.pricing.fair_value",
+        "coverage_audit": "polybot.research.coverage_audit",
+    }
+    assert pg.UNCERTIFIED_MODULE_THRESHOLDS
+    for name in pg.UNCERTIFIED_MODULE_THRESHOLDS:
+        assert name not in pg._CERTIFIED_MODULE_THRESHOLDS, name
+        prefix, attr = name.rsplit(".", 1)
+        module = importlib.import_module(modules[prefix])
+        # Sabit GERCEKTEN var: silinmis bir adi "kapsam disi" diye
+        # saymak, olmayan bir riski varmis gibi gostermek olurdu.
+        assert hasattr(module, attr), name
+
+
 def test_every_covered_module_constant_has_a_certified_value():
     """Onay listesinde OLMAYAN bir canli sabit sessizce kapsam disinda
     kalmaz - damgalanir. Bu test o kuralin kendisini kilitliyor."""

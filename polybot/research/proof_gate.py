@@ -754,7 +754,15 @@ class ProofGateReport:
                 + ", ".join(f"{k}={v}" for k, v in
                             sorted(self.non_default_thresholds.items()))
                 + "]")
-            lines.append(f"[{STAMP_COVERAGE}]")
+        # KAPSAM CUMLESI DAMGADAN BAGIMSIZ VE HER ZAMAN BASILIR.
+        #
+        # OLCULEN KUSUR: bu satir yukaridaki `if` blogunun ICINDEYDI.
+        # Kendi gerekcesi ("baslikta damga yoksa okuyan 'butun esikler
+        # varsayilan' diye okur") tam da DAMGASIZ kosumu tarif ediyor -
+        # ama o kosumda satir HIC BASILMIYORDU. Yani cumle yalnizca
+        # baska bir esik ZATEN bozulmusken gorunuyordu: en cok
+        # gerektigi yerde susan bir uyari.
+        lines.append(f"[{STAMP_COVERAGE}]")
         handicap = self._freshness_handicap_line()
         if handicap is not None:
             # DAMGANIN HEMEN ALTINDA. Asagida, kova tablosunun icinde
@@ -1254,13 +1262,29 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "fair_value.MIN_REALIZED_REFERENCE_RETURNS": 30,
 })
 
+# Damganin KAPSAMADIGI ama kararlari ETKILEYEN sabitler - ADIYLA.
+#
+# Neyi kapsadigini soyleyip neyi KAPSAMADIGINI sessiz birakan bir kapsam
+# cumlesi, kapsamadigi sey hakkinda yine yanlis guvence verir: okuyan
+# "modul sabitleri damgalaniyor" cumlesinden "bu modullerdeki HER sabit"
+# anlamini cikarir. Bu uc sabit degistirilirse damga BASILMAZ.
+#
+# Liste CURUMESIN diye bir test her adin (a) gercekten var oldugunu ve
+# (b) onay listesinde OLMADIGINI zorluyor; biri onaylanirsa test duser.
+UNCERTIFIED_MODULE_THRESHOLDS = (
+    "proof_gate.EXACT_TAIL_NODE_BUDGET",
+    "fair_value.DEFAULT_VOL_LOOKBACK_S",
+    "coverage_audit.FEED_GAP_S",
+)
+
 # Damganin KENDI metni, neyi kapsadigini SOYLER. Kapsamini soylemeyen
 # bir damga, kapsamadigi sey hakkinda YANLIS GUVENCE verir: baslikta
 # damga yoksa okuyan "butun esikler varsayilan" diye okur.
 STAMP_COVERAGE = (
     "damga kapsami: GateConfig ve ResearchConfig alanlari + "
     f"{len(_CERTIFIED_MODULE_THRESHOLDS)} modul sabiti "
-    "(proof_gate, calibration, shadow.engine, shadow.fees, fair_value)")
+    "(proof_gate, calibration, shadow.engine, shadow.fees, fair_value); "
+    "KAPSAM DISI: " + ", ".join(UNCERTIFIED_MODULE_THRESHOLDS))
 
 
 def _non_default_thresholds(config: GateConfig) -> dict[str, str]:
