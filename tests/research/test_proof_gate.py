@@ -1022,3 +1022,46 @@ def test_the_report_prints_each_candidate_sigma_ratio_next_to_its_brier(tmp_path
     assert any("sigma orani=" in x for x in text.splitlines())
     assert any("SECILEN" in x for x in text.splitlines())
     assert any("secim yanliligi:" in x for x in text.splitlines())
+
+
+# --- 1. sartin farki, kovalar arasi farktan KUCUKSE - EN USTE, GURULTULU --
+
+def test_a_thin_condition_one_edge_against_diverging_buckets_is_flagged(tmp_path):
+    """Gercek kosumda 1. sart 0.0101'lik bir farkla karara baglanmisti.
+
+    Kovalar arasi piyasa Brier farki o buyuklugun ustundeyse, olculen
+    ustunluk tazelik handikabindan geliyor OLABILIR - ve rapor bunu
+    okuyanin ilk gordugu yerde soylemeli.
+    """
+    report = _gate_with_n_markets(tmp_path, n=24)
+    mixed = tuple(_bucketed(30, sides="two_sided", age_s=0.5,
+                            market_prob=0.95)
+                  + _bucketed(30, sides="two_sided", age_s=25.0,
+                              market_prob=0.5))
+    text = replace(report, observations=mixed,
+                   model_brier=0.11312, market_brier=0.12326).describe()
+    head = text.splitlines()[:3]
+    assert any("TAZELIK HANDIKABI" in x for x in head), head
+
+
+def test_a_wide_condition_one_edge_is_not_flagged(tmp_path):
+    """Fark kovalar arasi farktan BUYUKSE handikap aciklamasi yetmez;
+    satir basilmaz, yoksa okuyan onu gormemeyi ogrenir."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    mixed = tuple(_bucketed(30, sides="two_sided", age_s=0.5,
+                            market_prob=0.95)
+                  + _bucketed(30, sides="two_sided", age_s=25.0,
+                              market_prob=0.5))
+    text = replace(report, observations=mixed,
+                   model_brier=0.10, market_brier=0.80).describe()
+    assert "TAZELIK HANDIKABI" not in text
+
+
+def test_close_buckets_do_not_raise_the_handicap_flag(tmp_path):
+    report = _gate_with_n_markets(tmp_path, n=24)
+    same = tuple(_bucketed(30, sides="two_sided", age_s=0.5, market_prob=0.9)
+                 + _bucketed(30, sides="two_sided", age_s=25.0,
+                             market_prob=0.9))
+    text = replace(same and report, observations=same,
+                   model_brier=0.11312, market_brier=0.11313).describe()
+    assert "TAZELIK HANDIKABI" not in text

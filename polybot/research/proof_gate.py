@@ -658,6 +658,50 @@ class ProofGateReport:
                      f"(esik {BUCKET_BRIER_GAP:.5f}) -> {verdict}")
         return lines
 
+    def _bucket_spread(self) -> float | None:
+        """Kovalar arasindaki EN BUYUK piyasa Brier farki; olculemezse None."""
+        if not self.observations:
+            return None
+        measured = [b.market_brier for b in
+                    brier_by_bucket(self.observations).values()
+                    if b.market_brier is not None]
+        if len(measured) < 2:
+            return None
+        return max(measured) - min(measured)
+
+    def _freshness_handicap_line(self) -> str | None:
+        """1. sartin FARKI, kovalar arasi farktan KUCUKSE - EN USTE.
+
+        `calibration._book_top` bilerek 30 saniyelik bir pencere tariyor
+        ve o kurtarmanin olculmus medyan yasi 12,8 saniye; kurtardigi alt
+        kume tam olarak defteri tek tarafli olan, yani ince ve belirsiz
+        marketler. Yani handikap RASTGELE DEGIL, SECIME KORELE: modelin
+        en kolay kazandigi yerde piyasaya en bayat teklif veriliyor.
+        `model_prob` ise tick'leri `at` anina kadar goruyor.
+
+        Gercek bir kosumda 1. sart 0.12326 ile 0.11312 arasinda, yani
+        0.0101'lik bir farkla karara baglanmisti - `BUCKET_BRIER_GAP`
+        esiginin tam ustunde.
+
+        KAPININ GECME KOSULU DEGISMIYOR (kovalar ayrismasi bir "gecmedi"
+        sebebi DEGIL); bu satir yalnizca raporu okuyanin farki hangi
+        buyuklukle karsilastirmasi gerektigini soyler - ve en sakin
+        okuma bile (ilk birkac satir) onu gormeli.
+        """
+        spread = self._bucket_spread()
+        if (spread is None or spread < BUCKET_BRIER_GAP
+                or self.model_brier is None or self.market_brier is None):
+            return None
+        edge = self.market_brier - self.model_brier
+        if abs(edge) >= spread:
+            return None
+        return (
+            f"[TAZELIK HANDIKABI: 1. sartin farki {edge:+.5f}, kovalar "
+            f"arasi piyasa Brier farkindan ({spread:.5f}) KUCUK - modelin "
+            f"ustunlugu, piyasa tarafinin bayatligindan geliyor OLABILIR. "
+            f"Kapinin kosulu bundan etkilenmiyor; bu satir bir OLCU "
+            f"karsilastirmasidir.]")
+
     def _confidence_line(self) -> str:
         """Modelin piyasadan KAC KAT daha emin oldugu - gorunurluk aleti.
 
@@ -696,6 +740,12 @@ class ProofGateReport:
                 + ", ".join(f"{k}={v}" for k, v in
                             sorted(self.non_default_thresholds.items()))
                 + "]")
+        handicap = self._freshness_handicap_line()
+        if handicap is not None:
+            # DAMGANIN HEMEN ALTINDA. Asagida, kova tablosunun icinde
+            # dursaydi "GECTI" basligini okuyup birakmis biri onu hic
+            # gormezdi - ve gormesi gereken tam olarak o kisi.
+            lines.append(handicap)
         lines += [
             f"ornek buyuklugu : {self.sample_size} / {self.required_markets} market",
             f"tamamlanmis     : {self.markets_completed} market"
