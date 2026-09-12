@@ -1015,3 +1015,33 @@ def test_a_reference_too_thin_to_measure_does_not_reject_anything(caplog):
     assert fv is not None
     assert fv.realized_sigma is None
     assert "reason=sigma_far_from_realized" not in caplog.text
+
+
+def test_a_subclass_that_REVOKES_the_declaration_is_refused(caplog):
+    """Beyani GERI ALAN alt sinif kabul EDILMEMELI.
+
+    Isim-tabanli yedek (`isinstance(vol_model, EwmaVolModel)`)
+    `handles_irregular_ticks = False` diyen bir alt sinifi da kabul
+    ediyordu - yani pozitif-beyan kuralini TAM TERSINE ceviriyordu.
+    Yetenegini acikca geri alan bir model, beyani hic olmayandan daha
+    net bir "hayir"dir.
+    """
+    class RevokingEwma(EwmaVolModel):
+        handles_irregular_ticks = False
+
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    ticks = _ticks([(-10, 100.0), (150, 100.5), (300, 100.0)])
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, ticks, vol=RevokingEwma(halflife_s=60.0))
+    assert fv is None
+    assert "reason=vol_model_unmarked" in caplog.text
+
+
+def test_the_plain_ewma_model_is_still_accepted_by_its_own_declaration():
+    """Beyan `vol.py`'de sinifin kendisinde; tanima ADLA yapilmiyor."""
+    market = _market()
+    at = T0 + timedelta(seconds=300)
+    ticks = _ticks([(-10, 100.0), (150, 100.5), (300, 100.0)])
+    assert _pure(market, at, ticks,
+                 vol=EwmaVolModel(halflife_s=60.0)) is not None

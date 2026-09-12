@@ -85,7 +85,7 @@ from polybot.pricing.conventions import (
     strike_from_ticks,
 )
 from polybot.pricing.twap_digital import prob_up
-from polybot.pricing.vol import EwmaVolModel, VolModel, realized_sigma
+from polybot.pricing.vol import VolModel, realized_sigma
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -292,15 +292,17 @@ def _accepts_irregular_ticks(vol_model: VolModel) -> bool:
     "bozuk" degil "daha emin" okunur. Tam da sessizlesen ariza sekli. Bu
     yuzden kod ile kapatilir, belgelendirme ile degil.
 
-    Beyan yontemi: sinifta `handles_irregular_ticks = True`. `EwmaVolModel`
-    bu beyani tasimiyor (docstring'inde davranis yazili ama alan yok), bu
-    yuzden burada acikca taninir. DOGRU NIHAI BICIM alanin `vol.py`'de
-    sinifa eklenmesidir; bu tur `vol.py` degistirme kapsamim disinda oldugu
-    icin tanima burada duruyor ve tek satirlik takip isi olarak kayitli.
+    Beyan yontemi: sinifta `handles_irregular_ticks = True`.
+    `EwmaVolModel` bu beyani ARTIK TASIYOR (commit e5de54f, bkz.
+    `vol.py`), yani ad ile taniyan bir yedege gerek yok.
+
+    ISIM-TABANLI YEDEK KALDIRILDI ve sebebi olu kod olmasi DEGIL:
+    `isinstance(vol_model, EwmaVolModel)` yedegi, `handles_irregular_
+    ticks = False` diyen bir ALT SINIFI da kabul ederdi - yani
+    pozitif-beyan kuralini TAM TERSINE cevirirdi. Yetenegini acikca GERI
+    ALAN bir model, beyani hic olmayandan daha net bir "hayir"dir.
     """
-    if getattr(vol_model, "handles_irregular_ticks", False):
-        return True
-    return isinstance(vol_model, EwmaVolModel)
+    return bool(getattr(vol_model, "handles_irregular_ticks", False))
 
 
 def _window_seconds(market: Market, at: datetime) -> float | None:
