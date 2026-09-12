@@ -604,6 +604,19 @@ def _book_top(
     # Pencerenin tamaminda iki tarafli goruntu yok. Geriye tek soru
     # kaliyor: en yeni goruntunun eksik tarafi GELMEMIS mi, yoksa
     # izgarada OLAMAZ mi?
+    #
+    # ASIMETRI BILINCLI: iki tarafli arama butun pencereyi tarar, izgara
+    # kenari cikarimi YALNIZCA en yeni goruntuye bakar. Sebep, iki
+    # cikarimin dayandigi kanitin farkli olmasi. Eski bir TAM kotasyon,
+    # yeni bir goruntunun eksik tarafiyla CELISMEZ: eksik taraf gelmemistir,
+    # aksini soylememistir. Izgara kenari ise YOKLUKTAN hukum verir
+    # ("0.999'un ustunde fiyat kalmadi"). O yokluk yalnizca en yeni
+    # goruntude gecerlidir: piyasa 0.99'a inmisse, 20 saniye onceki
+    # "ustunde fiyat yok" okumasi artik dogru degildir ve kabul etmek,
+    # piyasa oradan ayrildiktan sonra onun en emin halini raporlamak
+    # olurdu. Muhafazakar yon de budur - supheli defter ORNEKTEN duser.
+    # Sinayan test: tests/research/test_observations.py,
+    # `test_the_grid_edge_reading_uses_the_NEWEST_snapshot_only`.
     newest_ts = next(iter(bids))
     quote = quote_from_snapshot(bids[newest_ts], asks[newest_ts])
     if isinstance(quote, str):

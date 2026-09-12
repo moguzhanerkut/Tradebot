@@ -22,6 +22,11 @@ export const BOOK_STALE_S = 15;
 // Spot beslemesi sembol basina ~1 Hz yayinlaniyor. Esik toplayicinin
 // kendi esigiyle (collector.PRICE_SILENCE_S) AYNI sayidir: pano ile
 // toplayici ayni olayi farkli anlarda "sessiz" ilan etmemeli.
+//
+// ESITLIGI BIR TEST ZORLUYOR, yorum DEGIL: iki dilde kopyalanmis bir
+// sayinin yanina "bunlar eslesir" yazmak, biri degistiginde hicbir sey
+// soylemez. Bkz. tests/test_collector.py,
+// `test_the_dashboard_price_threshold_matches_the_collectors`.
 export const PRICE_STALE_S = 30;
 
 /** Saniyeyi insan olcusune cevirir: 89 -> "89 saniye", 1763 -> "29 dakika". */

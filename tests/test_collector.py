@@ -10,6 +10,7 @@ Dongu testlerinde sabit `sleep` ile senkronizasyon YAPILMAZ; acik
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import replace
@@ -1545,3 +1546,22 @@ def test_a_feed_that_has_ticked_is_not_called_never_ticked(tmp_path):
     st = c.feed_status()
     assert st["price_never_ticked"] is False
     archive.close()
+
+
+# --------------- iki dildeki ayni esik: yorum degil TEST zorluyor
+
+def test_the_dashboard_price_threshold_matches_the_collectors(tmp_path):
+    """`feed.js`teki PRICE_STALE_S ile `PRICE_SILENCE_S` AYNI sayi olmali.
+
+    Ikisi iki ayri dilde kopyalanmis durumda ve yanlarinda "bunlar
+    eslesir" diyen bir yorum var - ama hicbir sey bunu ZORLAMIYORDU.
+    Biri degistirildiginde pano ile toplayici ayni olayi farkli anlarda
+    "sessiz" ilan eder; yani `/api/health` "4 sembol sessiz" derken serit
+    "akiyor" diye cizer ve hangisinin dogru oldugunu soyleyen hicbir sey
+    olmaz. Bu dosyanin kovaladigi kusurun tam sekli.
+    """
+    src = (Path(__file__).resolve().parents[1]
+           / "web" / "src" / "lib" / "feed.js").read_text(encoding="utf-8")
+    match = re.search(r"export const PRICE_STALE_S = ([0-9.]+);", src)
+    assert match, "feed.js icinde PRICE_STALE_S bulunamadi"
+    assert float(match.group(1)) == collector.PRICE_SILENCE_S

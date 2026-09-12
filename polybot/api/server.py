@@ -278,6 +278,9 @@ def _top_at(stamps, snapshots, first_ts, at: datetime, staleness_s: float):
         bid, ask, sides = quote
         return (bid, ask), age_s, sides, None
     # Iki tarafli goruntu yok: eksik taraf GELMEDI mi, IMKANSIZ mi?
+    # Kapiyla ayni ASIMETRI ve ayni sebeple: izgara kenari cikarimi
+    # yokluktan hukum verdigi icin yalnizca EN YENI goruntude gecerlidir.
+    # Gerekcenin tamami `calibration._book_top` icinde.
     bids, asks = snapshots[stamps[idx]]
     quote = quote_from_snapshot(bids, asks)
     if isinstance(quote, str):

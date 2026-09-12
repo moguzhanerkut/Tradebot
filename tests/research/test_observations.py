@@ -430,3 +430,79 @@ def test_a_two_sided_book_outside_the_window_does_not_rescue(tmp_path):
     finally:
         archive.close()
     assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1
+
+
+def test_ask_on_the_first_tick_of_the_grid_is_a_quote(tmp_path):
+    """`bid_only` dalinin AYNASI: satis 0.001'de ve alis tarafi YOK.
+
+    Izgaranin altinda 0.001'den kucuk gecerli fiyat yoktur, yani bu
+    defterin alis tarafi "gelmemis" degil OLAMAZ ve piyasanin fiyati
+    [0.0, 0.001] araligindadir - genisligi tek tick. Bu dal `bid_only`
+    ile ayni gerekceye dayaniyordu ama SINANMAMISTI: aynanin yalnizca
+    bir yuzu sinanirsa oteki yuz sessizce bozulabilir ve bozuldugunda
+    piyasanin EN EMIN oldugu (bu kez asagi yonde) marketler ornekten
+    duser.
+    """
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ?", [market.token_up])
+    at = decision_at(market)
+    for offset in range(0, 60, 5):
+        _insert_snapshot(archive, market.token_up,
+                         at - timedelta(seconds=offset), None, 0.001)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert ExcludeReason.ONE_SIDED_BOOK not in obs.excluded
+    picked = next(o for o in obs.observations if o.market_id == market.market_id)
+    assert picked.book_sides == "ask_only"
+    assert picked.book_bid == pytest.approx(0.0)
+    assert picked.market_prob == pytest.approx(0.0005)
+
+
+def test_ask_above_the_grid_edge_stays_dropped(tmp_path):
+    """Satis 0.01 ve alis yok: 0.001..0.009 mumkundu ve gelmedi."""
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ?", [market.token_up])
+    at = decision_at(market)
+    for offset in range(0, 60, 5):
+        _insert_snapshot(archive, market.token_up,
+                         at - timedelta(seconds=offset), None, 0.01)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1
+
+
+def test_the_grid_edge_reading_uses_the_NEWEST_snapshot_only(tmp_path):
+    """Izgara kenari cikarimi pencerede ARANMAZ - ve bu bilincli.
+
+    Iki tarafli arama pencereyi tarar cunku eski bir TAM kotasyon,
+    yenisinin eksik tarafiyla celismez: eksik olan gelmemistir, aksini
+    soylememistir. Izgara kenari cikarimi ise YOKLUKTAN hukum verir
+    ("ustunde fiyat kalmadi"). Daha eski bir goruntude o yokluk ayni
+    seyi soylemez: burada en yeni goruntu piyasanin 0.99'a INDIGINI
+    soyluyor, yani 30 saniye onceki "0.999'un ustu yok" okumasi artik
+    dogru degil. Onu kabul etmek, piyasanin en emin oldugu bir hali
+    piyasa oradan ayrildiktan sonra raporlamak olurdu.
+    """
+    archive = build_archive(tmp_path, _plans(3))
+    market = market_for(0)
+    archive.query_params(
+        "DELETE FROM books WHERE token_id = ?", [market.token_up])
+    at = decision_at(market)
+    # En YENI goruntu izgara kenarinda DEGIL; daha eskiler kenarda.
+    _insert_snapshot(archive, market.token_up, at, 0.99, None)
+    for offset in range(5, 60, 5):
+        _insert_snapshot(archive, market.token_up,
+                         at - timedelta(seconds=offset), 0.999, None)
+    try:
+        obs = _observe(archive, _config(3))
+    finally:
+        archive.close()
+    assert obs.excluded[ExcludeReason.ONE_SIDED_BOOK] == 1
