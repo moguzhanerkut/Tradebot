@@ -1174,9 +1174,30 @@ def test_at_scale_the_tail_bar_is_measured_on_the_EDGE_not_the_pnl():
     variance = sum(e.exposure * e.exposure * e.market_prob
                    * (1.0 - e.market_prob) for e in exposures.values())
     assert tail == pytest.approx(normal_tail(edge / math.sqrt(variance)))
-    # `kuyruk <= alpha` tam olarak `edge/sigma >= MIN_PNL_T_STAT` demek.
-    assert normal_tail(MIN_PNL_T_STAT) == pytest.approx(
-        normal_tail(MIN_PNL_T_STAT))
+    # `kuyruk <= alpha` ILE `edge/sigma >= MIN_PNL_T_STAT` AYNI SEY -
+    # ve bu, `normal_tail`in KESIN AZALAN olmasina dayaniyor.
+    #
+    # OLCULEN KUSUR: bu satir bir donem `normal_tail(MIN_PNL_T_STAT) ==
+    # approx(normal_tail(MIN_PNL_T_STAT))` yaziyordu, yani `x == x`.
+    # Yorumun kilitledigini soyledigi sey HIC SINANMIYORDU: `normal_tail`
+    # sabit dondurse de o satir yesil kalirdi. "Alan-kapsama testi hicbir
+    # sey iddia etmiyordu" diye acilan commit serisinin ICINDE duruyordu.
+    alpha = normal_tail(MIN_PNL_T_STAT)
+    # SINIR: esitlik tarafi `<=` icine giriyor, yani tam `t = 2` GECER.
+    assert alpha == pytest.approx(normal_tail(MIN_PNL_T_STAT))
+    # KESIN AZALAN - sinirin iki yaninda.
+    assert normal_tail(MIN_PNL_T_STAT + 1e-9) < alpha
+    assert normal_tail(MIN_PNL_T_STAT - 1e-9) > alpha
+    # ...ve bu yerel bir tesaduf degil: izgaradaki HER adim kuyrugu
+    # kucultuyor.
+    grid = [-1.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0]
+    tails = [normal_tail(t) for t in grid]
+    assert all(a > b for a, b in zip(tails, tails[1:])), tails
+    # ESDEGERLIGIN IKI YONU DE: esigin ustundeki bir `t` kuyrugu esigin
+    # ALTINA, altindaki bir `t` USTUNE dusuruyor. Tek yon sinansaydi
+    # "daha sıkı" ile "esdeger" ayni satira cokerdi.
+    assert normal_tail(MIN_PNL_T_STAT + 0.5) < alpha
+    assert normal_tail(MIN_PNL_T_STAT - 0.5) > alpha
 
 
 def test_the_two_bars_of_condition_three_are_not_the_same_number(tmp_path):
