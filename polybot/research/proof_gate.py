@@ -41,7 +41,7 @@ from types import MappingProxyType
 
 from polybot.core.types import Market
 from polybot.pricing import fair_value
-from polybot.research import calibration
+from polybot.research import calibration, coverage_audit
 from polybot.research.calibration import (
     CLOB_PRICE_TICK,
     Candidate,
@@ -1253,6 +1253,8 @@ def _live_module_thresholds() -> dict[str, object]:
         "calibration.DEFAULT_MIN_TRAIN": calibration.DEFAULT_MIN_TRAIN,
         "calibration.DEFAULT_MIN_TEST": calibration.DEFAULT_MIN_TEST,
         "calibration.SELECTION_BIAS_TOL": calibration.SELECTION_BIAS_TOL,
+        "calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE":
+            calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE,
         "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S":
             shadow_engine.DEFAULT_MAX_BOOK_BLACKOUT_S,
         "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S":
@@ -1308,6 +1310,11 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "calibration.DEFAULT_MIN_TRAIN": 100,
     "calibration.DEFAULT_MIN_TEST": 50,
     "calibration.SELECTION_BIAS_TOL": 0.05,
+    # Raporun TEK "daha sessiz baslik" dalinin knob'u: bu esigin
+    # ustunde secim yanliligi "DIKKAT", altinda "ZAYIF ISARET" basar.
+    # Yonetici kuralin (daha gurultulu, asla daha sessiz) TEK istisnasi
+    # buradan geciyor - damgasiz birakilamaz.
+    "calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE": 0.5,
     "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S": 5.0,
     "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S": 30.0,
     "shadow.engine.DEFAULT_ADVERSE_HORIZON_S": 60.0,
@@ -1317,6 +1324,24 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "fair_value.MIN_SIGMA_REALIZED_RATIO": 0.25,
     "fair_value.MAX_SIGMA_REALIZED_RATIO": 4.0,
     "fair_value.MIN_REALIZED_REFERENCE_RETURNS": 30,
+})
+
+# Damganin BAKTIGI MODULLER - on ek -> modul nesnesi. TEK KAYNAK.
+#
+# Uc yer bu haritadan turer: kapsam cumlesinin saydigi modul adlari,
+# "kapsam disi" listesinin dogrulanmasi, ve "hicbir sayisal modul sabiti
+# iki listenin de disinda kalamaz" testi (bkz.
+# `test_no_numeric_module_constant_escapes_BOTH_lists`). Uc yer elle
+# senkron tutulsaydi yeni bir modul on eki listelere girip taramaya
+# girmez, o modulun BUTUN sabitleri sessizce damgasiz kalirdi - kapsam
+# cumlesi ise onu saymaya devam ederdi.
+_THRESHOLD_MODULES: Mapping[str, object] = MappingProxyType({
+    "proof_gate": sys.modules[__name__],
+    "calibration": calibration,
+    "shadow.engine": shadow_engine,
+    "shadow.fees": shadow_fees,
+    "fair_value": fair_value,
+    "coverage_audit": coverage_audit,
 })
 
 # Damganin KAPSAMADIGI ama kararlari ETKILEYEN sabitler - ADIYLA.
@@ -1340,7 +1365,10 @@ UNCERTIFIED_MODULE_THRESHOLDS = (
 STAMP_COVERAGE = (
     "damga kapsami: GateConfig ve ResearchConfig alanlari + "
     f"{len(_CERTIFIED_MODULE_THRESHOLDS)} modul sabiti "
-    "(proof_gate, calibration, shadow.engine, shadow.fees, fair_value); "
+    # MODUL ADLARI HARITADAN TURER, elle yazilmaz: elle yazildiginda
+    # cumle, taranan modul kumesinden AYRISABILIR ve okuyan taranmayan
+    # bir modulu taraniyor sanardi.
+    f"({', '.join(_THRESHOLD_MODULES)}); "
     "KAPSAM DISI: " + ", ".join(UNCERTIFIED_MODULE_THRESHOLDS))
 
 

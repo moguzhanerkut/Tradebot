@@ -1237,24 +1237,168 @@ def test_the_constants_the_stamp_calls_uncovered_are_really_uncovered():
     """Kapsam disi listesi CURUYEBILIR: bir sabit onay listesine
     alindiginda burada da durursa, damga kapsadigi seyi kapsamiyor diye
     yazar. Ikisi de yaniltici; bag testle zorlaniyor."""
-    import importlib
-
     import polybot.research.proof_gate as pg
 
-    modules = {
-        "proof_gate": "polybot.research.proof_gate",
-        "calibration": "polybot.research.calibration",
-        "fair_value": "polybot.pricing.fair_value",
-        "coverage_audit": "polybot.research.coverage_audit",
-    }
     assert pg.UNCERTIFIED_MODULE_THRESHOLDS
     for name in pg.UNCERTIFIED_MODULE_THRESHOLDS:
         assert name not in pg._CERTIFIED_MODULE_THRESHOLDS, name
         prefix, attr = name.rsplit(".", 1)
-        module = importlib.import_module(modules[prefix])
+        # Modul haritasi TEK KAYNAKTAN: burada ikinci bir elle tutulan
+        # kopya dursaydi, listeye giren yeni bir on ek burada KeyError
+        # verene kadar iki yer ayrisirdi.
+        module = pg._THRESHOLD_MODULES[prefix]
         # Sabit GERCEKTEN var: silinmis bir adi "kapsam disi" diye
         # saymak, olmayan bir riski varmis gibi gostermek olurdu.
         assert hasattr(module, attr), name
+
+
+# Damga kapsaminin DISINDA kalmasi BILEREK kabul edilen sayisal modul
+# sabitleri - ADIYLA ve GEREKCESIYLE.
+#
+# Bir sabitin iki listenin de disinda kalmasi, damganin var olus
+# sebebinin tersidir: `_non_default_thresholds` yalnizca BILDIGI adlari
+# karsilastirir, yani bilmedigi bir sabit gevsetildiginde rapor SAKIN
+# kalir. Bu yuzden "ne onayli ne kapsam disi" hali bir TEST tarafindan
+# yasaklandi; kasitli istisna burada, gerekcesiyle durur.
+_STAMP_SCOPE_EXEMPT = {
+    "proof_gate.PRICE_TICK":
+        "`calibration.CLOB_PRICE_TICK`in TAKMA ADI (`PRICE_TICK = "
+        "CLOB_PRICE_TICK`), ayri bir knob DEGIL. Kaynak sabit onay "
+        "listesinde duruyor ve degistirildiginde damga ORADAN basilir; "
+        "takma ad da damgalansaydi tek bir degisiklik iki satir uretir "
+        "ve okuyan iki ayri esik degistigini sanardi.",
+}
+
+
+def _numeric_module_constants(module) -> dict[str, object]:
+    """`module`un KENDI dosyasinda tanimlanan SAYISAL modul sabitleri.
+
+    KAYNAKTAN taranir (`ast`), `vars()`tan DEGIL: `vars()` ice aktarilan
+    adlari da dondurur ve baska bir modulun sabiti burada "tanimlanmis"
+    gibi sayilirdi. Deger yine CANLI modulden okunur, yani takma adlar
+    (`PRICE_TICK = CLOB_PRICE_TICK`) da gorunur.
+
+    Sayisal esleme (`FEE_RATES`) ANAHTAR ANAHTAR acilir: onay listesi
+    zaten `shadow.fees.FEE_RATES[crypto]` adini kullaniyor ve yeni bir
+    kategori eklendiginde o da damgasiz kalmamali.
+    """
+    import ast
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target,
+                                                           ast.Name):
+            targets = [node.target.id]
+        else:
+            continue
+        names.extend(t for t in targets
+                     if t.isupper() and not t.startswith("_"))
+
+    def numeric(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    found: dict[str, object] = {}
+    for name in names:
+        value = getattr(module, name)
+        if numeric(value):
+            found[name] = value
+        elif (isinstance(value, Mapping) and value
+                and all(numeric(v) for v in value.values())):
+            for key, item in value.items():
+                found[f"{name}[{key}]"] = item
+    return found
+
+
+def test_the_quieter_headline_knob_is_stamped(tmp_path, monkeypatch):
+    """`SELECTION_BIAS_MIN_REFERENCE_SHARE` degistirilirse rapor DAMGA BASAR.
+
+    OLCULEN KUSUR: sabit `1.01`e cekildiginde 400/400 gozlemli bir
+    kosumda bile secim yanliligi basligi "DIKKAT"ten "ZAYIF ISARET"e
+    duser - ama rapor `[VARSAYILAN DISI ESIKLER]` BASMAZ, `damga
+    kapsami` satiri onu SAYMAZ ve damganin dokuz testi yesil kalirdi.
+    """
+    import polybot.research.calibration as cal
+    import polybot.research.proof_gate as pg
+
+    monkeypatch.setattr(cal, "SELECTION_BIAS_MIN_REFERENCE_SHARE", 1.01)
+    report = _gate_with_n_markets(tmp_path, n=24)
+    stamped = dict(report.non_default_thresholds)
+    key = "calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE"
+    assert key in stamped, stamped
+    assert "1.01" in stamped[key]
+    assert "0.5" in stamped[key]
+    assert "VARSAYILAN DISI ESIKLER" in report.describe()
+    assert key in pg._CERTIFIED_MODULE_THRESHOLDS
+
+
+def test_no_numeric_module_constant_escapes_BOTH_lists():
+    """Bir esik ne ONAYLI ne KAPSAM DISI olabilir - ucuncu hal YOK.
+
+    OLCULEN KUSUR: `calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE` iki
+    listenin de disindaydi. `1.01`e cekildiginde 400/400 gozlemli - yani
+    mumkun olan EN GUCLU dayanakli - bir kosumun basligi "ZAYIF ISARET"e
+    duser, rapor damga BASMAZ ve damgaya ait testlerin HEPSI yesil kalir.
+    Ustelik o sabit, raporun TEK "daha sessiz baslik" dalinin anahtari:
+    yonetici kuralin (daha gurultulu, asla daha sessiz) tek istisnasinin
+    knob'u damgasizdi.
+
+    ELLE SENKRON COZUM DEGIL - kusur zaten elle senkrondan dogdu. Bu test
+    dort degil, iki listenin ADLADIGI HER modulu tarar ve her sayisal
+    modul sabitini bir listede bulmak zorundadir.
+    """
+    import polybot.research.proof_gate as pg
+
+    known = (set(pg._CERTIFIED_MODULE_THRESHOLDS)
+             | set(pg.UNCERTIFIED_MODULE_THRESHOLDS)
+             | set(_STAMP_SCOPE_EXEMPT))
+    missing: list[str] = []
+    for prefix, module in pg._THRESHOLD_MODULES.items():
+        for name in _numeric_module_constants(module):
+            full = f"{prefix}.{name}"
+            if full not in known:
+                missing.append(full)
+    assert not missing, (
+        f"hicbir listede olmayan sayisal modul sabit(ler)i: {sorted(missing)}. "
+        f"Ya `_CERTIFIED_MODULE_THRESHOLDS`e (damgalansin) ya "
+        f"`UNCERTIFIED_MODULE_THRESHOLDS`e (kapsam disi oldugu YAZILSIN) "
+        f"ya da kasitliysa `_STAMP_SCOPE_EXEMPT`e GEREKCESIYLE yazin.")
+
+
+def test_the_stamp_scope_exemption_list_cannot_rot():
+    """Izin listesi de curur: silinmis ya da sonradan onaylanmis bir ad
+    icin gerekce tasimak, kapsam disi bir sabiti sessiz birakmak kadar
+    yaniltici - okuyan var olmayan bir istisnayi gercek sanar."""
+    import polybot.research.proof_gate as pg
+
+    live = {f"{prefix}.{name}"
+            for prefix, module in pg._THRESHOLD_MODULES.items()
+            for name in _numeric_module_constants(module)}
+    for name, reason in _STAMP_SCOPE_EXEMPT.items():
+        assert name in live, f"artik var olmayan sabit icin istisna: {name}"
+        assert name not in pg._CERTIFIED_MODULE_THRESHOLDS, name
+        assert name not in pg.UNCERTIFIED_MODULE_THRESHOLDS, name
+        assert len(reason) > 40, name
+
+
+def test_every_module_named_by_the_two_lists_is_actually_scanned():
+    """Tarayicinin modul haritasi da ELLE tutulamaz: iki listeye yeni bir
+    modul on eki girip haritaya girmezse, o modulun butun sabitleri
+    taramanin DISINDA kalir ve ustteki test sessizce hicbir sey olcmez."""
+    import polybot.research.proof_gate as pg
+
+    # `shadow.fees.FEE_RATES[crypto]` -> `shadow.fees`: koseli parantez
+    # icinde nokta YOK, yani son nokta her zaman on eki ayirir.
+    prefixes = {name.rsplit(".", 1)[0]
+                for name in (*pg._CERTIFIED_MODULE_THRESHOLDS,
+                             *pg.UNCERTIFIED_MODULE_THRESHOLDS)}
+    assert prefixes <= set(pg._THRESHOLD_MODULES), (
+        f"haritada olmayan modul on ek(ler)i: "
+        f"{sorted(prefixes - set(pg._THRESHOLD_MODULES))}")
 
 
 def test_every_covered_module_constant_has_a_certified_value():
