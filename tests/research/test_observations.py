@@ -18,7 +18,10 @@ from polybot.research.calibration import (
     WalkForwardFailure,
     load_research_data,
     observations_for,
+    Candidate,
+    CandidateScore,
     FoldDropReason,
+    selection_bias_verdict,
     walk_forward_from_data,
 )
 from tests.research.synthetic import (
@@ -546,3 +549,58 @@ def test_a_fully_built_walk_forward_drops_nothing(tmp_path):
     assert result.folds_requested == 2
     assert len(result.folds) == 2
     assert dict(result.folds_dropped) == {}
+
+
+# ---- secim kuralinin sigma'yi KUCULTMEYE verdigi odul OLCULUR ------------
+
+def _score(label_hl, brier, ratio):
+    from polybot.pricing.conventions import StrikeConvention
+    return CandidateScore(
+        candidate=Candidate(StrikeConvention.SPOT_AT_OPEN, label_hl),
+        train_model_brier=brier,
+        observations=100,
+        sigma_realized_ratio=ratio,
+    )
+
+
+def test_choosing_the_lowest_sigma_candidate_is_reported_as_a_bias():
+    """Olculen sekil: izgaradaki en kisa yari omur sistematik olarak en
+    dusuk sigma'yi uretiyor ve `min(egitim Brier)` onu seciyor.
+
+    Model basabasin ustundeyse daha kucuk sigma HER ZAMAN daha dusuk
+    Brier verir - yani kural dogrulugu degil kendinden eminligi
+    odullendiriyor OLABILIR. Olcum bunu SOYLEMELI; secim kuralini
+    degistirmek ayri ve daha buyuk bir karar.
+    """
+    scores = [_score(30.0, 0.18, 0.604), _score(60.0, 0.19, 0.803)]
+    verdict = selection_bias_verdict(scores, scores[0].candidate)
+    assert "SECIM YANLILIGI" in verdict
+    assert "0.604" in verdict
+
+
+def test_choosing_a_candidate_that_is_not_the_most_confident_is_not_a_bias():
+    scores = [_score(30.0, 0.20, 0.604), _score(60.0, 0.18, 0.803)]
+    verdict = selection_bias_verdict(scores, scores[1].candidate)
+    assert "SECIM YANLILIGI" not in verdict
+
+
+def test_a_bias_cannot_be_claimed_without_a_measurable_reference():
+    """Gerceklesmis sigma referansi yoksa hukum VERILMEZ - "yanlilik yok"
+    ile "bakilamadi" ayni gorunmez."""
+    scores = [_score(30.0, 0.18, None), _score(60.0, 0.19, None)]
+    verdict = selection_bias_verdict(scores, scores[0].candidate)
+    assert verdict.startswith("OLCULEMEDI")
+
+
+def test_walk_forward_publishes_a_score_for_every_candidate(tmp_path):
+    config = _config(30, folds=2, min_train=5, min_test=5)
+    archive = build_archive(tmp_path, _plans(30))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+    assert len(result.selection_scores) == len(result.candidates)
+    assert {s.candidate for s in result.selection_scores} \
+        == set(result.candidates)
+    assert result.selection_bias

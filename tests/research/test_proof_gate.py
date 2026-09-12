@@ -1011,3 +1011,14 @@ def test_an_unselectable_walk_forward_says_the_choice_was_in_sample(tmp_path):
     line = next(x for x in report.describe().splitlines()
                 if "ornek disi Brier" in x)
     assert "olculemedi" in line
+
+
+def test_the_report_prints_each_candidate_sigma_ratio_next_to_its_brier(tmp_path):
+    """Brier tek basina basildiginda, secim kuralinin sigma'yi kucultmeye
+    verdigi odul gorunmez."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    text = report.describe()
+    assert any("sigma orani=" in x for x in text.splitlines())
+    assert any("SECILEN" in x for x in text.splitlines())
+    assert any("secim yanliligi:" in x for x in text.splitlines())

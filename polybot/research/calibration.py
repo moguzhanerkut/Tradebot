@@ -255,6 +255,15 @@ class Observation:
     # "two_sided" | "bid_only" | "ask_only"
     book_sides: str = "two_sided"
     book_age_s: float = 0.0
+    # sigma / AYNI PENCEREDEKI agirliksiz gerceklesmis sigma. DENETIM
+    # icin ve `walk_forward`in secim yanliligini olcebilmesi icin:
+    # izgaradaki en kisa yari omur sistematik olarak en dusuk sigma'yi
+    # uretiyor ve secim kurali `min(egitim Brier)`; model basabasin
+    # ustundeyse daha kucuk sigma HER ZAMAN daha dusuk Brier verir. O
+    # yanlilik ancak sigma'nin kendi referansi gozlemle birlikte
+    # tasinirsa gorulebilir. Referans olculemediyse `None` - 1.0 DEGIL,
+    # cunku 1.0 "olculdu ve tam uyuyor" demektir.
+    sigma_realized_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -832,6 +841,9 @@ def observations_for(
                 vol_span_s=span,
                 book_sides=quote.sides,
                 book_age_s=quote.age_s,
+                sigma_realized_ratio=(
+                    None if not fair.realized_sigma
+                    else fair.sigma / fair.realized_sigma),
             ))
     finally:
         fv_log.removeHandler(capture)
@@ -951,6 +963,76 @@ class WalkForwardFailure(StrEnum):
     FOLD_LOST = "walk_forward_fold_lost"
 
 
+# Secim yanliligini "GURULTULU" saymak icin gereken en kucuk goreli
+# fark. Olculen izgarada hl=30 ile hl=60'in gerceklesmis sigma'ya
+# oranlari 0.604 ve 0.803, yani %33 ayriliyor; %5, bu ayrimin altinda
+# kalan ama kayan nokta gurultusunun cok ustunde olan esiktir.
+SELECTION_BIAS_TOL = 0.05
+
+
+@dataclass(frozen=True)
+class CandidateScore:
+    """Bir adayin SECIM PENCERESINDEKI skoru ve URETTIGI SIGMA'nin olcegi.
+
+    IKI SAYI YAN YANA DURMAK ZORUNDA. Secim `min(egitim Brier)` ile
+    yapiliyor; model basabasin ustundeyse DAHA KUCUK SIGMA HER ZAMAN
+    daha dusuk Brier verir, yani kural dogrulugu degil KENDINDEN
+    EMINLIGI odullendirebilir. Brier tek basina basildiginda bu gorunmez.
+    """
+    candidate: Candidate
+    train_model_brier: float
+    observations: int
+    # sigma / gerceklesmis sigma oraninin MEDYANI; olculemezse None.
+    sigma_realized_ratio: float | None
+
+
+def _median_or_none(values: Sequence[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def selection_bias_verdict(
+    scores: Sequence[CandidateScore], chosen: Candidate
+) -> str:
+    """Secim kuralinin sigma'yi KUCULTMEYE odul verip vermedigi.
+
+    OLCER, DEGISTIRMEZ. Secim kuralini degistirmek daha buyuk bir
+    tasarim karari; burada yalnizca yanliligin OLCUSU raporlaniyor.
+    """
+    measurable = [s for s in scores if s.sigma_realized_ratio is not None]
+    if len(measurable) < 2:
+        return ("OLCULEMEDI: adaylarin sigma/gerceklesmis orani "
+                f"{len(measurable)} adayda olculebildi; yanlilik icin en az "
+                "iki olculebilir aday gerekiyor")
+    lowest = min(measurable, key=lambda s: s.sigma_realized_ratio)
+    highest = max(measurable, key=lambda s: s.sigma_realized_ratio)
+    spread = (highest.sigma_realized_ratio / lowest.sigma_realized_ratio - 1.0
+              if lowest.sigma_realized_ratio > 0.0 else 0.0)
+    if lowest.candidate == chosen and spread > SELECTION_BIAS_TOL:
+        return (
+            f"DIKKAT - SECIM YANLILIGI: secilen aday ({chosen.label()}) "
+            f"izgaradaki EN DUSUK sigma/gerceklesmis oranini uretiyor "
+            f"({lowest.sigma_realized_ratio:.3f}; en yuksek aday "
+            f"{highest.candidate.label()} = "
+            f"{highest.sigma_realized_ratio:.3f}, aralik "
+            f"{spread:.1%}). Secim kurali `min(egitim Brier)` ve model "
+            f"basabasin ustundeyse daha kucuk sigma HER ZAMAN daha dusuk "
+            f"Brier verir - yani kural dogrulugu degil kendinden eminligi "
+            f"odullendiriyor OLABILIR. Bu olcum hangisi oldugunu SOYLEMEZ.")
+    return (
+        f"secilen aday ({chosen.label()}) en dusuk sigma oranini "
+        f"uretmiyor ya da adaylar arasi fark esigin altinda "
+        f"(en dusuk {lowest.sigma_realized_ratio:.3f} = "
+        f"{lowest.candidate.label()}, en yuksek "
+        f"{highest.sigma_realized_ratio:.3f}, aralik {spread:.1%}, esik "
+        f"{SELECTION_BIAS_TOL:.0%})")
+
+
 @dataclass(frozen=True)
 class WalkForwardResult:
     """Walk-forward'in tam muhasebesi.
@@ -974,6 +1056,10 @@ class WalkForwardResult:
     folds_requested: int = 0
     # Dusen dilimlerin SEBEP -> ADET sayimi (bkz. `FoldDropReason`).
     folds_dropped: Mapping[str, int] = MappingProxyType({})
+    # SON dilimin secim penceresinde her adayin skoru; `selected` bu
+    # kumeden cikti. Bkz. `CandidateScore`.
+    selection_scores: tuple[CandidateScore, ...] = ()
+    selection_bias: str = "OLCULEMEDI: secim yapilmadi"
 
     @property
     def folds_dropped_total(self) -> int:
@@ -1034,6 +1120,8 @@ def walk_forward_from_data(
     failures: list[tuple[str, str]] = []
     folds: list[WalkForwardFold] = []
     dropped_folds: dict[str, int] = {}
+    selection_scores: tuple[CandidateScore, ...] = ()
+    selection_chosen: Candidate | None = None
     blocks = config.folds + 1
     block = n // blocks if blocks else 0
     if block < max(1, config.min_test) or block * blocks < config.min_train + config.min_test:
@@ -1061,16 +1149,32 @@ def walk_forward_from_data(
                 _count(dropped_folds, FoldDropReason.NOT_ENOUGH_TEST)
                 continue
             scored = []
+            candidate_scores = []
             for order, c in enumerate(candidates):
                 rows = by_candidate[c]
                 train = rows[:train_end_idx]
-                scored.append((_brier_of(train, "model"), order, c))
+                brier = _brier_of(train, "model")
+                scored.append((brier, order, c))
+                # BRIER'IN YANINDA SIGMA'NIN OLCEGI. Bkz.
+                # `CandidateScore`: Brier tek basina basildiginda, secim
+                # kuralinin sigma'yi kucultmeye verdigi odul gorunmez.
+                candidate_scores.append(CandidateScore(
+                    candidate=c,
+                    train_model_brier=brier,
+                    observations=len(train),
+                    sigma_realized_ratio=_median_or_none(
+                        [o.sigma_realized_ratio for o in train
+                         if o.sigma_realized_ratio is not None]),
+                ))
             # BERABERLIK DETERMINISTIK COZULUR: esit egitim skorunda
             # izgaradaki ILK aday kazanir. Rastgele ya da sozluk sirasina
             # birakilsaydi ayni arsiv iki kosumda iki farkli konvansiyon
             # secebilir ve "hangisi gercek" sorusu sessizce kosuma
             # baglanirdi.
             train_brier, _, chosen = min(scored)
+            # SON dilimin skorlari tutulur: `selected` ondan cikiyor.
+            selection_scores = tuple(candidate_scores)
+            selection_chosen = chosen
             rows = by_candidate[chosen]
             train = rows[:train_end_idx]
             test = rows[train_end_idx:test_end_idx]
@@ -1114,6 +1218,11 @@ def walk_forward_from_data(
         dropped_for_comparability=dropped,
         folds_requested=config.folds,
         folds_dropped=MappingProxyType(dict(dropped_folds)),
+        selection_scores=selection_scores,
+        selection_bias=(
+            selection_bias_verdict(selection_scores, selection_chosen)
+            if selection_chosen is not None
+            else "OLCULEMEDI: hicbir dilim kurulamadi, aday secilmedi"),
     )
 
 

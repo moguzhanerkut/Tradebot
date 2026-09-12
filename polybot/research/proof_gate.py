@@ -824,6 +824,23 @@ class ProofGateReport:
                 f"gibi OKUNMAMALI.")
         else:
             lines.append("    dusen dilim yok")
+        # ADAYLARIN BRIER'I VE URETTIKLERI SIGMA'NIN OLCEGI YAN YANA.
+        # Brier tek basina basildiginda secim kuralinin sigma'yi
+        # kucultmeye verdigi odul gorunmez (bkz.
+        # `calibration.CandidateScore`).
+        if wf.selection_scores:
+            lines.append("    secim penceresinde adaylar "
+                         "(egitim Brier | sigma/gerceklesmis medyan):")
+            for score in wf.selection_scores:
+                ratio = ("olculemedi" if score.sigma_realized_ratio is None
+                         else f"{score.sigma_realized_ratio:.3f}")
+                mark = " <- SECILEN" if score.candidate == wf.selected else ""
+                lines.append(
+                    f"        {score.candidate.label():<28} "
+                    f"n={score.observations:<6} Brier="
+                    f"{score.train_model_brier:.5f}  sigma orani={ratio}"
+                    f"{mark}")
+        lines.append(f"    secim yanliligi: {wf.selection_bias}")
         for fold in wf.folds:
             mark = "gecti" if fold.passed else "KALDI"
             lines.append(
