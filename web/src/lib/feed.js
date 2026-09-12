@@ -48,7 +48,7 @@ export const PRICE_STALE_S = 30;
  * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
  * `test_the_dashboard_status_schema_matches_the_collectors`).
  */
-export const EXPECTED_STATUS_SCHEMA = 3;
+export const EXPECTED_STATUS_SCHEMA = 4;
 
 /**
  * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.
@@ -344,6 +344,29 @@ export function clobCell(collector) {
 }
 
 /**
+ * DONMUS DEFTER: `{drops, text, warn}`.
+ *
+ * Zaman damgasi geri giden bir delta reddedilir (`OrderBook._accept_delta`)
+ * ve defter o ana DONAR. Dedup "degismedi" der, arsive satir yazilmaz ve
+ * ortaya, `store/schema.py`nin `books` notundaki DORDUNCU bosluk sebebi
+ * cikar - arsivde ucunden de ayirt EDILEMEZ. Eskiden yalnizca 1. ve her
+ * 100. olayda loglaniyor, hicbir yuzeye cikmiyordu.
+ *
+ * Sifirdan buyuk her deger uyaridir: capraz-parca kopyalari suzuldukten
+ * sonra (bkz. clob_ws modul docstring'i) bu sayacin artmasi GERCEK bir
+ * zaman damgasi arizasi demektir.
+ */
+export function bookFreezeCell(collector) {
+  const drops = measured(collector, "book_stale_drops");
+  return {
+    drops,
+    unmeasured: drops == null,
+    text: drops == null ? "—" : drops === 0 ? "yok" : `${drops} bayat delta`,
+    warn: (drops ?? 0) > 0,
+  };
+}
+
+/**
  * Arsive giremeyen veri: `{total, tables, failing, text, warn}`.
  *
  * IKI AYRI ARIZA, IKISI DE KALICI KAYIP: tampondan DUSEN satirlar
@@ -527,6 +550,20 @@ export const HEADER_STATES = [
       + "toplayıcı aboneliği yeniliyor.",
   },
   {
+    id: "defter_dondu",
+    dot: "bg-warn",
+    text: () => "defter dondu",
+    // ARSIVDE IZI YOK. Reddedilen delta, "defter degismedi" ile BIREBIR
+    // ayni sekle burunur: satir yazilmaz, dedup sessiz kalir ve arsivi
+    // okuyan bosluğu forward-fill ile "ayni kaldi" diye yorumlar.
+    // Bunu soyleyen tek yuzey bu sayac.
+    when: (c) => c.connected && c.freeze.warn,
+    detail: (c) => `${c.freeze.drops} defter güncellemesi zaman damgası`
+      + " geri gittiği için uygulanmadı; o token'ların defteri DONMUŞ"
+      + " olabilir. Arşivde bu boşluk \"defter değişmedi\" ile aynı"
+      + " görünür (store/schema.py, books notundaki dördüncü sebep).",
+  },
+  {
     id: "spot_baglanamiyor",
     dot: "bg-warn",
     text: () => "spot soketi açılamıyor",
@@ -672,6 +709,7 @@ function headerContext(health, connected, nowMs) {
     loss: lossCell(col),
     cuts: rtdsRestartCell(col),
     twap: twapWindowCell(col),
+    freeze: bookFreezeCell(col),
     connects: rtdsConnectCell(col),
     // `null` = OLCULMEDI. Olculmemis tazelik TAZE sayilmaz: simdiki
     // zaman cumlesi olculmemis bir veriden kurulamaz.

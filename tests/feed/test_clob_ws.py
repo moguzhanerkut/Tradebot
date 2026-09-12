@@ -348,6 +348,42 @@ def test_stale_drop_is_logged(caplog):
 
 # --- defteri degistirmeyen mesajlar -------------------------------------
 
+def test_the_store_totals_stale_drops_across_all_books():
+    """`stale_drops` defter BASINA duruyordu ve hicbir yerden yayinlanmiyordu.
+
+    Bir token'in snapshot'i kesilip delta'lari esik nedeniyle reddedilirse
+    defter DONAR, dedup yazmaz ve arsivde `schema.py`'nin saydigi uc
+    sebebe eklenen, LISTELENMEMIS BIR DORDUNCU bosluk sebebi olusur.
+    """
+    store = BookStore()
+    store.handle(BOOK_UP)
+    assert store.stale_drops() == 0
+
+    store.book(TOKEN_UP).apply_price_change_entry(
+        _entry(TOKEN_UP, "0.555", "1000", "BUY"), BOOK_TS_MS - 1)
+
+    assert store.stale_drops() == 1
+
+
+def test_forgetting_a_book_does_not_forget_its_stale_drops():
+    """Sayac, defteriyle birlikte SILINEMEZ.
+
+    Toplayici her yeniden abonelikte butun defterleri bellekten dusuruyor
+    (olculdu: 100,9 dakikada 42 kez). Sayac defterin icinde kalsaydi,
+    "hic bayat guncelleme olmadi" ile "olanlar 42 kez silindi" tek
+    sayiya - sifira - cokerdi ve insanin gordugu sakin olan olurdu.
+    """
+    store = BookStore()
+    store.handle(BOOK_UP)
+    store.book(TOKEN_UP).apply_price_change_entry(
+        _entry(TOKEN_UP, "0.555", "1000", "BUY"), BOOK_TS_MS - 1)
+
+    store.forget(TOKEN_UP)
+
+    assert store.book(TOKEN_UP) is None
+    assert store.stale_drops() == 1
+
+
 def test_last_trade_price_leaves_book_untouched():
     store = BookStore()
     store.handle(BOOK_UP)

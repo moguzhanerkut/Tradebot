@@ -10,8 +10,8 @@ import { test } from "node:test";
 
 import {
   BOOK_STALE_S, EXPECTED_STATUS_SCHEMA, HEADER_SEVERITY, PRICE_STALE_S,
-  clobCell, headerStatus, lossCell, rtdsConnectCell, rtdsRestartCell,
-  spotCell, twapWindowCell,
+  bookFreezeCell, clobCell, headerStatus, lossCell, rtdsConnectCell,
+  rtdsRestartCell, spotCell, twapWindowCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
@@ -392,6 +392,7 @@ const base = () => ({
       rtds_connect_timeout_s: 20, last_rtds_connect_fail_age_s: null,
       twap_window_measured: 12, twap_window_assumed: 0,
       twap_window_assumed_by_reason: {},
+      book_stale_drops: 0,
     },
   },
 });
@@ -421,6 +422,7 @@ const SETUPS = {
     return c;
   },
   parca_sessiz: (c) => { c.health.collector.shards_silent = 2; return c; },
+  defter_dondu: (c) => { c.health.collector.book_stale_drops = 17; return c; },
   spot_baglanamiyor: (c) => {
     c.health.collector.rtds_restarts_connect_timeout = 9;
     c.health.collector.last_rtds_connect_fail_age_s = 3;
@@ -691,4 +693,23 @@ test("yayinlanmamis pencere sayaclari 'hepsi olculmus' diye okunamaz", () => {
   assert.equal(cell.measured, null);
   assert.equal(cell.warn, false);
   assert.equal(cell.text, "—");
+});
+
+
+// --- DONMUS DEFTER: arsivde "degismedi" ile ayni sekle burunur --------
+
+test("reddedilen bayat delta, panoda GORUNUR", () => {
+  const cell = bookFreezeCell({ book_stale_drops: 17 });
+  assert.equal(cell.warn, true);
+  assert.match(cell.text, /17/);
+});
+
+test("hic bayat delta yoksa hucre sakin", () => {
+  assert.equal(bookFreezeCell({ book_stale_drops: 0 }).warn, false);
+});
+
+test("yayinlanmamis bayat delta sayaci 'yok' diye okunamaz", () => {
+  const cell = bookFreezeCell({ clob_streaming: true });
+  assert.equal(cell.unmeasured, true);
+  assert.notEqual(cell.text, "yok");
 });

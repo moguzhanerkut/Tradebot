@@ -9,8 +9,8 @@ import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
 import {
-  clobCell, headerStatus, lossCell, measured, rtdsConnectCell,
-  rtdsRestartCell, spotCell, twapWindowCell, versionCell,
+  bookFreezeCell, clobCell, headerStatus, lossCell, measured,
+  rtdsConnectCell, rtdsRestartCell, spotCell, twapWindowCell, versionCell,
 } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
@@ -45,6 +45,9 @@ function FeedStrip({ collector }) {
   // Pencere OLCULDU MU, VARSAYILDI MI. `twap_window_s` her markette dolu
   // oldugu icin bu ayrim hicbir yerde gorunmuyordu.
   const twap = twapWindowCell(collector);
+  // DONMUS DEFTER: arsivde "defter degismedi" ile ayni sekle burunuyor,
+  // yani bu sayac o arizanin TEK insan-okunur belirtisi.
+  const freeze = bookFreezeCell(collector);
   // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi"
   // degil - ve olculmemis bir besleme AKIYOR sayilmaz (bkz. spotCell).
   const spot = spotCell(collector);
@@ -89,6 +92,11 @@ function FeedStrip({ collector }) {
         </span>
         {" sembol · "}
         {spot.note}
+      </span>
+      <span className={freeze.warn || freeze.unmeasured ? "text-warn" : "text-dim"}>
+        Bayat defter güncellemesi{" "}
+        <span className="num text-ink">{freeze.text}</span>
+        {freeze.warn ? " · defter donmuş olabilir" : ""}
       </span>
       <span className={twap.warn || twap.unmeasured ? "text-warn" : "text-dim"}>
         TWAP penceresi <span className="num text-ink">{twap.text}</span>

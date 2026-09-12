@@ -1568,6 +1568,34 @@ def test_the_dashboard_price_threshold_matches_the_collectors(tmp_path):
     assert float(match.group(1)) == collector.PRICE_SILENCE_S
 
 
+def test_a_frozen_book_is_published_not_only_logged(tmp_path):
+    """`OrderBook.stale_drops` hicbir yerden yayinlanmiyordu.
+
+    Yalnizca 1. ve her 100. olayda loglaniyordu. Reddedilen bir delta
+    defteri DONDURUR: dedup "degismedi" der, `sample_books_once` yeni
+    satir yazmaz ve arsivde `schema.py`'nin listeledigi UC sebebe
+    eklenen, LISTELENMEMIS BIR DORDUNCU bosluk sebebi olusur. Arsivi
+    okuyan bunu veriden anlayamaz.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    assert c.feed_status()["book_stale_drops"] == 0
+
+    c.book_store.handle(_CAPTURE["messages"][0])
+    token = _CAPTURE["messages"][0]["asset_id"]
+    ts_ms = int(_CAPTURE["messages"][0]["timestamp"])
+    c.book_store.book(token).apply_price_change_entry(
+        {"asset_id": token, "price": "0.5", "size": "1", "side": "BUY"},
+        ts_ms - 1)
+
+    assert c.feed_status()["book_stale_drops"] == 1
+    # ...ve yeniden abonelik sayaci SIFIRLAMAZ: bellekten dusen defterin
+    # sayaci mağazada birikir.
+    c.reset_books([token])
+    assert c.feed_status()["book_stale_drops"] == 1
+    archive.close()
+
+
 def test_an_assumed_twap_window_is_counted_and_published(tmp_path):
     """VARSAYILMIS pencere GORUNUR olmali - bugun tamamen gorunmez.
 

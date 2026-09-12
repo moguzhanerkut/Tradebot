@@ -224,9 +224,39 @@ class BookStore:
 
     def __init__(self):
         self.books: dict[str, OrderBook] = {}
+        # Bellekten DUSURULEN defterlerin `stale_drops` toplami.
+        # Sayacin defterle birlikte silinmemesi icin: toplayici her
+        # yeniden abonelikte butun defterleri atiyor (olculdu: 100,9
+        # dakikada 42 kez). Sayac yalnizca defterin icinde dursaydi,
+        # "hic bayat guncelleme olmadi" ile "olanlar 42 kez silindi"
+        # tek sayiya - sifira - coker ve insanin gordugu sakin olan olurdu.
+        self._forgotten_stale_drops = 0
 
     def book(self, token_id: str) -> OrderBook | None:
         return self.books.get(token_id)
+
+    def forget(self, token_id: str) -> None:
+        """Defteri bellekten duser - SAYACINI KAYBETMEDEN.
+
+        `books.pop` yerine bu cagrilmali: dogrudan pop, defterin
+        `stale_drops` sayacini da yok eder.
+        """
+        book = self.books.pop(token_id, None)
+        if book is not None:
+            self._forgotten_stale_drops += book.stale_drops
+
+    def stale_drops(self) -> int:
+        """Surec boyunca REDDEDILEN (zaman damgasi geri giden) delta sayisi.
+
+        Neden yayinlanmasi gerekiyor: reddedilen bir delta defteri
+        DONDURUR. Dedup "defter degismedi" der, `sample_books_once`
+        yeni satir yazmaz ve arsivde, `store/schema.py`'nin `books` notu
+        altinda listelenen uc bosluk sebebine eklenen DORDUNCU bir sebep
+        olusur. Arsivi okuyan bunu veriden ayirt edemez; sayaci
+        `feed_status`ta gormeden de ogrenemez.
+        """
+        return self._forgotten_stale_drops + sum(
+            book.stale_drops for book in self.books.values())
 
     def handle(self, msg: dict, tokens=None) -> list[str]:
         """Mesaji isler, mesajin ilgilendirdigi token id'lerini doner.

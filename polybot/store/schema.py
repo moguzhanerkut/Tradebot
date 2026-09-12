@@ -36,8 +36,8 @@ SCHEMA = [
     )
     """,
     # BU TABLOYU SORGULAYACAKLAR ICIN - veri kumesinin en sasirtici ozelligi:
-    # bir token icin ARDISIK iki ornekleme aninda satir olmamasi UC AYRI
-    # SEYDEN BIRI olabilir ve ARSIVDE UCU DE AYNI GORUNUR:
+    # bir token icin ARDISIK iki ornekleme aninda satir olmamasi DORT AYRI
+    # SEYDEN BIRI olabilir ve ARSIVDE DORDU DE AYNI GORUNUR:
     #   (1) defter degismedi (asagidaki kural),
     #   (2) o token'in BAGLANTI PARCASI olmustu ve sessizlik alarmi henuz
     #       yeniden abone olmadi. Her baglanti yalnizca kendi token'larini
@@ -54,8 +54,17 @@ SCHEMA = [
     #       olur, sabit araliklarla degil) ve bunlarin 33'u ~10-11
     #       saniyelik, arsivde tamamen isaretsiz bir bosluk uretti -
     #       toplam ~346 s, yani kosumun ~%5,7'si. NADIR DEGIL.
-    # Forward-fill eden bir okuyucu ucunu de "defter ayni kaldi" diye
-    # yorumlar; (2) ve (3) halinde bu YANLIS ve okuyucu bunu veriden
+    #   (4) DEFTER DONDU. Bir token'in snapshot'i kesilip delta'lari
+    #       eskilik esigine (`OrderBook._accept_delta`) takilirsa defter
+    #       o ana donar: guncelleme reddedilir, dedup "degismedi" der ve
+    #       `sample_books_once` yeni satir yazmaz. Ileri kaymis TEK bir
+    #       `price_change` damgasi (saat kaymasi, baska bir servis)
+    #       esigi gercek zamanin onune atarsa BUTUN sonraki
+    #       guncellemeler reddedilir ve defter ancak bir sonraki
+    #       snapshot'la duzelir. Sayaci `feed_status.book_stale_drops`;
+    #       arsivde HICBIR izi yok.
+    # Forward-fill eden bir okuyucu dordunu de "defter ayni kaldi" diye
+    # yorumlar; (2), (3) ve (4) halinde bu YANLIS ve okuyucu bunu veriden
     # anlayamaz. (3) ayrica butun token'lari birlikte vurdugu icin
     # "kac token canli" gibi enine bir kontrole de yakalanmaz.
     # Canliligi ayirt etmek gerekiyorsa toplayicinin `feed_status`

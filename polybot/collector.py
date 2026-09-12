@@ -157,7 +157,7 @@ _KNOWN_RESTART_REASONS = (
 # degisince. Panodaki karsiligi `web/src/lib/feed.js`,
 # `EXPECTED_STATUS_SCHEMA`; esitligi
 # `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
-STATUS_SCHEMA = 3
+STATUS_SCHEMA = 4
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -740,6 +740,12 @@ class Collector:
             "price_never_ticked": not self._price_seen,
             "price_startup_grace_s": PRICE_STARTUP_GRACE_S,
             "uptime_s": time.monotonic() - self._started_at,
+            # DONMUS DEFTER. Reddedilen her delta, arsivde
+            # "defter degismedi"den ayirt EDILEMEYEN bir bosluk uretir
+            # (store/schema.py, `books` notundaki DORDUNCU sebep).
+            # Eskiden yalnizca 1. ve her 100. olayda loglaniyor,
+            # hicbir yuzeye cikmiyordu.
+            "book_stale_drops": self.book_store.stale_drops(),
             "clob_streaming": self._clob_started_at is not None,
             "clob_restarts": self.clob_restarts,
             # SPOT AKISININ KESINTILERI. `price_silent_s` bunlari
@@ -820,7 +826,9 @@ class Collector:
         arsivler.
         """
         for token_id in list(token_ids or ()):
-            self.book_store.books.pop(token_id, None)
+            # `forget`, `books.pop` DEGIL: defterin `stale_drops` sayaci
+            # defterle birlikte silinmemeli (bkz. BookStore.forget).
+            self.book_store.forget(token_id)
             self._sampled_state.pop(token_id, None)
 
     # --- sabit kadansli defter ornekleme ---------------------------------
@@ -856,7 +864,7 @@ class Collector:
         # Liste kopyasi: callback ayni dongude yeni defter ekleyebilir.
         for token_id, book in list(self.book_store.books.items()):
             if token_id not in tracked:
-                self.book_store.books.pop(token_id, None)
+                self.book_store.forget(token_id)
                 self._sampled_state.pop(token_id, None)
                 continue
             if not book.bids and not book.asks:
