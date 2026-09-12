@@ -1596,6 +1596,10 @@ def test_a_token_whose_snapshot_never_arrived_still_counts_as_alive(tmp_path):
     # canlilik isareti tek basina arsivlendigini soylemez.
     assert st["books_open"] == 0
     assert st["tokens_tracked"] == 1
+    # ...ve ALARM da atesler: canlilik isareti "arsivleniyor" demek
+    # DEGIL. Bu olcu olmasaydi M6 duzeltmesi, yanlis sebeple bagiran
+    # bir alarmi hicbir alarm olmayan bir sessizlikle degistirirdi.
+    assert st["tokens_without_book"] == 1
 
 
 def test_a_frozen_book_is_published_not_only_logged(tmp_path):
@@ -1661,6 +1665,59 @@ def test_an_assumed_twap_window_is_counted_and_published(tmp_path):
     # gelmiyor" ile "alan yeniden adlandirilmis"i ayirt edemez.
     assert st["twap_window_assumed_by_reason"] == {
         gamma.TWAP_NO_CONFIG: 1, gamma.TWAP_NO_FIELD: 1}
+
+
+# `feed_status`in YAYINLADIGI anahtar kumesi, SEMA SURUMUNE baglidir.
+#
+# Bu tablo, bu dalganin kendi duzeltmesinin actigi bir boslugu kapatir:
+# `STATUS_SCHEMA` panonun "bu toplayici benim okudugum alanlari
+# yayinliyor mu" sorusunun TEK cevabi, ama alan eklerken numarayi
+# artirmayi hicbir sey ZORLAMIYORDU. Zorlamasaydi yeni bir alan
+# eklenir, pano onu `undefined` okur, hucre "—" basar ve baslik
+# "sema uyusuyor" diye SAKIN kalirdi - yani surum alani, tam da
+# gorunurluk IZLENIMI yaratan seye donusurdu.
+_STATUS_SCHEMA_KEYS = {
+    6: (
+        "book_stale_drops", "books_open", "clob_restarts", "clob_streaming",
+        "dropped_rows", "dropped_total", "empty_discovery_cycles",
+        "last_rtds_connect_fail_age_s", "last_rtds_cut_age_s",
+        "price_never_ticked", "price_silence_threshold_s", "price_silent_max_s",
+        "price_silent_s", "price_startup_grace_s", "price_symbols_silent",
+        "price_symbols_tracked", "rtds_connect_timeout_s",
+        "rtds_restarts_connect_error", "rtds_restarts_connect_timeout",
+        "rtds_restarts_error", "rtds_restarts_other",
+        "rtds_restarts_other_by_reason", "rtds_restarts_silence",
+        "rtds_silence_threshold_s", "shards_silent", "shards_tracked",
+        "silence_threshold_s", "silent_price_symbols", "silent_tokens",
+        "sink_failures", "skipped_discovery_cycles", "status_schema",
+        "tokens_live", "tokens_silent", "tokens_tracked",
+        "tokens_without_book", "twap_window_assumed",
+        "twap_window_assumed_by_reason", "twap_window_measured", "uptime_s",
+    ),
+}
+
+
+def test_changing_the_published_fields_forces_a_schema_bump(tmp_path):
+    """Alan eklemek/silmek SEMA SURUMUNU artirmaya mecbur birakir.
+
+    Aksi halde pano yeni alani `undefined` okur, hucre "—" basar ve
+    `surum_uyusmazligi` durumu SUSAR: surum alani, gorunurluk saglamak
+    yerine gorunurluk IZLENIMI yaratirdi.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    keys = tuple(sorted(c.feed_status()))
+    archive.close()
+    expected = _STATUS_SCHEMA_KEYS.get(collector.STATUS_SCHEMA)
+    assert expected is not None, (
+        f"STATUS_SCHEMA {collector.STATUS_SCHEMA} icin anahtar kumesi "
+        f"kaydedilmemis; _STATUS_SCHEMA_KEYS'e ekleyin.")
+    assert keys == expected, (
+        "yayinlanan alanlar degisti: STATUS_SCHEMA'yi ARTIRIN, "
+        "feed.js'teki EXPECTED_STATUS_SCHEMA'yi esitleyin ve yeni "
+        "kumeyi _STATUS_SCHEMA_KEYS'e yazin.")
+    # Eski surumlerin kumesi TASINMAZ: tek gecerli kume yasayan surumunki.
+    assert set(_STATUS_SCHEMA_KEYS) == {collector.STATUS_SCHEMA}
 
 
 def test_the_dashboard_status_schema_matches_the_collectors(tmp_path):

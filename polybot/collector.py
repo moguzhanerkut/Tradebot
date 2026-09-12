@@ -157,7 +157,7 @@ _KNOWN_RESTART_REASONS = (
 # degisince. Panodaki karsiligi `web/src/lib/feed.js`,
 # `EXPECTED_STATUS_SCHEMA`; esitligi
 # `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
-STATUS_SCHEMA = 5
+STATUS_SCHEMA = 6
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -693,6 +693,32 @@ class Collector:
             by_reason[reason] = by_reason.get(reason, 0) + 1
         return measured, assumed, dict(sorted(by_reason.items()))
 
+    def _tokens_without_book(self, threshold_s: float) -> list[str]:
+        """Abone olunan ama DEFTERI HIC KURULMAMIS token'lar.
+
+        BU OLCU, BU DALGANIN KENDI DUZELTMESININ ACTIGI BOSLUGU KAPATIR.
+        M6'dan once `_apply_price_change` snapshot'i gelmemis bir token'i
+        canlilik listesine koymuyordu; o token "sessiz" sayiliyor,
+        parcasi olu ilan ediliyor ve pano `parca_sessiz` ile
+        BAGIRIYORDU - yanlis sebeple ama bagirarak. M6 olcutu "mesaj
+        geldi mi"ye cevirince o yanlis alarm sustu ve yerine HICBIR
+        alarm gelmedi: mesajlari akan ama snapshot'i hic gelmeyen bir
+        token artik CANLI gorunur, oysa `sample_books_once` onun icin
+        yazacak hicbir defter bulamaz. Yani duzeltme, insanin gordugu
+        surumu SAKINLESTIRMIS olurdu.
+
+        Olcut abonelik acilisindan gecen suredir, token basina degil:
+        `_restart_clob` butun defterleri birden dusuruyor (olculdu:
+        100,9 dakikada 42 yenileme, 10-11 saniyelik bosluklar) ve yeni
+        snapshot'lara zaman tanimak gerekiyor. Pay bitince "henuz" biter.
+        """
+        base = self._clob_started_at
+        if base is None or not self._clob_tokens:
+            return []
+        if time.monotonic() - base <= threshold_s:
+            return []
+        return [t for t in self._clob_tokens if t not in self.book_store.books]
+
     def feed_status(self) -> dict:
         """Panonun ve `/api/health`in gordugu toplayici durumu.
 
@@ -756,6 +782,13 @@ class Collector:
             # token mesajlarini almaya devam eder (canli gorunur) ama
             # `sample_books_once` onun icin yazacak hicbir sey bulamaz.
             "books_open": len(self.book_store.books),
+            # ...ve bunun ALARM SEKLI. `books_open` surekli bir olcu
+            # (yenilemeden hemen sonra dogal olarak duser); bu ise
+            # acilis payini gecmis, yani ARTIK SAVUNULAMAZ hali sayar:
+            # mesajlari akan ama defteri hic kurulmamis token icin
+            # arsive tek satir yazilmaz.
+            "tokens_without_book": len(
+                self._tokens_without_book(TOKEN_SILENCE_S)),
             "clob_streaming": self._clob_started_at is not None,
             "clob_restarts": self.clob_restarts,
             # SPOT AKISININ KESINTILERI. `price_silent_s` bunlari

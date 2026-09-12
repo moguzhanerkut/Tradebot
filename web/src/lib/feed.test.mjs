@@ -392,7 +392,7 @@ const base = () => ({
       rtds_connect_timeout_s: 20, last_rtds_connect_fail_age_s: null,
       twap_window_measured: 12, twap_window_assumed: 0,
       twap_window_assumed_by_reason: {},
-      book_stale_drops: 0, books_open: 6,
+      book_stale_drops: 0, books_open: 6, tokens_without_book: 0,
     },
   },
 });
@@ -422,6 +422,10 @@ const SETUPS = {
     return c;
   },
   parca_sessiz: (c) => { c.health.collector.shards_silent = 2; return c; },
+  defter_kurulmadi: (c) => {
+    c.health.collector.tokens_without_book = 4;
+    return c;
+  },
   defter_dondu: (c) => { c.health.collector.book_stale_drops = 17; return c; },
   spot_baglanamiyor: (c) => {
     c.health.collector.rtds_restarts_connect_timeout = 9;

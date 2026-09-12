@@ -90,6 +90,12 @@ function FeedStrip({ collector }) {
         <span className="num text-ink">
           {count(measured(collector, "books_open"))}/{count(tokensTracked)}
         </span>
+        {/* ...ve bunun ALARM SEKLI: acilis payini gecmis, yani artik
+            savunulamaz hali. Yukaridaki oran her abonelik yenilemesinde
+            dogal olarak dusuyor; bu sayi dusmuyor. */}
+        {(measured(collector, "tokens_without_book") ?? 0) > 0
+          ? ` · ${count(measured(collector, "tokens_without_book"))} snapshot bekliyor`
+          : ""}
       </span>
       {/* SPOT BESLEMESI AYRI BIR HUCRE. Defter sayaçları taze dururken bu
           besleme ölebiliyor (ölçüldü: 6.990 saniye) ve modelin strike'ı,

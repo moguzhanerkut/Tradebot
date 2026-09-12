@@ -48,7 +48,7 @@ export const PRICE_STALE_S = 30;
  * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
  * `test_the_dashboard_status_schema_matches_the_collectors`).
  */
-export const EXPECTED_STATUS_SCHEMA = 5;
+export const EXPECTED_STATUS_SCHEMA = 6;
 
 /**
  * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.
@@ -548,6 +548,22 @@ export const HEADER_STATES = [
         : Math.round(c.col.silence_threshold_s) + " saniyedir"} tek mesaj getirmiyor. `
       + "O token'lar arşivde \"defter değişmedi\" ile aynı şekle bürünür; "
       + "toplayıcı aboneliği yeniliyor.",
+  },
+  {
+    id: "defter_kurulmadi",
+    dot: "bg-warn",
+    text: () => "defter kurulmadı",
+    // BU DALGANIN KENDI DUZELTMESININ ACTIGI BOSLUK. M6'dan once
+    // snapshot'i gelmemis token "sessiz" sayilir, parcasi olu ilan
+    // edilir ve pano YANLIS SEBEPLE ama BAGIRARAK uyarirdi. Olcut
+    // "mesaj geldi mi"ye cevrilince o yanlis alarm sustu; yerine bu
+    // dogru alarm konmasaydi duzeltme, insanin gordugu surumu
+    // SAKINLESTIRMIS olurdu.
+    when: (c) => c.connected && measured(c.col, "tokens_without_book") > 0,
+    detail: (c) => `${c.col.tokens_without_book} token'dan mesaj geliyor`
+      + " ama snapshot'ı hiç gelmedi: o token'lar için arşive TEK SATIR"
+      + " yazılmıyor. Akan bir token ile arşivlenen bir token ayrı"
+      + " şeylerdir.",
   },
   {
     id: "defter_dondu",
