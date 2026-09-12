@@ -31,6 +31,7 @@ from polybot.core.config import Config, load_config
 from polybot.core.types import Market, PriceTick
 from polybot.feed import clob_ws, gamma, rtds
 from polybot.feed.clob_ws import BookStore
+from polybot.feed.rtds import symbols_for
 from polybot.net.goodbyedpi import GoodbyeDPI
 from polybot.net.guard import ConnectionGuard
 from polybot.store.writer import Archive
@@ -91,6 +92,24 @@ TOKEN_SILENCE_S = 30.0
 TOKEN_SILENCE_RESTART_S = 90.0
 # Sessiz token listesinin loga ve /api/health'e cikan azami uzunlugu.
 SILENT_TOKEN_SAMPLE = 8
+
+# Bir SPOT sembolu bu kadar suredir tick getirmediyse fiyat beslemesi o
+# sembol icin "sessiz" sayilir.
+#
+# NEDEN DEFTERINKINDEN AYRI BIR ESIK VE AYRI BIR SAYAC: iki besleme ayri
+# soketlerden geliyor ve BAGIMSIZ oluyorlar. 2026-09-12 arsivinde
+# olculdu: RTDS soketi acik kaldi ama veri yollamayi birakti - en uzun
+# sessizlik 6.990 saniye, kosumun %30,4'u - ve defterler bu sure boyunca
+# 0,8-2,7 saniye taze kaldi. Tek bir "besleme taze mi" sorusu vardi ve
+# cevabini her zaman DEFTER veriyordu; yani iki durum tek duruma
+# cokuyordu ve insanin gordugu sakin olandi. Kapsamanin en buyuk kalemi
+# (316 tamamlanmis marketin 94'u: 54 `no_ticks`, 23 `no_strike`, 17
+# `stale_spot`) tam da bu sessizlikten dustu.
+#
+# 30 saniye: RTDS canlida sembol basina ~1 Hz yayin yapiyor, yani 30
+# saniye normal kadansin otuz kati. Jittere ya da tek bir yeniden
+# baglanmaya takilmaz; gercek bir kesintiyi ilk yarim dakikasinda yakalar.
+PRICE_SILENCE_S = 30.0
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -148,6 +167,10 @@ class Collector:
         # CLOB aboneliginin en son acildigi an; hic mesaj gelmemis bir token'in
         # sessizligi buradan olculur (yeni abonelige zaman taninir).
         self._clob_started_at: float | None = None
+        # sembol -> o sembolden en son tick geldigi an (monotonic).
+        # DEFTER CANLILIGINDAN AYRI TUTULUYOR: iki besleme ayri soketler
+        # ve biri olurken oteki akiyor (bkz. PRICE_SILENCE_S).
+        self._price_seen: dict[str, float] = {}
         # O anda GERCEKTEN abone olunan token listesi (sirasiyla). Parca
         # sinirlari bundan turer; `tracked_tokens` arada degismis olabilir.
         self._clob_tokens: list[str] = []
@@ -345,8 +368,46 @@ class Collector:
     # --- sicak yol: callback'ler -----------------------------------------
 
     def handle_price(self, tick: PriceTick) -> None:
-        """RTDS tick'ini arsivler (tamponlu, ucuz)."""
+        """RTDS tick'ini arsivler (tamponlu, ucuz) ve CANLILIGI isaretler.
+
+        Canlilik isareti arsivden okunamaz: `max(ts)` butun sembollerin
+        MAX'idir, yani bir sembol tamamen sussa bile taze kalir - tokenlar
+        icin `_token_seen`in var olma sebebinin aynisi. Isaret yazimdan
+        ONCE konur: sink patlasa bile besleme KONUSMUSTUR ve "arsive
+        yazamiyorum" ile "besleme sustu" ayri arizalardir.
+        """
+        self._price_seen[tick.symbol] = time.monotonic()
         self._write("price", self.archive.write_price, tick)
+
+    # --- spot beslemesinin canliligi --------------------------------------
+
+    def _silent_price_symbols(self, threshold_s: float) -> list[str]:
+        """`threshold_s` saniyedir tick getirmemis spot sembolleri.
+
+        Olcut beklenen sembollerin TAMAMI (`config.assets`), gelmis
+        olanlar degil: hic tick gelmemis bir sembol, "sessiz" sayilmaya
+        en cok aday olanidir ve yalnizca gorulmuslere bakan bir sayac onu
+        hic gostermezdi. Ama ilk tick'ten ONCE hicbir sey sessiz
+        sayilmaz: yeni ayaga kalkmis bir toplayici, feed'i olmus bir
+        toplayici gibi gorunmemeli.
+        """
+        if not self._price_seen:
+            return []
+        now = time.monotonic()
+        expected = symbols_for(self.config.assets) or sorted(self._price_seen)
+        return [symbol for symbol in expected
+                if now - self._price_seen.get(symbol, 0.0) > threshold_s]
+
+    def _price_silent_s(self) -> float | None:
+        """EN SON konusan sembolden bu yana gecen sure; hic yoksa `None`.
+
+        `None` "olculmedi"dir, "az once konustu" (0.0) DEGIL - bu iki
+        durumun tek sayiya cokmesi, hic baslamamis bir beslemeyi saglikli
+        gosterirdi.
+        """
+        if not self._price_seen:
+            return None
+        return time.monotonic() - max(self._price_seen.values())
 
     def handle_book_message(self, msg, tokens=None) -> None:
         """CLOB mesajini isler. ARSIVE DEFTER YAZMAZ.
@@ -469,6 +530,7 @@ class Collector:
         """
         silent = self._silent_tokens(TOKEN_SILENCE_S)
         silent_shards = self._silent_shards(TOKEN_SILENCE_S)
+        silent_symbols = self._silent_price_symbols(PRICE_SILENCE_S)
         dropped = self.archive.dropped_rows() if hasattr(
             self.archive, "dropped_rows") else {}
         tracked = len(self.tracked_tokens)
@@ -482,6 +544,15 @@ class Collector:
             "shards_tracked": len(clob_ws.shard_tokens(self._clob_tokens)),
             "shards_silent": len(silent_shards),
             "silence_threshold_s": TOKEN_SILENCE_S,
+            # SPOT BESLEMESI AYRI. Defter sayaclari taze dururken bu
+            # alanlar sessizligi gosterir; birlestirilselerdi cevap her
+            # zaman defterin cevabi olurdu (bkz. PRICE_SILENCE_S).
+            "price_symbols_tracked": len(symbols_for(self.config.assets)),
+            "price_symbols_silent": len(silent_symbols),
+            "silent_price_symbols": silent_symbols[:SILENT_TOKEN_SAMPLE],
+            # `None` = hic tick gelmedi (olculmedi), 0.0 = az once geldi.
+            "price_silent_s": self._price_silent_s(),
+            "price_silence_threshold_s": PRICE_SILENCE_S,
             "clob_streaming": self._clob_started_at is not None,
             "clob_restarts": self.clob_restarts,
             "dropped_rows": dict(dropped),

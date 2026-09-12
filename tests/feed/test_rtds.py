@@ -298,3 +298,50 @@ async def test_stream_survives_a_failing_sink_without_reconnecting(monkeypatch):
     assert seen == ["btcusdt", "xrpusdt"]   # ilki patladi, akis devam etti
     assert len(connect.urls) == 1           # yeniden baglanma yok
     assert delays == []                     # geri cekilme yok
+
+
+async def test_an_open_but_silent_socket_is_dropped_and_reconnected(monkeypatch):
+    """ACIK ama SUSMUS bir soket, kopmus bir soketten ayirt edilemezdi.
+
+    2026-09-12 arsivinde olculdu: soket acik kaldi (sunucu ping'lere cevap
+    veriyordu, `ping_interval` bu yuzden hic atesleyemedi) ama veri
+    yollamayi birakti. Dort sembol birden sustu; en uzuni 6.990 saniye ve
+    kosumun %30,4'u boyleydi. Akis ancak sunucu iki saatte bir baglantiyi
+    kapattiginda geri geldi - yani "baglantim var" ile "veri aliyorum"
+    tek duruma cokmustu ve kod SAKIN olani goruyordu.
+
+    `recv` artik bir zaman asimiyla bekleniyor: sessizlik de bir kopus
+    sayilir ve ayni yeniden baglanma yolundan gecer.
+    """
+    delays = []
+    silent = _FakeWS([])
+
+    async def hang():
+        await asyncio.Event().wait()
+    silent.recv = lambda: hang()
+    fresh = _FakeWS([BTC_MSG])
+    _install(monkeypatch, _FakeConnect(silent, fresh), delays)
+    monkeypatch.setattr(rtds, "SILENCE_TIMEOUT_S", 0.01)
+    ticks = []
+
+    await stream(_config(), ["btc"], ticks.append,
+                 should_run=_bounded(lambda: not ticks))
+
+    assert [t.symbol for t in ticks] == ["btcusdt"]
+    assert delays == [1.0]
+
+
+async def test_silence_timeout_does_not_fire_while_data_flows(monkeypatch):
+    """Zaman asimi HER mesajda yeniden baslar; akan bir soket kopmaz."""
+    ws = _FakeWS([BTC_MSG, BTC_MSG, BTC_MSG])
+    connect = _FakeConnect(ws)
+    delays = []
+    _install(monkeypatch, connect, delays)
+    ticks = []
+
+    await stream(_config(), ["btc"], ticks.append,
+                 should_run=lambda: bool(ws.messages))
+
+    assert len(ticks) == 3
+    assert len(connect.urls) == 1
+    assert delays == []

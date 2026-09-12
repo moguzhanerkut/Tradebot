@@ -1,0 +1,124 @@
+/**
+ * Baslik durumunun ve market hallerinin testi. `node --test` ile kosar.
+ *
+ * IKI CUMLE SINANIYOR:
+ *   1. Susan bir SPOT beslemesi, akan defterlerin arkasina saklanamaz.
+ *   2. Acilmamis bir market "bitti" demez - uc hal vardir, ucu de gorunur.
+ */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { BOOK_STALE_S, PRICE_STALE_S, headerStatus } from "./feed.js";
+import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
+
+const NOW = Date.parse("2026-09-12T12:00:00Z");
+const ago = (s) => new Date(NOW - s * 1000).toISOString();
+
+const healthy = {
+  ok: true,
+  last_book_ts: ago(1),
+  last_price_ts: ago(1),
+  collector: { shards_tracked: 6, shards_silent: 0, dropped_total: 0 },
+};
+
+test("saglikli akista baslik arsivliyor der", () => {
+  assert.equal(headerStatus(healthy, true, NOW).text, "arşivliyor");
+});
+
+test("SPOT beslemesi sustugunda defterler taze olsa bile baslik bunu soyler", () => {
+  // Bulgu A'nin tam sekli: defterler 1 saniye taze, spot 29 dakika sessiz.
+  const health = { ...healthy, last_price_ts: ago(29 * 60 + 23) };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.text, "spot beslemesi sustu");
+  assert.match(st.detail, /29/);
+  // Defter tarafi SAGLIKLI oldugu soylenmeli: iki besleme iki ayri sey.
+  assert.match(st.detail, /defter/i);
+});
+
+test("defter akisi durdugunda spot taze olsa bile baslik bunu soyler", () => {
+  const health = { ...healthy, last_book_ts: ago(120) };
+  assert.equal(headerStatus(health, true, NOW).text, "defter akışı durdu");
+});
+
+test("iki besleme birden sustugunda ikisi de anilir", () => {
+  const health = { ...healthy, last_book_ts: ago(120), last_price_ts: ago(120) };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.text, "veri durdu");
+  assert.match(st.detail, /spot/i);
+  assert.match(st.detail, /defter/i);
+});
+
+test("esikler ayri: spot esigi defter esiginden gevsek", () => {
+  // Defter 1 Hz orneklenir, spot ~1 Hz yayinlanir ama jitter'i daha genis.
+  assert.ok(PRICE_STALE_S > BOOK_STALE_S);
+  const health = { ...healthy, last_price_ts: ago(BOOK_STALE_S + 1) };
+  assert.equal(headerStatus(health, true, NOW).text, "arşivliyor");
+});
+
+test("hic fiyat yazilmamissa bu SESSIZLIK degil BOSLUKTUR", () => {
+  const health = { ...healthy, last_price_ts: null, last_book_ts: null };
+  assert.equal(headerStatus(health, true, NOW).text, "arşiv boş");
+});
+
+test("yalnizca defter varken eksik fiyat damgasi taze sayilmaz", () => {
+  // Eski hal `last_book_ts ?? last_price_ts` idi: fiyat damgasina HIC
+  // bakilmiyordu. Fiyat damgasi yokken de baslik yesil kalirdi.
+  const health = { ...healthy, last_price_ts: null };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.text, "spot beslemesi sustu");
+});
+
+test("arsiv kilitliyken toplayicinin kendi olcusu okunur", () => {
+  const health = {
+    ok: false,
+    detail: "kilitli",
+    collector: { price_silent_s: 400, price_symbols_silent: 4,
+                 shards_tracked: 6, shards_silent: 0 },
+  };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.text, "arşiv kilitli");
+  // Kilitli arsiv, susan bir spot beslemesini GIZLEMEZ.
+  assert.match(st.detail, /spot/i);
+});
+
+// --------------------------------------------------------- uc market hali
+
+const market = (startS, endS) => ({
+  slug: `m-${startS}`,
+  range_start: new Date(NOW + startS * 1000).toISOString(),
+  range_end: new Date(NOW + endS * 1000).toISOString(),
+});
+
+test("acilmamis market BITMIS degildir", () => {
+  assert.equal(marketState(market(60, 960), NOW), PENDING);
+});
+
+test("suren market canlidir", () => {
+  assert.equal(marketState(market(-60, 840), NOW), LIVE);
+});
+
+test("araligi gecmis market bitmistir", () => {
+  assert.equal(marketState(market(-960, -60), NOW), ENDED);
+});
+
+test("varsayilan secim acilmamis bir markete DUSMEZ", () => {
+  // Bulgu B: pano acilir acilmaz gorunen sey bos bir grafik ve "bitti"
+  // yazisiydi, cunku ilk secim "bitisi gelecekte" olan ilk markete
+  // dusuyordu - ve o market henuz ACILMAMISTI.
+  const rows = [market(60, 960), market(-60, 840), market(-960, -60)];
+  assert.equal(pickDefault(rows, NOW).slug, rows[1].slug);
+});
+
+test("suren market yoksa en yakin acilacak market secilir", () => {
+  const rows = [market(-960, -60), market(600, 1500), market(60, 960)];
+  assert.equal(pickDefault(rows, NOW).slug, rows[2].slug);
+});
+
+test("hicbiri yoksa en son biten market secilir", () => {
+  const rows = [market(-1900, -1000), market(-960, -60)];
+  assert.equal(pickDefault(rows, NOW).slug, rows[1].slug);
+});
+
+test("bos listede secim YOKTUR - bos bir nesne uydurulmaz", () => {
+  assert.equal(pickDefault([], NOW), null);
+});

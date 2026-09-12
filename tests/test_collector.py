@@ -1392,3 +1392,70 @@ async def test_supervisor_does_not_restart_a_shard_with_one_quiet_token(
 
     assert starts == [["akan", "sessiz"]], "parca yasiyorken yenilenmemeli"
     archive.close()
+
+
+# --------------------------------- FIYAT beslemesinin sessizligi AYRI olculur
+
+def test_feed_status_reports_price_feed_silence_separately_from_books(tmp_path):
+    """Defterler akarken spot beslemesi susabilir - ve sustu.
+
+    2026-09-12 arsivinde olculdu: RTDS soketi ACIK kaldi (sunucu ping'lere
+    cevap veriyordu) ama veri yollamayi birakti; en uzun sessizlik 6.990
+    saniye ve kosumun %30,4'u boyleydi. Defterler o sirada 0,8-2,7 saniye
+    tazeydi, yani `last_book_ts`e bakan her yuzey YESIL kaldi. Kapsamanin
+    en buyuk kalemi (316 marketin 94'u) bu sessizlikten dustu.
+
+    Bu yuzden fiyat beslemesinin canliligi defterinkinden AYRI bir
+    alandir: ikisi tek bir "besleme taze mi" sorusuna indirgendiginde
+    cevap her zaman DEFTERIN cevabi olur - yani sakin olan.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    c._set_tracked_tokens({"tok"})
+    c._clob_started_at = time.monotonic() - 10 * collector.TOKEN_SILENCE_S
+    c.handle_book_message(_book_msg("tok", 1789079401066))
+    # Spot beslemesi bir kez konustu, sonra sustu.
+    c.handle_price(PriceTick(collector.utc_now(), "polymarket_rtds",
+                             "btcusdt", 65536.0))
+    c._price_seen["btcusdt"] = (
+        time.monotonic() - 10 * collector.PRICE_SILENCE_S)
+
+    st = c.feed_status()
+    assert st["tokens_silent"] == 0          # defter tarafi SAGLIKLI
+    assert st["price_symbols_silent"] == len(c.config.assets)
+    assert "btcusdt" in st["silent_price_symbols"]
+    assert st["price_silent_s"] >= 10 * collector.PRICE_SILENCE_S
+    archive.close()
+
+
+def test_price_feed_silence_is_unknown_before_the_first_tick(tmp_path):
+    """Hic tick gelmemis bir besleme "10 saniyedir sessiz" DEMEZ.
+
+    Toplayici yeni ayaga kalktiginda ilk tick'e kadar gecen sure bir
+    ariza degildir; `None` "olculmedi" demektir ve sifir ("az once
+    konustu") ile karistirilmamalidir.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    st = c.feed_status()
+    assert st["price_silent_s"] is None
+    assert st["price_symbols_silent"] == 0
+    archive.close()
+
+
+def test_a_single_silent_symbol_is_visible_while_others_flow(tmp_path):
+    """Dort sembolden biri sussa toplam sayac TAZE kalir; sembol bazli
+    olcu tam bunun icin var."""
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    now = time.monotonic()
+    for symbol in ("btcusdt", "ethusdt", "solusdt", "xrpusdt"):
+        c._price_seen[symbol] = now
+    c._price_seen["xrpusdt"] = now - 10 * collector.PRICE_SILENCE_S
+
+    st = c.feed_status()
+    assert st["silent_price_symbols"] == ["xrpusdt"]
+    assert st["price_symbols_silent"] == 1
+    # En son KONUSAN sembolun yasi; toplam sayac hala taze.
+    assert st["price_silent_s"] < collector.PRICE_SILENCE_S
+    archive.close()

@@ -45,6 +45,25 @@ _KNOWN_SYMBOLS = set(RTDS_SYMBOLS.values())
 _MIN_BACKOFF_S = 1.0
 _MAX_BACKOFF_S = 30.0
 
+# `recv` bu kadar sure hicbir mesaj getirmezse baglanti OLU sayilir ve
+# kopmus gibi yeniden kurulur.
+#
+# NEDEN `ping_interval` YETMIYOR (olculdu, 2026-09-12): sunucu ping'lere
+# cevap vermeye devam ederken veri yollamayi birakti. Soket saglikli,
+# akis olu. Kutuphanenin canlilik denetimi TASIMA katmanina bakiyor;
+# bizim umursadigimiz sey VERI. Arsivde bunun bedeli olculdu: dort
+# sembol birden 6.990 saniyeye varan sessizliklere girdi, kosumun %30,4'u
+# boyle gecti ve akis ancak sunucu iki saatte bir baglantiyi kapatinca
+# geri geldi. O sure boyunca hicbir sey hata vermedi - "baglantim var"
+# ile "veri aliyorum" tek duruma cokmustu ve gorunen sakin olandi.
+#
+# 60 saniye: canlida sembol basina ~1 Hz, dort sembolde saniyede birkac
+# mesaj demek. 60 saniye normal kadansin ~60 kati; jitter ya da kisa bir
+# sunucu duraklamasi bu esige dokunmaz, gercek bir olum ilk dakikasinda
+# yakalanir. Yanlis pozitifin bedeli tek bir yeniden baglanmadir
+# (~1 saniye), kacirmanin bedeli saatlerce sessiz arsiv.
+SILENCE_TIMEOUT_S = 60.0
+
 
 def symbols_for(assets) -> list[str]:
     """Varlik kodlarini ("btc") RTDS sembollerine ("btcusdt") cevirir.
@@ -150,7 +169,11 @@ async def stream(config, symbols, on_tick, should_run=lambda: True) -> None:
                 await ws.send(subscription)
                 log.info("RTDS baglandi: %s", sorted(wanted))
                 while should_run():
-                    raw = await ws.recv()
+                    # SESSIZLIK DE BIR KOPUSTUR. Bkz. SILENCE_TIMEOUT_S:
+                    # acik ama veri yollamayan bir soket, bekleyen bir
+                    # `recv` ile sonsuza kadar saglikli gorunur.
+                    raw = await asyncio.wait_for(
+                        ws.recv(), timeout=SILENCE_TIMEOUT_S)
                     for tick in parse_price_message(raw):
                         if tick.symbol not in wanted:
                             continue
@@ -172,6 +195,19 @@ async def stream(config, symbols, on_tick, should_run=lambda: True) -> None:
                             )
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            # IKI ARIZA, IKI AYRI SATIR. "Soket koptu" ile "soket acikti
+            # ama sustu" ayni cumleye dusseydi, log agi suclar ve gercek
+            # ariza (sunucu yayini durdurdu, baglanti saglikli) hic
+            # adlandirilmazdi. Traceback yok: burada yigin bilgisi
+            # tasimiyor, sure tasiyor.
+            log.warning(
+                "RTDS %.0f saniyedir tek mesaj getirmedi: soket ACIK ama "
+                "akis OLU. Baglanti kapatilip %.1fs sonra yeniden "
+                "kurulacak.", SILENCE_TIMEOUT_S, backoff,
+            )
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _MAX_BACKOFF_S)
         except Exception:
             log.warning(
                 "RTDS koptu, %.1fs sonra yeniden denenecek", backoff, exc_info=True
