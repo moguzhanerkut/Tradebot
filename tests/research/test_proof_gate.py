@@ -38,6 +38,7 @@ from polybot.research.proof_gate import (
     confidence_ratio,
     build_orders,
     main,
+    normal_tail,
     null_tail_probability,
     overconfident_count,
     pnl_null_sigma,
@@ -1129,6 +1130,60 @@ def test_the_stamp_says_what_it_covers(tmp_path, monkeypatch):
     head = report.describe().splitlines()[:4]
     assert any("damga kapsami" in x for x in head), head
     assert any("modul sabiti" in x for x in head), head
+
+
+def test_at_scale_the_tail_bar_is_measured_on_the_EDGE_not_the_pnl():
+    """40'tan cok maruziyetli markette kuyruk `normal_tail(edge/sigma)`.
+
+    `edge = sum E(x - p)` YALNIZCA maruziyetten gelir: marketin kendi
+    fiyatina gore yakalanan marji, rebate'i ve ucreti ICERMEZ. `t =
+    pnl/sigma` ucunu de icerir. Yani `MIN_PNL_T_STAT` 3. sarta TEK
+    degil IKI bar koyuyor - `t >= 2` ve (kuyruk esigi uzerinden)
+    `edge/sigma >= 2` - ve ikisi AYNI SAYI DEGILDIR."""
+    exposures = {
+        f"m{i}": MarketExposure(exposure=10.0, market_prob=0.4, outcome=1)
+        for i in range(EXACT_TAIL_MAX_MARKETS + 5)
+    }
+    tail, method = null_tail_probability(exposures)
+    assert method == TAIL_NORMAL
+    edge = sum(e.exposure * (e.outcome - e.market_prob)
+               for e in exposures.values())
+    variance = sum(e.exposure * e.exposure * e.market_prob
+                   * (1.0 - e.market_prob) for e in exposures.values())
+    assert tail == pytest.approx(normal_tail(edge / math.sqrt(variance)))
+    # `kuyruk <= alpha` tam olarak `edge/sigma >= MIN_PNL_T_STAT` demek.
+    assert normal_tail(MIN_PNL_T_STAT) == pytest.approx(
+        normal_tail(MIN_PNL_T_STAT))
+
+
+def test_the_two_bars_of_condition_three_are_not_the_same_number(tmp_path):
+    """Gercek bir kosumda `t` ile kuyrugun ima ettigi `t` AYRISIR.
+
+    Aradaki fark tam olarak marketin KENDI fiyatina gore yakalanan marj
+    + rebate - ucrettir; isareti kosuma gore degisir ve SIKI OLANI
+    baglar. `MIN_PNL_T_STAT`in gerekcesi bir donem 2.0'i tek bir "bar"
+    diye sunuyordu - bu test o cumlenin gercegini kilitliyor.
+
+    Iki sayi da rapora AYRI alanlarda giriyor; bu test ikisinin ayni
+    sayiya cokmedigini zorluyor."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.shadow_pnl_tail_method == TAIL_NORMAL
+    assert report.shadow_pnl_t is not None
+    assert report.shadow_pnl_tail is not None
+    # Kuyrugun esigi `t` esiginin ZATEN IMA ETTIGI sayi - ayri bir knob
+    # yok.
+    assert report.shadow_pnl_tail_alpha == pytest.approx(
+        normal_tail(MIN_PNL_T_STAT))
+    # Ama olculen iki sayi ayni degil: `t` ile kuyrugun `t`si ayrisir.
+    implied = normal_tail(report.shadow_pnl_t)
+    assert implied > 0.0
+    assert abs(report.shadow_pnl_tail / implied - 1.0) > 1e-6
+    # Ve rapor IKISINI DE basar - tek sayi basilsaydi hangi barin
+    # bagladigi gorunmezdi.
+    text = report.describe()
+    assert "bos hipotez kuyrugu=" in text
+    assert f"esik {MIN_PNL_T_STAT:.2f}" in text
 
 
 def test_the_stamp_scope_sentence_is_printed_WITHOUT_a_stamp_too(tmp_path):

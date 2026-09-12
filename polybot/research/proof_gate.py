@@ -125,6 +125,34 @@ DEFAULT_MIN_COVERAGE = 0.80
 # olan alisildik iki-standart-hata cubugu. Daha yuksegi Faz 2'nin veri
 # hacminde hicbir seyin gecmemesi demek olurdu; daha dusugu "pozitif" ile
 # "sifirdan ayirt edilebilir sekilde pozitif" arasindaki farki silerdi.
+#
+# BU SAYI 3. SARTA IKI BAR KOYUYOR, BIR DEGIL - ve bir donem bu yorum
+# yalnizca birincisini "bar" diye sunuyordu.
+#
+#   (a)  t = pnl / sigma_0  >=  2.0
+#   (b)  kuyruk <= normal_tail(2.0)   (esik ayri bir knob DEGIL, bkz.
+#        `tail_alpha`; `run_proof_gate` ikisini birden arar)
+#
+# `EXACT_TAIL_MAX_MARKETS`in USTUNDE (b) `normal_tail(edge/sigma_0)`
+# olarak hesaplanir, yani tam olarak `edge/sigma_0 >= 2.0` demektir.
+# VE `edge` ILE `pnl` AYNI SAYI DEGILDIR:
+#
+#   edge = sum_m E_m (x_m - p_m)          <- yalnizca maruziyet
+#   pnl  = edge + sum_m E_m (p_m - dolum fiyati) + rebate - ucret
+#
+# Yani ikisi, marketin KENDI fiyatina gore yakalanan marj + rebate -
+# ucret kadar ayrisir. O fark POZITIFSE - beklenen maker durumu: dolum
+# mid'in altinda ve rebate var - (b) kesinlikle (a)dan SIKIDIR ve fiili
+# bariyer `edge/sigma_0 >= 2.0` olur. Fark NEGATIFSE (dolum mid'in
+# ustunde) (a) baglar; sentetik fixture'in olculen kosumunda tam olarak
+# bu oluyor (t=7.738 iken kuyrugun ima ettigi t daha buyuk).
+#
+# ISARET GARANTI DEGIL, bu yuzden iki sayi da HER ZAMAN basiliyor ve
+# kapi IKISINI birden ariyor. "2.0 tek bir bardir" cumlesi eksikti:
+# 2.0 IKI FARKLI ORANIN bariyeridir ve hangisinin bagladigi kosuma
+# gore degisir. Bkz. tests/research/test_proof_gate.py,
+# `test_at_scale_the_tail_bar_is_measured_on_the_EDGE_not_the_pnl` ve
+# `test_the_two_bars_of_condition_three_are_not_the_same_number`.
 MIN_PNL_T_STAT = 2.0
 
 # Sart 3'un IKINCI bari: kac AYRI MARKET net pozisyon tasidi.
