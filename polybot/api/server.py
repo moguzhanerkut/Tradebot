@@ -347,13 +347,27 @@ def create_app(archive, status=None, *,
     )
 
     def _rows(sql: str, params: list | None = None) -> list[tuple]:
-        """Arsiv kilitliyse bos doner; bir endpoint 500 vermez."""
+        """Arsiv kilitliyse 503; BOS LISTE DONMEZ.
+
+        Eski hal `ArchiveUnavailable`i yutup `[]` donuyordu ve
+        `/api/markets` bos kaliyordu. Panonun cumlesi o bosluga
+        bakarak "Henuz market arsivlenmedi. Toplayici ilk kesif turunu
+        tamamlayinca buraya duser." oluyordu: arsiv kilitliyken
+        SPESIFIK, SAKIN ve YANLIS. Ustelik baslik ayni anda "arsiv
+        kilitli" diyordu - IKI PANEL BIRBIRINI YALANLIYORDU.
+
+        `/api/health` bu ayrimi (`ok:false` + `detail`) bastan beri
+        yapiyordu; tekil uclar yapmiyordu. 503, ayni dosyayi okuyan
+        diger uclarin (`/api/fairvalue`, `/api/calibration`) zaten
+        kullandigi kod - dort ucun ayni olaya ayni cevabi vermesi, iki
+        panelin celismemesinin on kosulu.
+        """
         try:
             if params is None:
                 return archive.query(sql)
             return archive.query_params(sql, params)
-        except ArchiveUnavailable:
-            return []
+        except ArchiveUnavailable as exc:
+            raise HTTPException(503, detail=str(exc)) from exc
 
     def _collector_status():
         """Toplayici durumu; yoksa ya da patlarsa None - saglik yaniti hep doner."""

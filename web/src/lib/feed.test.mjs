@@ -713,3 +713,25 @@ test("yayinlanmamis bayat delta sayaci 'yok' diye okunamaz", () => {
   assert.equal(cell.unmeasured, true);
   assert.notEqual(cell.text, "yok");
 });
+
+// --- KILIT: iki panel ASLA celismesin ----------------------------------
+
+test("market ucundan gelen 503, basligi da 'arsiv kilitli' yapar", () => {
+  // Olculen celiski: `/api/health` 2 saniyede bir WS'ten, `/api/markets`
+  // 15 saniyede bir yoklamayla geliyor. Baslik yalnizca birincisine
+  // bakiyordu; market paneli ikincisinin bos listesine bakip "Henuz
+  // market arsivlenmedi" yaziyordu - ve arsiv kilitliyken bu cumle
+  // SPESIFIK, SAKIN ve YANLIS.
+  const health = { ok: true, last_book_ts: ago(1), last_price_ts: ago(1),
+                   collector: { status_schema: EXPECTED_STATUS_SCHEMA } };
+  const st = headerStatus(health, true, NOW, { locked: true });
+  assert.match(st.detail, /kilid|kilit/i);
+});
+
+test("kilit sinyali yoksa baslik kilit CUMLESI kurmaz", () => {
+  const health = { ok: true, last_book_ts: ago(1), last_price_ts: ago(1),
+                   collector: { status_schema: EXPECTED_STATUS_SCHEMA } };
+  const st = headerStatus(health, true, NOW, { locked: false });
+  assert.equal(st.id, "arsivliyor");
+  assert.equal(st.detail, null);
+});

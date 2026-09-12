@@ -10,6 +10,7 @@ import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
+from polybot.api.readonly import ArchiveUnavailable
 from polybot.api.server import app_factory, create_app
 from polybot.core.types import BookLevel, BookSnapshot, Market, PriceTick
 from polybot.store.writer import Archive
@@ -336,3 +337,47 @@ def test_a_failing_collector_status_does_not_break_health(archive):
         body = c.get("/api/health").json()
     assert body["ok"] is True
     assert body["collector"] is None
+
+
+# --- KILITLI arsiv ile BOS arsiv AYRI cevaplar -------------------------
+
+class _LockedArchive:
+    """Her sorguda `ArchiveUnavailable` atan arsiv: toplayici dosyayi tutuyor."""
+
+    def query(self, sql):
+        raise ArchiveUnavailable("baska bir surec dosyayi tutuyor")
+
+    def query_params(self, sql, params):
+        raise ArchiveUnavailable("baska bir surec dosyayi tutuyor")
+
+
+@pytest.fixture
+def locked_client():
+    return TestClient(create_app(_LockedArchive()))
+
+
+@pytest.mark.parametrize("path", [
+    "/api/markets",
+    "/api/prices?symbol=btcusdt",
+    "/api/book/tok_up",
+    "/api/trades",
+])
+def test_a_locked_archive_is_not_reported_as_an_empty_one(locked_client, path):
+    """`_rows` `ArchiveUnavailable`i yutup `[]` donuyordu.
+
+    Sonuc: `/api/markets` bos donuyor ve pano "Henuz market arsivlenmedi.
+    Toplayici ilk kesif turunu tamamlayinca buraya duser." yaziyordu -
+    arsiv kilitliyken SPESIFIK, SAKIN ve YANLIS. Ustelik baslik ayni anda
+    "arsiv kilitli" diyordu: IKI PANEL CELISIYORDU. `/api/health` ayrimi
+    yapiyordu, tekil uclar yapmiyordu.
+    """
+    r = locked_client.get(path)
+    assert r.status_code == 503
+    assert "tutuyor" in r.json()["detail"]
+
+
+def test_an_empty_archive_still_answers_with_an_empty_list(client):
+    """Ayrimin oteki yarisi: GERCEKTEN bos arsiv 200 + [] doner."""
+    r = client.get("/api/trades")
+    assert r.status_code == 200
+    assert r.json() == []

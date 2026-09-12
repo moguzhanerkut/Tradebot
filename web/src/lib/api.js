@@ -6,7 +6,15 @@ export const API = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 
 async function getJSON(path, signal) {
   const r = await fetch(`${API}${path}`, { signal });
-  if (!r.ok) throw new Error(`${path} → ${r.status}`);
+  if (!r.ok) {
+    // DURUM KODU HATANIN UZERINDE TASINIR. Metne gomulmus bir "→ 503",
+    // cagiranin onu AYIRT ETMESI icin string ayristirmasi gerektirirdi;
+    // "arsiv kilitli" (503) ile "sunucu coktu" (500) ayri gercekler ve
+    // panonun cumlesi hangisi oldugunu soylemek zorunda.
+    const err = new Error(`${path} → ${r.status}`);
+    err.status = r.status;
+    throw err;
+  }
   return r.json();
 }
 

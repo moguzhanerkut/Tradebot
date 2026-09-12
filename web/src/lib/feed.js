@@ -679,9 +679,14 @@ function cutSentence(c) {
  * arsiv okunabiliyorken damga YOKLUGU "hic satir yazilmadi"dir (yani
  * sessizlik), kilitliyken "OLCULMEDI"dir.
  */
-function headerContext(health, connected, nowMs) {
+function headerContext(health, connected, nowMs, opts) {
   const col = health?.collector;
-  const locked = health?.ok === false;
+  // KILIT IKI YERDEN OLCULUR ve BASLIK IKISINI DE GORUR. `/api/health`
+  // 2 saniyede bir WS'ten, `/api/markets` 15 saniyede bir yoklamayla
+  // geliyor; yalnizca birine bakan bir baslik, oteki panelle
+  // CELISEBILIRDI - olculen kusur tam olarak buydu (baslik "arsiv
+  // kilitli" derken market paneli "henuz market arsivlenmedi" yaziyordu).
+  const locked = health?.ok === false || opts?.locked === true;
   const { bookAge, priceAge } = feedAges(health, nowMs);
   const empty = !locked && bookAge == null && priceAge == null;
   const unknownIsStopped = !locked;
@@ -726,8 +731,8 @@ function headerContext(health, connected, nowMs) {
  * cumlesini SILMEZ - yoksa her yeni dal, altindaki her seyi
  * sessizlestiren bir kapak olur. Olculen kusur tam olarak buydu.
  */
-export function headerStatus(health, connected, nowMs) {
-  const ctx = headerContext(health, connected, nowMs);
+export function headerStatus(health, connected, nowMs, opts) {
+  const ctx = headerContext(health, connected, nowMs, opts);
   const matched = HEADER_STATES.filter((state) => state.when(ctx));
   const top = matched[0] ?? HEADER_STATES[HEADER_STATES.length - 1];
   const detail = matched

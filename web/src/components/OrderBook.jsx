@@ -24,7 +24,7 @@ function Level({ level, max, side }) {
   );
 }
 
-export default function OrderBook({ book, loading, tokenLabel }) {
+export default function OrderBook({ book, loading, tokenLabel, locked }) {
   const bids = (book?.bids ?? []).slice(0, DEPTH);
   const asks = (book?.asks ?? []).slice(0, DEPTH);
   const max = Math.max(
@@ -40,9 +40,14 @@ export default function OrderBook({ book, loading, tokenLabel }) {
     // ekranda birakilmiyor, ama bu bosluk "arsivde yok" diye okunmamali.
     return (
       <p className="px-4 py-6 text-micro leading-relaxed text-dim">
+        {/* UC HAL: yukleniyor / arsiv KILITLI / gercekten yok. Kilitliyken
+            "henuz defter anligi yok" demek, ayni anda "arsiv kilitli"
+            diyen baslikla CELISIR. */}
         {loading
           ? "Defter alınıyor."
-          : "Bu token için henüz defter anlığı yok. Toplayıcı defteri saniyede bir örnekliyor; market açıldığında ilk anlık birkaç saniye içinde düşer."}
+          : locked
+            ? "Arşiv kilitli: toplayıcı dosyayı yazarken tutuyor, defter şu an OKUNAMIYOR. Bu boşluk defterin arşivde olmadığı anlamına gelmez."
+            : "Bu token için henüz defter anlığı yok. Toplayıcı defteri saniyede bir örnekliyor; market açıldığında ilk anlık birkaç saniye içinde düşer."}
       </p>
     );
   }

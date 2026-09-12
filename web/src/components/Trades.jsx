@@ -2,13 +2,17 @@ import { clock, price4, size2 } from "../lib/format";
 
 const ROWS = 18;
 
-export default function Trades({ trades, loading }) {
+export default function Trades({ trades, loading, locked }) {
   if (!trades.length) {
     return (
       <p className="px-4 py-6 text-micro leading-relaxed text-dim">
+        {/* Kilitliyken "henuz islem arsivlenmedi" demek, basligin
+            "arsiv kilitli" cumlesini yalanlar. */}
         {loading
           ? "İşlemler alınıyor."
-          : "Bu markette henüz gerçekleşen işlem arşivlenmedi."}
+          : locked
+            ? "Arşiv kilitli: işlemler şu an OKUNAMIYOR."
+            : "Bu markette henüz gerçekleşen işlem arşivlenmedi."}
       </p>
     );
   }

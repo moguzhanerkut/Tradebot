@@ -105,12 +105,24 @@ function MarketRow({ market, selected, onSelect, nowMs }) {
   );
 }
 
-export default function MarketList({ markets, selected, onSelect, nowMs }) {
+export default function MarketList({ markets, selected, onSelect, nowMs,
+                                     locked, error }) {
   if (!markets.length) {
+    // UC AYRI BOSLUK, UC AYRI CUMLE. Eskiden tek cumle vardi ve arsiv
+    // KILITLIYKEN de o yaziliyordu: spesifik, sakin ve YANLIS - ustelik
+    // baslik ayni anda "arsiv kilitli" diyordu, yani iki panel
+    // birbirini yalanliyordu.
     return (
       <p className="px-4 py-6 text-micro leading-relaxed text-dim">
-        Henüz market arşivlenmedi. Toplayıcı ilk keşif turunu tamamlayınca
-        buraya düşer.
+        {locked
+          ? "Arşiv kilitli: toplayıcı dosyayı yazarken tutuyor, market"
+            + " listesi şu an OKUNAMIYOR. Bu boşluk arşivin boş olduğu"
+            + " anlamına gelmez; okuma kilidi kalkınca liste dolar."
+          : error
+            ? `Market listesi alınamadı (${error}). Bu boşluk arşivin boş`
+              + " olduğu anlamına gelmez."
+            : "Henüz market arşivlenmedi. Toplayıcı ilk keşif turunu"
+              + " tamamlayınca buraya düşer."}
       </p>
     );
   }

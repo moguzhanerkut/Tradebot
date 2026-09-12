@@ -185,7 +185,8 @@ function Region({ title, aside, children, className = "" }) {
 export default function App() {
   const { health, connected } = useLiveHealth();
   const nowMs = useNow(1000);
-  const { data: markets } = usePoll("/api/markets", MARKETS_MS, []);
+  const { data: markets, error: marketsError } = usePoll(
+    "/api/markets", MARKETS_MS, []);
   const [slug, setSlug] = useState(null);
   const [side, setSide] = useState("up");
   // Strike konvansiyonu SAYFA duzeyinde tutulur: fair value grafigi ile
@@ -207,16 +208,25 @@ export default function App() {
   const token = market ? (side === "up" ? market.token_up : market.token_down) : null;
   const symbol = market ? symbolFor(market.asset) : null;
 
-  const { data: book, loading: bookLoading } = usePoll(
+  const { data: book, loading: bookLoading, error: bookError } = usePoll(
     token ? `/api/book/${encodeURIComponent(token)}` : null, BOOK_MS, null);
-  const { data: trades, loading: tradesLoading } = usePoll(
+  const { data: trades, loading: tradesLoading, error: tradesError } = usePoll(
     token ? `/api/trades?limit=50&token_id=${encodeURIComponent(token)}` : null,
     TRADES_MS, []);
   const { data: prices } = usePoll(
     symbol ? `/api/prices?limit=900&symbol=${encodeURIComponent(symbol)}` : null,
     PRICES_MS, []);
 
-  const st = headerStatus(health, connected, nowMs);
+  // KILIT TEK YERDE HESAPLANIR ve HER PANELE ayni deger gider. Baslik
+  // `/api/health`i (2 sn, WS) okuyor, market listesi `/api/markets`i
+  // (15 sn, yoklama); yalnizca kendi kaynagina bakan paneller AYNI ANDA
+  // "arsiv kilitli" ve "henuz market arsivlenmedi" yazabiliyordu. Iki
+  // panel ASLA celismesin diye ikisi de bu tek degeri okur.
+  const locked = health?.ok === false
+    || marketsError?.status === 503
+    || bookError?.status === 503
+    || tradesError?.status === 503;
+  const st = headerStatus(health, connected, nowMs, { locked });
   // UC HAL, UC AYRI GORUNUM. `live`/`degil` ikilisi acilmamis marketi
   // "bitti" diye gosteriyordu.
   const state = marketState(market, nowMs);
@@ -301,6 +311,9 @@ export default function App() {
                 selected={market}
                 onSelect={(m) => setSlug(m.slug)}
                 nowMs={nowMs}
+                locked={locked}
+                error={marketsError && marketsError.status !== 503
+                  ? marketsError.message : null}
               />
             </div>
           </aside>
@@ -377,6 +390,7 @@ export default function App() {
                     <OrderBook
                       book={book}
                       loading={bookLoading}
+                      locked={locked}
                       tokenLabel={side === "up" ? "yukarı" : "aşağı"}
                     />
                   </Region>
@@ -415,7 +429,8 @@ export default function App() {
                         </span>
                       }
                     >
-                      <Trades trades={trades ?? []} loading={tradesLoading} />
+                      <Trades trades={trades ?? []} loading={tradesLoading}
+                        locked={locked} />
                     </Region>
                   </div>
                 </div>
