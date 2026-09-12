@@ -1132,6 +1132,29 @@ def test_the_stamp_says_what_it_covers(tmp_path, monkeypatch):
     assert any("modul sabiti" in x for x in head), head
 
 
+def test_the_report_counts_the_markets_the_sigma_guard_NEVER_JUDGED(tmp_path):
+    """sigma'nin dis referansi `len(vol_ticks)-1 >= 30` iken uretiliyor;
+    altinda referans YOK, guard HUKUM VERMEZ ve MARKET DUSMEZ.
+
+    Kac marketin guard'siz gectigi HICBIR YERDE sayilmiyordu - yani
+    "guard bakti ve temiz buldu" ile "guard hic bakamadi" ayni sessiz
+    goruntuyu uretiyordu. Satir HER ZAMAN basilir: yoklugu ile "hicbiri
+    guard'siz gecmedi" ayni sey degildir."""
+    import polybot.pricing.fair_value as fv
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "sigma dis referansi" in x)
+    unjudged = sum(1 for o in report.observations
+                   if o.sigma_realized_ratio is None)
+    measured = len(report.observations) - unjudged
+    assert f"{measured}/{len(report.observations)}" in line
+    assert f"{unjudged}" in line
+    # Esik ADIYLA/SAYISIYLA satirda: okuyan neden olculemedigini
+    # sormak zorunda kalmasin.
+    assert str(fv.MIN_REALIZED_REFERENCE_RETURNS) in line
+
+
 def test_at_scale_the_tail_bar_is_measured_on_the_EDGE_not_the_pnl():
     """40'tan cok maruziyetli markette kuyruk `normal_tail(edge/sigma)`.
 

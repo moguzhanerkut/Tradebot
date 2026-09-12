@@ -161,6 +161,29 @@ DEFAULT_MAX_OBSERVED_GAP_RATIO = 0.25
 # korkulan ariza dusuk sigma ama tek yanli bir sinir, ters yondeki
 # arizayi (mikroyapi gurultusuyle sisirilmis sigma) raporda gorunmez
 # kilardi.
+#
+# BU GUARD IKI AYRI GERCEGI YAKALAR VE IKISINI AYIRAMAZ. Bu cumle
+# yorumun en onemli kismi, cunku ilk yazim yalnizca birini anlatiyordu
+# ("sigma gerceklesmisin 1/10'u cunku VERI BOZUK"):
+#
+#   (1) VERI BOZUKLUGU - tahminciye giren tick'ler gercegi anlatmiyor.
+#   (2) REJIM DEGISIMI - veri KUSURSUZ, tahminci DOGRU calisiyor. Oran,
+#       EWMA ile AYNI PENCEREDEKI AGIRLIKSIZ tahminciyi karsilastiriyor;
+#       farkin kaynagi AGIRLIKLANDIRMADIR. Lookback'in basinda bir
+#       sicrama olup sonra sakinlesen bir markette agirliksiz referans
+#       yuksek kalir, EWMA duser ve oran bandin ALTINA iner - hicbir sey
+#       bozuk olmadan.
+#
+# OLCULEN KANIT: 392 tamamlanmis marketin 2'sinde atesledi, ikisi de BTC
+# ve ikisinde de besleme KUSURSUZ (601 tick, 1,0 sn bosluk). Bu, (2)'nin
+# imzasidir. Guard KALDIRILMIYOR ve esik GEVSETILMIYOR - iki durumda da
+# fiyat uretmemek dogru karardir - ama rapor okuyani "veri bozuk" diye
+# YANLIS ISE gondermemeli.
+#
+# SEBEP ADI BILEREK "sigma_far_from_realized": OLCUMU adlandiriyor,
+# SEBEBI degil. Guard iki nedeni ayirt edemiyorken sebebi adlandiran bir
+# etiket (`corrupt_feed` gibi) olmayan bir teshisi varmis gibi
+# gosterirdi.
 MIN_SIGMA_REALIZED_RATIO = 0.25
 MAX_SIGMA_REALIZED_RATIO = 4.0
 
@@ -173,6 +196,12 @@ MAX_SIGMA_REALIZED_RATIO = 4.0
 # yani bu guard, olcemedigi yerde HUKUM VERMEZ ve `realized_sigma`
 # alanini `None` birakir. "Olculemedi" ile "olculdu, bantta" ayni
 # gorunmez.
+#
+# BUNUN BEDELI SAYILIR: guard'in HIC BAKAMADIGI market, dusmeden gecer.
+# Kac tanesi oldugu `proof_gate` raporunda AYRI bir satirda durur
+# ("sigma dis referansi: ..."), cunku "guard bakti ve temiz buldu" ile
+# "guard hic bakamadi" aksi halde ayni sessiz goruntuyu uretirdi. Ayni
+# sayi `CandidateScore.sigma_realized_n`in de dayanagi.
 MIN_REALIZED_REFERENCE_RETURNS = 30
 
 

@@ -768,6 +768,34 @@ class ProofGateReport:
                     f"oldugu yerlerin nerede oldugunu soyler.")
         return f"{label}: esigi asan yok - 0 gozlem ({tail})"
 
+    def _sigma_reference_line(self) -> str:
+        """sigma'nin DIS REFERANSI kac gozlemde olculebildi.
+
+        HER ZAMAN BASILIR. `fair_value.MIN_REALIZED_REFERENCE_RETURNS`
+        altinda referans URETILMEZ, guard HUKUM VERMEZ ve market
+        DUSMEZ - yani "guard bakti ve temiz buldu" ile "guard hic
+        bakamadi" ayni sessiz goruntuyu uretirdi. Satirin YOKLUGU ile
+        "hicbiri guard'siz gecmedi" de ayni sey degildir; bu dosyadaki
+        her sayacin kurali ayni.
+
+        Ayni sayi `calibration.CandidateScore.sigma_realized_n`in
+        dayanagi: secim yanliligi hukmu bu alt kumenin medyanina
+        dayaniyor.
+        """
+        total = len(self.observations)
+        measured = sum(1 for o in self.observations
+                       if o.sigma_realized_ratio is not None)
+        unjudged = total - measured
+        tail = (f"referans en az "
+                f"{fair_value.MIN_REALIZED_REFERENCE_RETURNS} getiri ister; "
+                f"guard olcemedigi yerde HUKUM VERMEZ ve market DUSMEZ")
+        head = (f"sigma dis referansi: {measured}/{total} gozlemde "
+                f"OLCULEBILDI, {unjudged} gozlem GUARD'SIZ gecti ({tail})")
+        if total and unjudged > measured:
+            return ("DIKKAT - " + head
+                    + ". Gozlemlerin COGUNLUGUNU bu guard hic sinamadi.")
+        return head
+
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
         head = "GECTI" if self.passed else "GECMEDI"
@@ -862,6 +890,7 @@ class ProofGateReport:
                 + ("yok" if k_brier is None else f"{k_brier:.5f}")
             )
         lines.append(self._confidence_line())
+        lines.append(self._sigma_reference_line())
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [
