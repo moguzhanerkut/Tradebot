@@ -9,8 +9,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  BOOK_STALE_S, HEADER_SEVERITY, PRICE_STALE_S, clobCell, headerStatus,
-  lossCell, rtdsRestartCell, spotCell,
+  BOOK_STALE_S, EXPECTED_STATUS_SCHEMA, HEADER_SEVERITY, PRICE_STALE_S,
+  clobCell, headerStatus, lossCell, rtdsRestartCell, spotCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
 
@@ -21,7 +21,13 @@ const healthy = {
   ok: true,
   last_book_ts: ago(1),
   last_price_ts: ago(1),
-  collector: { shards_tracked: 6, shards_silent: 0, dropped_total: 0 },
+  collector: {
+    // Sema surumu HER fixture'da: panonun bekledigi semayi yayinlamayan
+    // bir toplayici `surum_uyusmazligi` durumunu atesler ve o durum
+    // buradaki her senaryonun onune gecerdi.
+    status_schema: EXPECTED_STATUS_SCHEMA,
+    shards_tracked: 6, shards_silent: 0, dropped_total: 0,
+  },
 };
 
 test("saglikli akista baslik arsivliyor der", () => {
@@ -75,7 +81,8 @@ test("arsiv kilitliyken toplayicinin kendi olcusu okunur", () => {
   const health = {
     ok: false,
     detail: "kilitli",
-    collector: { price_silent_s: 400, price_symbols_silent: 4,
+    collector: { status_schema: EXPECTED_STATUS_SCHEMA,
+                 price_silent_s: 400, price_symbols_silent: 4,
                  shards_tracked: 6, shards_silent: 0 },
   };
   const st = headerStatus(health, true, NOW);
@@ -199,7 +206,8 @@ test("arsiv kilitliyken HIC tick gelmemis besleme de gorunur", () => {
   const health = {
     ok: false,
     detail: "kilitli",
-    collector: { price_silent_s: null, price_never_ticked: true,
+    collector: { status_schema: EXPECTED_STATUS_SCHEMA,
+                 price_silent_s: null, price_never_ticked: true,
                  price_symbols_tracked: 4, price_symbols_silent: 4,
                  shards_tracked: 6, shards_silent: 0 },
   };
@@ -371,6 +379,7 @@ const base = () => ({
     last_book_ts: ago(1),
     last_price_ts: ago(1),
     collector: {
+      status_schema: EXPECTED_STATUS_SCHEMA,
       clob_streaming: true, shards_tracked: 6, shards_silent: 0,
       dropped_total: 0, dropped_rows: {}, sink_failures: {},
       price_symbols_tracked: 4, price_symbols_silent: 0,
@@ -384,6 +393,7 @@ const base = () => ({
 
 const SETUPS = {
   baglanti_yok: (c) => { c.connected = false; return c; },
+  surum_uyusmazligi: (c) => { delete c.health.collector.status_schema; return c; },
   veri_durdu: (c) => {
     c.health.last_book_ts = ago(600); c.health.last_price_ts = ago(600); return c;
   },
@@ -513,4 +523,63 @@ test("'abonelik acilmadi' ile 'izlenecek market yok' AYRI yazilir", () => {
   assert.notEqual(kapali.text, marketsiz.text);
   assert.equal(kapali.warn, true);
   assert.equal(marketsiz.warn, true);
+});
+
+// --- ALANI OLMAYAN bir toplayici, OLCULMUS SIFIR gibi okunamaz ---------
+//
+// SU AN CANLIDA OLAN kusur: `rtdsRestartCell` uc alani da `?? 0` ile
+// okuyordu. Bu commit'lerden ONCE baslatilmis toplayici o anahtarlari
+// hic yayinlamiyor, yani pano ona baglandiginda "0 sessizlik · 0 hata"
+// diye SAKIN GRI bir hucre ciziyor ve `headerStatus`'un "spot akisi
+// kesiliyor" dali HIC atesleyemiyordu. Yani pano, eski bir toplayiciya
+// bakarken "her sey yolunda" diyordu.
+
+test("yayinlanmamis yeniden baglanma sayaclari SIFIR diye okunamaz", () => {
+  const cell = rtdsRestartCell({ clob_streaming: true });
+  assert.equal(cell.silence, null);
+  assert.equal(cell.error, null);
+  assert.equal(cell.unmeasured, true);
+  assert.match(cell.text, /—/);
+  assert.doesNotMatch(cell.text, /0 sessizlik/);
+});
+
+test("yayinlanmamis parca sayaclari '0/0' diye okunamaz", () => {
+  const cell = clobCell({ clob_streaming: true });
+  assert.equal(cell.unmeasured, true);
+  assert.match(cell.text, /—/);
+});
+
+test("yayinlanmamis kayip sayaci 'yok' diye okunamaz", () => {
+  const cell = lossCell({ clob_streaming: true });
+  assert.equal(cell.unmeasured, true);
+  assert.notEqual(cell.text, "yok");
+});
+
+test("yayinlanmamis spot sayaclari '0/0 sembol' diye okunamaz", () => {
+  const cell = spotCell({ clob_streaming: true });
+  assert.equal(cell.unmeasured, true);
+  assert.equal(cell.tracked, null);
+  assert.equal(cell.live, null);
+});
+
+test("beklenen alanlari yayinlamayan toplayici GORUNUR olur", () => {
+  // Sayilar tek tek "—" demek YETMEZ: bir insan bunu "veri henuz
+  // gelmedi" diye okur. Panonun, KENDI bekledigi semayi yayinlamayan
+  // bir toplayiciya baktigini ADIYLA soylemesi gerekir - surum
+  // uyusmazliginin tek belirtisi budur.
+  const health = {
+    ok: true, last_book_ts: ago(1), last_price_ts: ago(1),
+    collector: { clob_streaming: true },
+  };
+  const st = headerStatus(health, true, NOW);
+  assert.equal(st.id, "surum_uyusmazligi");
+  assert.match(st.detail, /sürüm|sema|şema/i);
+});
+
+test("toplayici durumu HIC yoksa bu surum uyusmazligi DEGILDIR", () => {
+  // API ayri bir surecte kosuyorsa `collector` null doner (bkz.
+  // create_app). "Olcu aleti baska surecte" ile "olcu aleti eski surum"
+  // ayri gerceklerdir.
+  const health = { ok: true, last_book_ts: ago(1), last_price_ts: ago(1) };
+  assert.notEqual(headerStatus(health, true, NOW).id, "surum_uyusmazligi");
 });

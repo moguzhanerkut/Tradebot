@@ -131,6 +131,27 @@ PRICE_STARTUP_GRACE_S = rtds.SILENCE_TIMEOUT_S
 # "bu sebebi taniyor muyuz" sorusuna AYRI cevap vermesi, tam da bu
 # dosyanin kovaladigi kusurun sekli olurdu.
 _KNOWN_RESTART_REASONS = (rtds.RESTART_SILENCE, rtds.RESTART_ERROR)
+
+# `feed_status`in YAYINLADIGI sema surumu.
+#
+# NEDEN VAR. Pano, kosan toplayicidan DAHA YENI olabilir - ve canlida
+# tam olarak oyleydi: surec bu commit'lerden once baslatilmisti ve
+# `rtds_restarts_silence`, `price_never_ticked`, `uptime_s` gibi
+# anahtarlari hic yayinlamiyordu. Pano o alanlari `?? 0` ile okudugu icin
+# "0 sessizlik · 0 hata" diye SAKIN GRI bir satir ciziyor, "spot akisi
+# kesiliyor" dali hic atesleyemiyordu. YAYINLANMAMIS ALAN ile OLCULMUS
+# SIFIR tek duruma cokmustu ve insanin gordugu sakin olandi.
+#
+# Alan adlarinin panoda kopyalanmis bir LISTESI yerine tek bir numara:
+# liste, "bu alan panoda geciyor" diye tarayan
+# `test_every_published_feed_status_field_is_read_by_a_surface` testini
+# alani hicbir yerde GOSTERMEDEN gecirirdi.
+#
+# NE ZAMAN ARTIRILIR: panonun OKUDUGU bir alan eklenince ya da anlami
+# degisince. Panodaki karsiligi `web/src/lib/feed.js`,
+# `EXPECTED_STATUS_SCHEMA`; esitligi
+# `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
+STATUS_SCHEMA = 1
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
 
@@ -635,6 +656,9 @@ class Collector:
             self.archive, "dropped_rows") else {}
         tracked = len(self.tracked_tokens)
         return {
+            # ILK ALAN BILEREK: panonun geri kalan her alani dogru
+            # OKUYABILDIGINI dogrulamasinin tek yolu (bkz. STATUS_SCHEMA).
+            "status_schema": STATUS_SCHEMA,
             "tokens_tracked": tracked,
             "tokens_live": tracked - len(silent),
             # Sessiz token tek basina ariza degil (islem gormeyen market);

@@ -29,6 +29,67 @@ export const BOOK_STALE_S = 15;
 // `test_the_dashboard_price_threshold_matches_the_collectors`.
 export const PRICE_STALE_S = 30;
 
+/**
+ * Panonun OKUDUGU toplayici durum semasinin surumu.
+ *
+ * NEDEN BIR SURUM NUMARASI. `/api/health`e baglanan toplayici, panonun
+ * derlendigi commit'ten ESKI olabilir - ve canlida tam olarak oyleydi:
+ * kosan surec `rtds_restarts_silence`, `price_never_ticked`, `uptime_s`
+ * gibi anahtarlari HIC yayinlamiyordu. Her hucre o alanlari `?? 0` ile
+ * okudugu icin pano "0 sessizlik · 0 hata" diye SAKIN GRI bir satir
+ * ciziyor, "spot akisi kesiliyor" dali hic atesleyemiyordu: YAYINLANMAMIS
+ * ALAN ile OLCULMUS SIFIR tek duruma cokmustu ve insanin gordugu sakin
+ * olandi.
+ *
+ * Alan adlarini burada LISTELEMIYORUZ bilerek: liste, "bu alan panoda
+ * geciyor" diye tarayan `test_every_published_feed_status_field_is_read_
+ * by_a_surface` testini, alani hicbir yerde GOSTERMEDEN gecirirdi - yani
+ * gorunurluk IZLENIMI yaratan tam da o kusuru geri getirirdi. Tek bir
+ * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
+ * `test_the_dashboard_status_schema_matches_the_collectors`).
+ */
+export const EXPECTED_STATUS_SCHEMA = 1;
+
+/**
+ * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.
+ *
+ * `?? 0` yazmak bir olcuyu uydurmaktir. `spotCell` bu ayrimi
+ * `price_silent_s == null` ile zaten yapiyordu; ayni disiplin diger
+ * hucrelere uygulanmamisti.
+ */
+export function measured(collector, key) {
+  const value = collector?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Olculmemis sayi "—", olculmus sifir "0". Ikisi ayni karaktere cokmez. */
+function shown(value) {
+  return value == null ? "—" : String(value);
+}
+
+/**
+ * Toplayicinin yayinladigi sema surumu panonun bekledigiyle uyusuyor mu?
+ *
+ * `present:false` = toplayici durumu HIC yok (API ayri surecte kosuyor,
+ * bkz. `create_app`). Bu bir surum uyusmazligi DEGILDIR ve oyle
+ * okunmamali: "olcu aleti baska surecte" ile "olcu aleti eski surum"
+ * ayri gercekler.
+ */
+export function versionCell(collector) {
+  if (collector == null) {
+    return { present: false, schema: null, expected: EXPECTED_STATUS_SCHEMA,
+             ok: true, text: "—" };
+  }
+  const schema = measured(collector, "status_schema");
+  const ok = schema === EXPECTED_STATUS_SCHEMA;
+  return {
+    present: true, schema, expected: EXPECTED_STATUS_SCHEMA, ok,
+    text: ok ? `şema ${schema}`
+      : schema == null ? "şema bildirmiyor"
+        : `şema ${schema} ≠ ${EXPECTED_STATUS_SCHEMA}`,
+  };
+}
+
 /** Saniyeyi insan olcusune cevirir: 89 -> "89 saniye", 1763 -> "29 dakika". */
 function span(seconds) {
   const s = Math.round(seconds);
@@ -69,8 +130,18 @@ export function feedAges(health, nowMs) {
  * bu artik baslangic degil ARIZADIR ve hucre uyarir.
  */
 export function spotCell(collector) {
-  const tracked = collector?.price_symbols_tracked ?? 0;
-  const silent = collector?.price_symbols_silent ?? 0;
+  // OLCU YAYINLANMAMISSA UYDURULMAZ. `?? 0` burada "0 sembol izleniyor,
+  // 0'i sessiz" diye okunur ve hucre sakin bir "0/0 sembol · akiyor"
+  // cizerdi (bkz. measured).
+  const tracked = measured(collector, "price_symbols_tracked");
+  const silentRaw = measured(collector, "price_symbols_silent");
+  if (tracked == null || silentRaw == null) {
+    return {
+      live: null, tracked, note: "ölçülmedi", never: null, silentAge: null,
+      unmeasured: true, warn: false,
+    };
+  }
+  const silent = silentRaw;
   // AYRIMI TASIYAN ALAN OKUNUR, ayrimi TURETEN sinyal degil.
   // `feed_status` bu alani tam da bunun icin ekledi ("null'in kendisi
   // tasiyamaz") ama pano hala `price_silent_s == null`'a bakiyordu:
@@ -107,7 +178,7 @@ export function spotCell(collector) {
         : `en sessizi ${span(silentAge)}dır sessiz`)
       : "akıyor";
   return {
-    live, tracked, note, never, silentAge,
+    live, tracked, note, never, silentAge, unmeasured: false,
     warn: silent > 0 || (never && !starting),
   };
 }
@@ -123,11 +194,15 @@ export function spotCell(collector) {
  * 0 kalir ve arsiv tick kaybederken her yuzey "akiyor" der.
  */
 export function rtdsRestartCell(collector) {
-  const silence = collector?.rtds_restarts_silence ?? 0;
-  const error = collector?.rtds_restarts_error ?? 0;
+  // `?? 0` BU HUCREDEYDI ve canlida yanlis cevap veriyordu: bu
+  // commit'lerden once baslatilmis toplayici bu anahtarlari hic
+  // yayinlamiyor, hucre "0 sessizlik · 0 hata" yazip griye donuyordu.
+  const silence = measured(collector, "rtds_restarts_silence");
+  const error = measured(collector, "rtds_restarts_error");
   // Taninmayan sebep de GORUNUR: toplayiciya yeni bir yeniden baglanma
   // sebebi eklendiginde bu hucre iki sifir gostermemeli.
-  const other = collector?.rtds_restarts_other ?? 0;
+  const other = measured(collector, "rtds_restarts_other");
+  const unmeasured = silence == null && error == null;
   // ...ve KAC SEBEP oldugu da gorunur. "3 bilinmeyen" tek bir sebebin uc
   // kez mi yoksa uc ayri arizanin birer kez mi oldugunu soylemez - iki
   // ayri gerceklik, tek bir sayi. Kirilim toplayicida zaten duruyordu.
@@ -140,13 +215,19 @@ export function rtdsRestartCell(collector) {
     error,
     other,
     unknown,
-    text: `${silence} sessizlik · ${error} hata`
+    unmeasured,
+    text: `${shown(silence)} sessizlik · ${shown(error)} hata`
       // Kirilim varsa ADLARLA, yoksa toplamla: yayinlanmamis bir kirilim
-      // sayiyi da yutmamali.
-      + (named ? ` · ${named}` : (other ? ` · ${other} bilinmeyen` : "")),
+      // sayiyi da yutmamali. Toplam da YAYINLANMAMISSA "—": bu alan
+      // eklenmeden once baslatilmis bir toplayicida "0 bilinmeyen"
+      // demek, bilinmeyen sebep olmadigini IDDIA etmektir.
+      + (named ? ` · ${named}`
+        : other == null ? " · bilinmeyen —"
+          : other ? ` · ${other} bilinmeyen` : ""),
     // Sessizlik SAYILDIGI anda anlatilir; baglanti hatasi olagan bir ag
-    // olayidir ve kendi basina uyari degildir.
-    warn: silence > 0 || other > 0,
+    // olayidir ve kendi basina uyari degildir. Olculmemis sayi uyari
+    // uretmez - onu `surum_uyusmazligi` durumu ADIYLA anlatir.
+    warn: (silence ?? 0) > 0 || (other ?? 0) > 0,
   };
 }
 
@@ -159,19 +240,34 @@ export function rtdsRestartCell(collector) {
  */
 export function clobCell(collector) {
   const streaming = collector?.clob_streaming !== false;
-  const tracked = collector?.shards_tracked ?? 0;
-  const silent = collector?.shards_silent ?? 0;
-  const live = Math.max(tracked - silent, 0);
+  const tracked = measured(collector, "shards_tracked");
+  const silent = measured(collector, "shards_silent");
   // IKI AYRI ARIZA, IKI AYRI CUMLE: soketin hic acilmamasi ile kesfin
   // hic market dondurmemesi ayni sey degil ve ayri insanlarin isi.
   if (!streaming) {
-    return { live: 0, tracked, streaming, text: "abonelik açılmadı", warn: true };
+    return { live: 0, tracked, streaming, unmeasured: false,
+             text: "abonelik açılmadı", warn: true };
+  }
+  // ...ve UCUNCU bir ariza: toplayici bu olculeri HIC yayinlamiyor.
+  // `?? 0` ile okunsaydi bu da "izlenecek market yok" diye okunur, yani
+  // eski bir toplayici KESIF ARIZASI gibi gorunurdu. Iki ayri ariza.
+  if (tracked == null) {
+    return { live: null, tracked, streaming, unmeasured: true,
+             text: "—", warn: false };
   }
   if (tracked === 0) {
-    return { live: 0, tracked, streaming, text: "izlenecek market yok", warn: true };
+    return { live: 0, tracked, streaming, unmeasured: false,
+             text: "izlenecek market yok", warn: true };
   }
+  if (silent == null) {
+    // Parca sayisi biliniyor ama KACININ oldugu bilinmiyor: "hepsi
+    // canli" demek olculmemis bir seyi iddia etmek olurdu.
+    return { live: null, tracked, streaming, unmeasured: true,
+             text: `—/${tracked}`, warn: false };
+  }
+  const live = Math.max(tracked - silent, 0);
   return {
-    live, tracked, streaming,
+    live, tracked, streaming, unmeasured: false,
     text: `${live}/${tracked}` + (silent > 0 ? " · biri ölü" : " canlı"),
     warn: silent > 0,
   };
@@ -188,13 +284,19 @@ export function clobCell(collector) {
  * bir yazim hatasi -tampon henuz tasmadiysa- panoda HIC gorunmuyordu.
  */
 export function lossCell(collector) {
-  const total = collector?.dropped_total ?? 0;
+  // `?? 0` "arsive giremeyen: yok" demekti - yayinlamayan bir toplayici
+  // icin SAKIN ve YANLIS bir iddia.
+  const total = measured(collector, "dropped_total");
   const tables = Object.entries(collector?.dropped_rows ?? {})
     .filter(([, n]) => n > 0)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const failing = Object.entries(collector?.sink_failures ?? {})
     .filter(([, n]) => n > 0)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (total == null && !tables.length && !failing.length) {
+    return { total: null, tables, failing, unmeasured: true, text: "—",
+             warn: false };
+  }
   const parts = [];
   if (total > 0) {
     parts.push(tables.length
@@ -207,9 +309,9 @@ export function lossCell(collector) {
       .join(" · "));
   }
   return {
-    total, tables, failing,
+    total, tables, failing, unmeasured: false,
     text: parts.length ? parts.join(" · ") : "yok",
-    warn: total > 0 || failing.length > 0,
+    warn: (total ?? 0) > 0 || failing.length > 0,
   };
 }
 
@@ -241,6 +343,26 @@ export const HEADER_STATES = [
     when: (c) => !c.connected,
     detail: () => "Sunucu kapalı. Başlatmak için:"
       + " uvicorn polybot.api.server:app_factory --factory",
+  },
+  {
+    id: "surum_uyusmazligi",
+    dot: "bg-ask",
+    text: () => "toplayıcı sürümü uyuşmuyor",
+    // EN USTE YAKIN, BILEREK. Bu durum "olculer yanlis" demiyor;
+    // "asagidaki butun olculer DOGRULANMAMIS" diyor. Altindaki her
+    // durum, okuyamadigi bir alani sessizce 0 sayarak sakin kalabilir -
+    // canlida tam olarak bu oldu. Sirali listenin en tepesindeki
+    // "baglanti yok"tan sonra gelir: sunucuya hic ulasilamiyorsa
+    // toplayicinin semasini sormanin anlami yok.
+    when: (c) => c.connected && c.version.present && !c.version.ok,
+    detail: (c) => `Pano ${c.version.expected} numaralı durum şemasını`
+      + ` okuyor, toplayıcı ${c.version.schema == null
+        ? "şema numarası yayınlamıyor"
+        : c.version.schema + " yayınlıyor"}.`
+      + " Bu toplayıcıda panonun beklediği sayaçların bir kısmı YOK;"
+      + " eksik alan ölçülmüş sıfır DEĞİLDİR ve \"—\" olarak gösterilir."
+      + " Toplayıcı bu commit'lerden önce başlatılmış olabilir:"
+      + " yeniden başlatılana kadar buradaki sessizlik ölçüleri eksik.",
   },
   {
     id: "veri_durdu",
@@ -292,7 +414,7 @@ export const HEADER_STATES = [
     // iki durum da sakin kalir ve baslik, hepsi saglikliyken uretilen
     // satirla BAYT BAYT AYNI cikiyordu.
     when: (c) => c.connected && c.spot.tracked > 0
-      && (c.col?.price_symbols_silent ?? 0) > 0,
+      && measured(c.col, "price_symbols_silent") > 0,
     detail: (c) => `Spot sembollerinin ${c.col.price_symbols_silent}/`
       + `${c.spot.tracked} tanesi susuyor (${c.spot.note}).`
       + " O sembollerdeki hiçbir market fiyatlanamaz.",
@@ -304,9 +426,13 @@ export const HEADER_STATES = [
     // Olcut token degil PARCA: tek bir token'in susmasi olagandir (henuz
     // islem gormeyen market hic guncelleme uretmez). Bir baglanti
     // parcasinin TAMAMEN susmasi ise olu baglanti demektir.
-    when: (c) => c.connected && (c.col?.shards_silent ?? 0) > 0,
+    when: (c) => c.connected && measured(c.col, "shards_silent") > 0,
     detail: (c) => `${c.col.shards_tracked} CLOB bağlantısının ${c.col.shards_silent} tanesi `
-      + `${Math.round(c.col.silence_threshold_s ?? 30)} saniyedir tek mesaj getirmiyor. `
+      // Esik OLCUSU yayinlanmamissa sayi uydurulmaz: "30 saniyedir"
+      // diye yazmak, olculmemis bir esigi olculmus gibi gostermekti.
+      + `${measured(c.col, "silence_threshold_s") == null
+        ? "eşiği aşan süredir"
+        : Math.round(c.col.silence_threshold_s) + " saniyedir"} tek mesaj getirmiyor. `
       + "O token'lar arşivde \"defter değişmedi\" ile aynı şekle bürünür; "
       + "toplayıcı aboneliği yeniliyor.",
   },
@@ -371,10 +497,13 @@ export const HEADER_SEVERITY = HEADER_STATES.map((state) => state.id);
 
 /** Kesinti cumlesi: SAYAC + TAZELIK. Ikisi ayri sorudur. */
 function cutSentence(c) {
-  const each = Math.round(c.col?.rtds_silence_threshold_s ?? 60);
+  // Esik yayinlanmamissa CUMLE KURULMAZ, sayi uydurulmaz: "her kesinti
+  // en az 60 saniye" olculmus gibi okunuyordu.
+  const each = measured(c.col, "rtds_silence_threshold_s");
   return `Spot beslemesi sessizlikten ${c.cuts.silence} kez yeniden bağlandı`
     + (c.cuts.other ? `, ${c.cuts.other} kez tanınmayan bir sebeple` : "")
-    + ` (her kesinti en az ${each} saniye veri kaybı)`
+    + (each == null ? " (kesinti başına kayıp süresi ölçülmedi)"
+      : ` (her kesinti en az ${Math.round(each)} saniye veri kaybı)`)
     + (c.cutAge == null ? ", son kesintinin ne zaman olduğu ölçülmedi."
       : `; sonuncusu ${span(c.cutAge)} önce.`);
 }
@@ -397,9 +526,12 @@ function headerContext(health, connected, nowMs) {
   // TAZELIK PENCERESI kesintinin kendi olcusunden turer: art arda gelen
   // kesintiler en az bir sessizlik esigi arayla olur; bes periyot boyunca
   // yenisi gelmediyse akis SU AN kesilmiyordur.
-  const recent = (col?.rtds_silence_threshold_s ?? 60) * 5;
+  const recent = (measured(col, "rtds_silence_threshold_s") ?? 60) * 5;
   return {
     connected, col, locked, bookAge, priceAge, empty, cutAge,
+    // Panonun okudugu semayi yayinlamayan bir toplayici, asagidaki her
+    // olcuyu sessizce sifirlastirabilir; ayrimi tasiyan hucre bu.
+    version: versionCell(col),
     bookStopped: !empty && (bookAge == null
       ? unknownIsStopped : bookAge > BOOK_STALE_S),
     priceStopped: !empty && (priceAge == null

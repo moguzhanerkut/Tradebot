@@ -8,7 +8,10 @@ import PriceChart from "./components/PriceChart";
 import Pulse from "./components/Pulse";
 import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
-import { clobCell, headerStatus, lossCell, rtdsRestartCell, spotCell } from "./lib/feed";
+import {
+  clobCell, headerStatus, lossCell, measured, rtdsRestartCell, spotCell,
+  versionCell,
+} from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
 import { ENDED, LIVE, PENDING, marketState, pickDefault, secondsTo } from "./lib/market";
 
@@ -28,7 +31,6 @@ function FeedStrip({ collector }) {
   // "0/0 canli" ile "6/6 canli" ayni sakinlikta okunmasin diye abonelik
   // durumu da soruluyor (bkz. clobCell).
   const clob = clobCell(collector);
-  const quiet = collector.tokens_silent > 0;
   // Tampondan DUSEN satirlar ve ARDISIK basarisiz yazimlar ayri arizalar,
   // ikisi de kalici kayip (bkz. lossCell).
   const loss = lossCell(collector);
@@ -39,24 +41,41 @@ function FeedStrip({ collector }) {
   // `price_silent_s == null` "hic tick gelmedi" demek, "az once geldi"
   // degil - ve olculmemis bir besleme AKIYOR sayilmaz (bkz. spotCell).
   const spot = spotCell(collector);
+  // Toplayici panonun OKUDUGU semayi yayinliyor mu? Yayinlamiyorsa
+  // asagidaki her hucre eksik alanlari "—" gosterir ve bu satir, o
+  // "—"larin NEDENINI adiyla soyler (bkz. versionCell).
+  const version = versionCell(collector);
+  // OLCULMEMIS SAYI UYDURULMAZ: `count(null)` zaten "—" basiyor, ama
+  // `collector.tokens_live` alani yoksa `undefined` gelir ve bir
+  // `?? 0` eklenmesi "0 token akiyor" diye okunurdu.
+  const tokensLive = measured(collector, "tokens_live");
+  const tokensTracked = measured(collector, "tokens_tracked");
+  const tokensSilent = measured(collector, "tokens_silent");
+  const quiet = (tokensSilent ?? 0) > 0;
   return (
     <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-rule px-4 py-2 text-micro">
-      <span className={clob.warn ? "text-warn" : "text-dim"}>
+      {/* SURUM SATIRI EN BASTA: uyusmazlik varsa yanindaki her sayinin
+          "—" olmasinin sebebi budur. */}
+      <span className={version.ok ? "text-faint" : "text-warn"}>
+        Toplayıcı <span className="num text-ink">{version.text}</span>
+        {version.ok ? "" : " · pano bu sürümün alanlarını okuyamıyor"}
+      </span>
+      <span className={clob.warn || clob.unmeasured ? "text-warn" : "text-dim"}>
         CLOB bağlantısı <span className="num text-ink">{clob.text}</span>
       </span>
       {/* Sessiz token alarm değil: işlem görmeyen market güncelleme üretmez. */}
       <span className="text-dim">
         Akan token{" "}
         <span className="num text-ink">
-          {count(collector.tokens_live)}/{count(collector.tokens_tracked)}
+          {count(tokensLive)}/{count(tokensTracked)}
         </span>
-        {quiet ? ` · ${count(collector.tokens_silent)} sessiz` : ""}
+        {quiet ? ` · ${count(tokensSilent)} sessiz` : ""}
       </span>
       {/* SPOT BESLEMESI AYRI BIR HUCRE. Defter sayaçları taze dururken bu
           besleme ölebiliyor (ölçüldü: 6.990 saniye) ve modelin strike'ı,
           spot'u ve sigma'sı yalnızca buradan geliyor — yani susarsa
           hiçbir market fiyatlanamaz. */}
-      <span className={spot.warn ? "text-warn" : "text-dim"}>
+      <span className={spot.warn || spot.unmeasured ? "text-warn" : "text-dim"}>
         Spot beslemesi{" "}
         <span className="num text-ink">
           {count(spot.live)}/{count(spot.tracked)}
@@ -64,15 +83,17 @@ function FeedStrip({ collector }) {
         {" sembol · "}
         {spot.note}
       </span>
-      <span className={loss.warn ? "text-ask" : "text-dim"}>
+      <span className={loss.warn ? "text-ask" : loss.unmeasured ? "text-warn" : "text-dim"}>
         Arşive giremeyen <span className="num text-ink">{loss.text}</span>
         {loss.warn ? " · kalıcı kayıp" : ""}
       </span>
       <span className="text-dim">
         CLOB yeniden bağlanma{" "}
-        <span className="num text-ink">{count(collector.clob_restarts)}</span>
+        <span className="num text-ink">
+          {count(measured(collector, "clob_restarts"))}
+        </span>
       </span>
-      <span className={rtds.warn ? "text-warn" : "text-dim"}>
+      <span className={rtds.warn || rtds.unmeasured ? "text-warn" : "text-dim"}>
         Spot yeniden bağlanma{" "}
         <span className="num text-ink">{rtds.text}</span>
         {rtds.warn ? " · o süre arşive yazılmadı" : ""}

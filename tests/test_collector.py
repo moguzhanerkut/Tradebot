@@ -1567,6 +1567,40 @@ def test_the_dashboard_price_threshold_matches_the_collectors(tmp_path):
     assert float(match.group(1)) == collector.PRICE_SILENCE_S
 
 
+def test_the_dashboard_status_schema_matches_the_collectors(tmp_path):
+    """`feed.js`teki EXPECTED_STATUS_SCHEMA ile `STATUS_SCHEMA` esit olmali.
+
+    Pano, KOSAN toplayicidan daha yeni olabilir - canlida oyleydi: surec
+    bu commit'lerden once baslatilmisti ve panonun okudugu anahtarlarin
+    yarisini hic yayinlamiyordu. Pano o alanlari `?? 0` ile okudugu icin
+    "0 sessizlik · 0 hata" diye SAKIN GRI bir satir ciziyor, "spot akisi
+    kesiliyor" dali hic atesleyemiyordu.
+
+    Sema numarasi bu ayrimi tasiyan TEK alan; iki dilde kopyalandigi
+    icin esitligini yorum degil bu test zorlar.
+    """
+    src = (Path(__file__).resolve().parents[1]
+           / "web" / "src" / "lib" / "feed.js").read_text(encoding="utf-8")
+    match = re.search(r"export const EXPECTED_STATUS_SCHEMA = (\d+);", src)
+    assert match, "feed.js icinde EXPECTED_STATUS_SCHEMA bulunamadi"
+    assert int(match.group(1)) == collector.STATUS_SCHEMA
+
+
+def test_the_status_schema_is_published_first_and_is_read_by_the_dashboard(tmp_path):
+    """Sema surumu `feed_status`ta OLMALI ve panoda OKUNMALI.
+
+    Bu alan olmadan pano, eksik bir alani "olculmus sifir"dan ayirt
+    edebilir ama NEDENINI soyleyemez: "toplayici bu sayaci hic
+    yayinlamiyor" ile "sayac gercekten sifir" ayri gercekler.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+    st = c.feed_status()
+    archive.close()
+    assert st["status_schema"] == collector.STATUS_SCHEMA
+    assert "status_schema" in _dashboard_sources()
+
+
 def test_an_unknown_restart_reason_reaches_the_dashboard_too(tmp_path, caplog):
     """Taninmayan bir yeniden baglanma sebebi SAYILIR ve GORUNUR.
 
