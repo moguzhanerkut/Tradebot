@@ -85,15 +85,25 @@ Panodaki bütün saatler **UTC**'dir.
 Dosya: **`data/polybot.duckdb`** (git'e girmez). Tablolar: `markets`,
 `prices`, `books`, `trades`, `resolutions`.
 
-`resolutions` tablosunu toplayıcı DEĞİL, ayrı bir tur doldurur:
+`resolutions` tablosunu **toplayıcının kendisi** periyodik olarak doldurur
+(varsayılan periyot marketlerin en uzun ufkundan türer: 900 saniye,
+`--resolve-interval` ile değiştirilir). Elle koşturmaya gerek YOKTUR;
+panodaki **Sonuç toplama** hücresi son turun ne yaptığını yazar.
+
+Elle koşturma yolu kapanmadı — ama toplayıcı DURURKEN koşar, çünkü DuckDB
+yazma kolu süreç dışı ve tekelcidir:
 
 ```bash
 ./.venv/Scripts/python.exe -m polybot.resolve     # toplayıcı DURURKEN
 ```
 
-DuckDB yazma kolu süreç dışı ve tekelcidir; toplayıcı çalışırken bu komut
-arşivi açamaz. UMA çözümü market bitiminden ~1 dakika sonra geldiği için
-tur, bitişinin üzerinden 30 dakika geçmemiş marketleri sormaz.
+UMA çözümü market bitiminden ~1 dakika sonra geldiği için tur, bitişinin
+üzerinden 30 dakika geçmemiş marketleri sormaz. İki yol AYNI kodu koşar
+(`polybot/resolve.py`); tek fark arşiv çağrılarının nerede koştuğudur.
+
+Bu tablo kalibrasyonun tek referansıdır: dolmazsa kanıt kapısının
+kapsaması `no_resolution` yüzünden sessizce düşer (ölçüldü: elle koşumdan
+önce 1548 markete karşılık 76 sonuç vardı).
 
 Bu arşivi okuyacaklar için iki kritik nokta:
 
