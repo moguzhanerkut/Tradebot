@@ -266,14 +266,23 @@ class Observation:
     # "two_sided" | "bid_only" | "ask_only"
     book_sides: str = "two_sided"
     book_age_s: float = 0.0
-    # sigma / AYNI PENCEREDEKI agirliksiz gerceklesmis sigma. DENETIM
-    # icin ve `walk_forward`in secim yanliligini olcebilmesi icin:
-    # izgaradaki en kisa yari omur sistematik olarak en dusuk sigma'yi
-    # uretiyor ve secim kurali `min(egitim Brier)`; model basabasin
-    # ustundeyse daha kucuk sigma HER ZAMAN daha dusuk Brier verir. O
-    # yanlilik ancak sigma'nin kendi referansi gozlemle birlikte
-    # tasinirsa gorulebilir. Referans olculemediyse `None` - 1.0 DEGIL,
-    # cunku 1.0 "olculdu ve tam uyuyor" demektir.
+    # sigma / AYNI PENCEREDEKI agirliksiz GERIYE donuk gerceklesmis
+    # sigma. BU ALAN "SIGMA FAZLA KUCUK MU" SORUSUNU CEVAPLAMAZ.
+    #
+    # Olctugu sey AGIRLIKLANDIRMA SECIMIDIR: EWMA ile ayni penceredeki
+    # agirliksiz tahminciyi karsilastirir, yani kisa yari omurlu
+    # tahmincinin VOL KUMELENMESININ ne kadarini yakaladigini. Sabit
+    # volda oran 0.999, kuvvetli kumelenmede 0.71 cikiyor - ve ayni
+    # rejimde geriye donuk referansin KENDISI, fiyatlamanin ihtiyaci
+    # olan ileriye donuk sigma'yi 1.13-1.78 kat SISIRIYOR
+    # (docs/ARASTIRMA_SECIM_YANLILIGI.md, D4).
+    #
+    # "Sigma fazla kucuk mu" sorusunun referansi ILERIYE donuk etkin
+    # sigma'dir; bkz. `sigma_forward_ratio`. Ikisi AYRI SORULARDIR ve
+    # tek sayiya cokturulemezler.
+    #
+    # Referans olculemediyse `None` - 1.0 DEGIL, cunku 1.0 "olculdu ve
+    # tam uyuyor" demektir.
     sigma_realized_ratio: float | None = None
 
 
@@ -978,15 +987,21 @@ class WalkForwardFailure(StrEnum):
     FOLD_LOST = "walk_forward_fold_lost"
 
 
-# Secim yanliligini "GURULTULU" saymak icin gereken en kucuk goreli
-# fark. Olculen izgarada hl=30 ile hl=60'in gerceklesmis sigma'ya
-# oranlari 0.604 ve 0.803, yani %33 ayriliyor; %5, bu ayrimin altinda
-# kalan ama kayan nokta gurultusunun cok ustunde olan esiktir.
-SELECTION_BIAS_TOL = 0.05
+# Adaylarin URETTIGI SIGMA OLCEGININ birbirinden AYRISTIGINI soylemek
+# icin gereken en kucuk goreli fark. Olculen izgarada hl=30 ile hl=60'in
+# GERIYE donuk gerceklesmis sigma'ya oranlari 0.604 ve 0.803, yani %33
+# ayriliyor; %5, bu ayrimin altinda kalan ama kayan nokta gurultusunun
+# cok ustunde olan esiktir.
+#
+# BU ESIK BIR HUKUM ESIGI DEGIL, BIR AYIRT ETME ESIGIDIR. Bir donem
+# "DIKKAT - SECIM YANLILIGI" basligini aciyordu; o hukum OLCULDU ve
+# CURUTULDU (bkz. `sigma_scale_spread`). Simdi yalnizca "adaylar bu
+# veride sigma olceginde ayrisiyor mu" sorusunu ikiye boler.
+SIGMA_SCALE_SPREAD_TOL = 0.05
 
 # Oranin medyani, egitim penceresinin EN AZ bu kadarini temsil etmeli;
-# altinda hukum "zayif dayanak" damgasiyla ve DAHA SESSIZ bir baslikla
-# kurulur.
+# altinda satira "DAYANAK ZAYIF" notu EKLENIR - yani satir GURULTULENIR,
+# sessizlesmez.
 #
 # BU ISTATISTIKSEL BIR GUC ESIGI DEGIL, TEMSIL ESIGIDIR - ve boyle
 # yazildigi icin yanlis okunamaz. Satir `n=400 ... sigma orani=0.61`
@@ -996,19 +1011,26 @@ SELECTION_BIAS_TOL = 0.05
 # ustunde medyan bir COGUNLUGU anlatir, altinda bir AZINLIGI.
 #
 # ESIK BIR SEYI GIZLEMEZ: her iki tarafta da oranin kendi `n`i ve payi
-# satirda YAZILI durur; degisen yalnizca hukmun ne kadar guclu
-# kuruldugudur.
-SELECTION_BIAS_MIN_REFERENCE_SHARE = 0.5
+# satirda YAZILI durur; degisen yalnizca fazladan bir uyari notunun
+# eklenip eklenmedigidir.
+SIGMA_SCALE_MIN_REFERENCE_SHARE = 0.5
 
 
 @dataclass(frozen=True)
 class CandidateScore:
     """Bir adayin SECIM PENCERESINDEKI skoru ve URETTIGI SIGMA'nin olcegi.
 
-    IKI SAYI YAN YANA DURMAK ZORUNDA. Secim `min(egitim Brier)` ile
-    yapiliyor; model basabasin ustundeyse DAHA KUCUK SIGMA HER ZAMAN
-    daha dusuk Brier verir, yani kural dogrulugu degil KENDINDEN
-    EMINLIGI odullendirebilir. Brier tek basina basildiginda bu gorunmez.
+    IKI SAYI YAN YANA DURMAK ZORUNDA - ama gerekce, bir donem burada
+    yazili olan iddia DEGIL. "Daha kucuk sigma her zaman daha dusuk
+    Brier verir" OLCULDU ve CURUTULDU: Brier strictly proper'dir,
+    minimumu TAM gercek sigma'dadir ve sigma'yi yariya indirmek
+    (dogruluk 0.9224 iken) Brier'i +0.004419 KOTULESTIRIYOR
+    (docs/ARASTIRMA_SECIM_YANLILIGI.md, D1).
+
+    Iki sayi yine de yan yana durur, cunku adaylarin URETTIGI SIGMA
+    OLCEGI Brier'den okunamaz: oran, kisa yari omurlu tahmincinin vol
+    KUMELENMESININ ne kadarini yakaladigini olcer ve bu, Brier'in
+    cevaplamadigi ayri bir sorudur.
     """
     candidate: Candidate
     train_model_brier: float
@@ -1051,13 +1073,52 @@ def _median_or_none(values: Sequence[float]) -> float | None:
     return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
-def selection_bias_verdict(
+# Satirin HER dalda tasidigi iki ASCII not. Ayri sabitler, cunku ikisi
+# AYRI SEYI soyler ve biri silinirse otekinin varligi onu gizlemesin.
+_SIGMA_SCALE_MEANING = (
+    "BU BIR OLCUMDUR, HUKUM DEGIL: oran, kisa yari omurlu tahmincinin VOL "
+    "KUMELENMESININ ne kadarini yakaladigini olcer; TEK BASINA 'sigma fazla "
+    "kucuk' ANLAMINA GELMEZ. Sabit volda ayni oran 0.999 cikiyor, kumelenme "
+    "siddetlendikce 0.71'e iniyor; ayni rejimde GERIYE donuk referansin "
+    "KENDISI, fiyatlamanin ihtiyaci olan ileriye donuk sigma'yi 1.13-1.78 "
+    "kat SISIRIYOR. Sentetik kosumda GERCEK ileriye donuk sigma bile "
+    "izgaranin en dusuk adayindan DAHA DUSUK oran uretti (0.873 vs 0.917) ve "
+    "Brier'i de EN IYI oydu - yani dusuk oran, dogru cevabin da imzasi. "
+    "'Sigma fazla kucuk mu' sorusunun referansi ILERIYE donuk etkin sigma ve "
+    "asiri-eminlik olcusudur, bu satir DEGIL. "
+    "Bkz. docs/ARASTIRMA_SECIM_YANLILIGI.md")
+
+# Iddianin OLCULUP DOGRULANAN kucuk kismi. Silinmedi: gercek bir etki,
+# yalnizca buyuklugu olculdu.
+_SIGMA_SCALE_FINITE_SAMPLE = (
+    "[SONLU ORNEKLEM - OLCULDU: min(egitim Brier) secimi gercekten KUCUK "
+    "sigma'ya sapiyor, ama n=500'de ortalama yalnizca %1.9 ve n=2000'de "
+    "SIFIR (D2). Canli oranin gerektirdigi %40'in yirmide birinden az.]")
+
+
+def sigma_scale_spread(
     scores: Sequence[CandidateScore], chosen: Candidate
 ) -> str:
-    """Secim kuralinin sigma'yi KUCULTMEYE odul verip vermedigi.
+    """Adaylarin URETTIGI sigma olceginin GERIYE donuk referansa gore yayilimi.
 
-    OLCER, DEGISTIRMEZ. Secim kuralini degistirmek daha buyuk bir
-    tasarim karari; burada yalnizca yanliligin OLCUSU raporlaniyor.
+    ADI BIR IDDIA TASIMAZ. Bu fonksiyon bir donem `selection_bias_verdict`
+    adindaydi ve "DIKKAT - SECIM YANLILIGI OLABILIR" basiyordu. Dayandigi
+    iddia sinandi ve CURUTULDU (docs/ARASTIRMA_SECIM_YANLILIGI.md):
+
+      - D1 (n=4.000.000, bilinen gercek sigma): model dogrulugu 0.9224 -
+        yani iddianin kosulunu fazlasiyla saglayan bir rejim - ve sigma'yi
+        YARIYA indirmek Brier'i +0.004419 KOTULESTIRIYOR. min(Brier) TAM
+        gercek sigma'da. Brier strictly proper'dir.
+      - D4b (8 tekrar x 1500 market): kasitli kucultulmus aday (oran 0.477)
+        Brier'i 0.054293 -> 0.057861 bozuyor ve HICBIR tekrarda secilmiyor.
+      - D4b ORAKUL: GERCEK ileriye donuk sigma'nin orani 0.8730, izgaranin
+        en dusugunden bile DUSUK - yani eski uyari DOGRU CEVABI
+        isaretliyordu.
+
+    OLCUM KALDI, HUKUM GITTI. Yayilim, hangi adayin en dusuk orani
+    urettigi, her oranin kendi `n`i ve sonlu orneklem sapmasinin OLCULMUS
+    buyuklugu satirda durmaya devam ediyor; eksilen tek sey, bu
+    sayilardan cikarilan yanlis sonuctur.
     """
     measurable = [s for s in scores if s.sigma_realized_ratio is not None]
     if len(measurable) < 2:
@@ -1066,54 +1127,32 @@ def selection_bias_verdict(
         # kendi `oran n`i basiliyor.
         detail = ", ".join(f"{s.candidate.label()} {_reference_text(s)}"
                            for s in scores)
-        return ("OLCULEMEDI: adaylarin sigma/gerceklesmis orani "
-                f"{len(measurable)} adayda olculebildi; yanlilik icin en az "
-                f"iki olculebilir aday gerekiyor (oran n: {detail or 'aday yok'})")
+        return ("OLCULEMEDI: adaylarin sigma/gerceklesmis(GERIYE 600s) orani "
+                f"{len(measurable)} adayda olculebildi; yayilim icin en az "
+                f"iki olculebilir aday gerekiyor (oran n: "
+                f"{detail or 'aday yok'}). " + _SIGMA_SCALE_MEANING)
     lowest = min(measurable, key=lambda s: s.sigma_realized_ratio)
     highest = max(measurable, key=lambda s: s.sigma_realized_ratio)
     spread = (highest.sigma_realized_ratio / lowest.sigma_realized_ratio - 1.0
               if lowest.sigma_realized_ratio > 0.0 else 0.0)
-    # DAYANAK HER DALDA GORUNUR. "yanlilik YOK" da bir hukumdur ve ayni
-    # medyanlarin uzerinde durur; zayif dayanagi yalnizca "DIKKAT"
-    # dalinda basmak, sakin dali dayanaksiz birakirdi.
+    # IKI AYRI OLCUM, IKI AYRI CUMLE PARCASI. "Adaylar ayrisiyor mu" ile
+    # "secilen aday en dusugu mu" BASKA sorulardir; tek cumlede
+    # birlestirilselerdi biri otekinin kosulu gibi okunurdu.
+    separation = "AYRISIYOR" if spread > SIGMA_SCALE_SPREAD_TOL else "AYRISMIYOR"
+    chosen_text = ("EN DUSUK orani URETIYOR" if lowest.candidate == chosen
+                   else "EN DUSUK orani URETMIYOR")
     weak = _weak_reference_note(measurable)
-    if lowest.candidate == chosen and spread > SELECTION_BIAS_TOL:
-        # BASLIK SESSIZLESIR AMA SATIR SUSMAZ: hukum gozlemlerin bir
-        # azinligindan geliyorsa "DIKKAT" demek, o medyani tum
-        # pencerenin ozelligi gibi sunardi.
-        head = ("DIKKAT - SECIM YANLILIGI" if weak is None
-                else "ZAYIF ISARET - SECIM YANLILIGI OLABILIR")
-        return (
-            f"{head}: secilen aday ({chosen.label()}) "
-            f"izgaradaki EN DUSUK sigma/gerceklesmis oranini uretiyor "
-            f"({lowest.sigma_realized_ratio:.3f}, oran n="
-            f"{_reference_text(lowest)}; en yuksek aday "
-            f"{highest.candidate.label()} = "
-            f"{highest.sigma_realized_ratio:.3f}, oran n="
-            f"{_reference_text(highest)}, aralik "
-            f"{spread:.1%}). Secim kurali `min(egitim Brier)` ve model "
-            f"basabasin ustundeyse daha kucuk sigma HER ZAMAN daha dusuk "
-            f"Brier verir - yani kural dogrulugu degil kendinden eminligi "
-            f"odullendiriyor OLABILIR. Bu olcum hangisi oldugunu SOYLEMEZ."
-            + ("" if weak is None else f" {weak}"))
-    # IKI AYRI SAKIN SONUC, IKI AYRI CUMLE. Ilk yazimda ikisi "...ya
-    # da..." ile tek cumlede duruyordu: "secim en dusuk sigma'yi
-    # SECMEDI" ile "sectigi en dusuktu ama adaylar zaten ayrismiyor"
-    # bambaska seyler ve ikincisi yanliligin OLCULEMEDIGI durumdur.
-    context = (f"en dusuk {lowest.sigma_realized_ratio:.3f} = "
-               f"{lowest.candidate.label()} (oran n="
-               f"{_reference_text(lowest)}), en yuksek "
-               f"{highest.sigma_realized_ratio:.3f} = "
-               f"{highest.candidate.label()} (oran n="
-               f"{_reference_text(highest)}), aralik {spread:.1%}, esik "
-               f"{SELECTION_BIAS_TOL:.0%}")
-    tail = "" if weak is None else f" {weak}"
-    if lowest.candidate != chosen:
-        return (f"yanlilik YOK: secilen aday ({chosen.label()}) izgaradaki "
-                f"en dusuk sigma oranini URETMIYOR ({context})" + tail)
-    return (f"OLCULEMEDI: secilen aday en dusuk orani uretiyor ama adaylar "
-            f"arasi fark esigin ALTINDA - bu veride yanlilik ne "
-            f"gosterilebilir ne de dislanabilir ({context})" + tail)
+    return (
+        f"sigma olcek yayilimi (GERIYE donuk referans): adaylarin "
+        f"sigma/gerceklesmis orani {lowest.sigma_realized_ratio:.3f} = "
+        f"{lowest.candidate.label()} (oran n={_reference_text(lowest)}) ile "
+        f"{highest.sigma_realized_ratio:.3f} = {highest.candidate.label()} "
+        f"(oran n={_reference_text(highest)}) arasinda, aralik "
+        f"{spread:.1%}, esik {SIGMA_SCALE_SPREAD_TOL:.0%} -> adaylar bu "
+        f"veride sigma olceginde {separation}. Secilen aday "
+        f"({chosen.label()}) izgaradaki {chosen_text}. "
+        + _SIGMA_SCALE_MEANING + " " + _SIGMA_SCALE_FINITE_SAMPLE
+        + ("" if weak is None else f" {weak}"))
 
 
 def _reference_text(score: CandidateScore) -> str:
@@ -1130,7 +1169,7 @@ def _weak_reference_note(scores: Sequence[CandidateScore]) -> str | None:
     """
     thin = [(s, s.reference_share) for s in scores
             if s.reference_share is not None
-            and s.reference_share < SELECTION_BIAS_MIN_REFERENCE_SHARE]
+            and s.reference_share < SIGMA_SCALE_MIN_REFERENCE_SHARE]
     if not thin:
         return None
     detail = ", ".join(
@@ -1139,7 +1178,7 @@ def _weak_reference_note(scores: Sequence[CandidateScore]) -> str | None:
     return (
         f"[DAYANAK ZAYIF: oran, egitim penceresinin bir AZINLIGINDA "
         f"olculebildi - {detail}; esik "
-        f"{SELECTION_BIAS_MIN_REFERENCE_SHARE:.0%}. Bu satirdaki medyan, "
+        f"{SIGMA_SCALE_MIN_REFERENCE_SHARE:.0%}. Bu satirdaki medyan, "
         f"`n` kadar marketin degil yalnizca o alt kumenin ozelligidir; "
         f"referans olculemeyen gozlem DUSMEZ, sessizce oranin disinda "
         f"kalir.]")
@@ -1171,7 +1210,9 @@ class WalkForwardResult:
     # SON dilimin secim penceresinde her adayin skoru; `selected` bu
     # kumeden cikti. Bkz. `CandidateScore`.
     selection_scores: tuple[CandidateScore, ...] = ()
-    selection_bias: str = "OLCULEMEDI: secim yapilmadi"
+    # ADAYLARIN URETTIGI SIGMA OLCEGININ yayilimi - GERIYE donuk
+    # referansa gore. BIR HUKUM DEGIL (bkz. `sigma_scale_spread`).
+    sigma_scale_spread: str = "OLCULEMEDI: secim yapilmadi"
 
     @property
     def folds_dropped_total(self) -> int:
@@ -1357,8 +1398,8 @@ def walk_forward_from_data(
         folds_requested=config.folds,
         folds_dropped=MappingProxyType(dict(dropped_folds)),
         selection_scores=selection_scores,
-        selection_bias=(
-            selection_bias_verdict(selection_scores, selection_chosen)
+        sigma_scale_spread=(
+            sigma_scale_spread(selection_scores, selection_chosen)
             if selection_chosen is not None
             else "OLCULEMEDI: hicbir dilim kurulamadi, aday secilmedi"),
     )

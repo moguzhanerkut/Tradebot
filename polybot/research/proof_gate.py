@@ -994,9 +994,11 @@ class ProofGateReport:
         else:
             lines.append("    dusen dilim yok, istenen her dilim kuruldu")
         # ADAYLARIN BRIER'I VE URETTIKLERI SIGMA'NIN OLCEGI YAN YANA.
-        # Brier tek basina basildiginda secim kuralinin sigma'yi
-        # kucultmeye verdigi odul gorunmez (bkz.
-        # `calibration.CandidateScore`).
+        # Brier, adaylarin URETTIGI SIGMA OLCEGI hakkinda hicbir sey
+        # soylemez ve o olcek ayri bir sorudur (bkz.
+        # `calibration.CandidateScore`). Bir donem buradaki gerekce
+        # "secim kuralinin sigma'yi kucultmeye verdigi odul" idi; o
+        # iddia olculdu ve curutuldu.
         if wf.selection_scores:
             # HER SAYI KENDI `n`I ILE. `n=` Brier'in egitim boyudur;
             # `sigma n=` oranin KENDI dayanagi - referansi olculebilen
@@ -1006,7 +1008,7 @@ class ProofGateReport:
             # olculemeyen gozlem DUSMEZ, sessizce oranin disinda kalir -
             # bkz. `fair_value.MIN_REALIZED_REFERENCE_RETURNS`).
             lines.append("    secim penceresinde adaylar "
-                         "(egitim Brier | sigma/gerceklesmis medyan; "
+                         "(egitim Brier | sigma/gerceklesmis GERIYE medyan; "
                          "`n` Brier'in, `sigma n` oranin dayanagi):")
             for score in wf.selection_scores:
                 ratio = ("olculemedi" if score.sigma_realized_ratio is None
@@ -1021,7 +1023,10 @@ class ProofGateReport:
                     f"  sigma n={score.sigma_realized_n}/"
                     f"{score.observations}{share_text}"
                     f"{mark}")
-        lines.append(f"    secim yanliligi: {wf.selection_bias}")
+        # ADI BIR IDDIA TASIMAZ. Bir donem "secim yanliligi" yaziyordu ve
+        # olculen veride o hukum DOGRU CEVABI isaretliyordu; bkz.
+        # `calibration.sigma_scale_spread`.
+        lines.append(f"    sigma olcek yayilimi: {wf.sigma_scale_spread}")
         for fold in wf.folds:
             mark = "gecti" if fold.passed else "KALDI"
             lines.append(
@@ -1286,9 +1291,10 @@ def _live_module_thresholds() -> dict[str, object]:
         "calibration.DEFAULT_FOLDS": calibration.DEFAULT_FOLDS,
         "calibration.DEFAULT_MIN_TRAIN": calibration.DEFAULT_MIN_TRAIN,
         "calibration.DEFAULT_MIN_TEST": calibration.DEFAULT_MIN_TEST,
-        "calibration.SELECTION_BIAS_TOL": calibration.SELECTION_BIAS_TOL,
-        "calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE":
-            calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE,
+        "calibration.SIGMA_SCALE_SPREAD_TOL":
+            calibration.SIGMA_SCALE_SPREAD_TOL,
+        "calibration.SIGMA_SCALE_MIN_REFERENCE_SHARE":
+            calibration.SIGMA_SCALE_MIN_REFERENCE_SHARE,
         "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S":
             shadow_engine.DEFAULT_MAX_BOOK_BLACKOUT_S,
         "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S":
@@ -1348,12 +1354,13 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "calibration.DEFAULT_FOLDS": 4,
     "calibration.DEFAULT_MIN_TRAIN": 100,
     "calibration.DEFAULT_MIN_TEST": 50,
-    "calibration.SELECTION_BIAS_TOL": 0.05,
-    # Raporun TEK "daha sessiz baslik" dalinin knob'u: bu esigin
-    # ustunde secim yanliligi "DIKKAT", altinda "ZAYIF ISARET" basar.
-    # Yonetici kuralin (daha gurultulu, asla daha sessiz) TEK istisnasi
-    # buradan geciyor - damgasiz birakilamaz.
-    "calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE": 0.5,
+    "calibration.SIGMA_SCALE_SPREAD_TOL": 0.05,
+    # Sigma olcek yayilimi satirina "DAYANAK ZAYIF" notunun eklenip
+    # eklenmedigini belirler. Buyutulurse not HER kosumda basilir,
+    # kucultulurse bir azinlik medyani uzerine kurulmus bir yayilim
+    # sessizce tam pencerenin ozelligi gibi okunur - damgasiz
+    # birakilamaz.
+    "calibration.SIGMA_SCALE_MIN_REFERENCE_SHARE": 0.5,
     "shadow.engine.DEFAULT_MAX_BOOK_BLACKOUT_S": 5.0,
     "shadow.engine.DEFAULT_MAX_BOOK_STALENESS_S": 30.0,
     "shadow.engine.DEFAULT_ADVERSE_HORIZON_S": 60.0,

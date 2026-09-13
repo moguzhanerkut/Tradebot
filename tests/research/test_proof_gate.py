@@ -1017,14 +1017,29 @@ def test_an_unselectable_walk_forward_says_the_choice_was_in_sample(tmp_path):
 
 
 def test_the_report_prints_each_candidate_sigma_ratio_next_to_its_brier(tmp_path):
-    """Brier tek basina basildiginda, secim kuralinin sigma'yi kucultmeye
-    verdigi odul gorunmez."""
+    """Brier, adaylarin URETTIGI SIGMA OLCEGI hakkinda hicbir sey
+    soylemez; o olcek ayri bir soru ve ayri bir sutundur."""
     report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
                         shadow_pnl=15.0)
     text = report.describe()
     assert any("sigma orani=" in x for x in text.splitlines())
     assert any("SECILEN" in x for x in text.splitlines())
-    assert any("secim yanliligi:" in x for x in text.splitlines())
+    assert any("sigma olcek yayilimi:" in x for x in text.splitlines())
+
+
+def test_the_report_passes_no_selection_bias_verdict(tmp_path):
+    """OLCULEN KUSUR: rapor "DIKKAT - SECIM YANLILIGI" basiyordu ve
+    olculen veride o hukum tam da DOGRU CEVABI isaretliyordu (D4b
+    ORAKUL orani 0.8730, izgaranin en dusugunden bile dusuk). Olcum
+    kalir, hukum GITMELI."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    line = next(x for x in report.describe().splitlines()
+                if "sigma olcek yayilimi:" in x)
+    assert "SECIM YANLILIGI:" not in line
+    assert "yanlilik" not in line
+    # OLCUM YERINDE DURUYOR: hangi eksende olculdugu satirin kendisinde.
+    assert "GERIYE" in line and "ILERIYE" in line
 
 
 def test_the_sigma_ratio_line_carries_the_ratios_own_n(tmp_path):
@@ -1362,21 +1377,21 @@ def _numeric_module_constants(module) -> dict[str, object]:
     return found
 
 
-def test_the_quieter_headline_knob_is_stamped(tmp_path, monkeypatch):
-    """`SELECTION_BIAS_MIN_REFERENCE_SHARE` degistirilirse rapor DAMGA BASAR.
+def test_the_weak_reference_knob_is_stamped(tmp_path, monkeypatch):
+    """`SIGMA_SCALE_MIN_REFERENCE_SHARE` degistirilirse rapor DAMGA BASAR.
 
     OLCULEN KUSUR: sabit `1.01`e cekildiginde 400/400 gozlemli bir
-    kosumda bile secim yanliligi basligi "DIKKAT"ten "ZAYIF ISARET"e
-    duser - ama rapor `[VARSAYILAN DISI ESIKLER]` BASMAZ, `damga
+    kosumda bile sigma olcek yayilimi satirina "DAYANAK ZAYIF" notu
+    eklenir - ama rapor `[VARSAYILAN DISI ESIKLER]` BASMAZ, `damga
     kapsami` satiri onu SAYMAZ ve damganin dokuz testi yesil kalirdi.
     """
     import polybot.research.calibration as cal
     import polybot.research.proof_gate as pg
 
-    monkeypatch.setattr(cal, "SELECTION_BIAS_MIN_REFERENCE_SHARE", 1.01)
+    monkeypatch.setattr(cal, "SIGMA_SCALE_MIN_REFERENCE_SHARE", 1.01)
     report = _gate_with_n_markets(tmp_path, n=24)
     stamped = dict(report.non_default_thresholds)
-    key = "calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE"
+    key = "calibration.SIGMA_SCALE_MIN_REFERENCE_SHARE"
     assert key in stamped, stamped
     assert "1.01" in stamped[key]
     assert "0.5" in stamped[key]
@@ -1387,13 +1402,12 @@ def test_the_quieter_headline_knob_is_stamped(tmp_path, monkeypatch):
 def test_no_numeric_module_constant_escapes_BOTH_lists():
     """Bir esik ne ONAYLI ne KAPSAM DISI olabilir - ucuncu hal YOK.
 
-    OLCULEN KUSUR: `calibration.SELECTION_BIAS_MIN_REFERENCE_SHARE` iki
-    listenin de disindaydi. `1.01`e cekildiginde 400/400 gozlemli - yani
-    mumkun olan EN GUCLU dayanakli - bir kosumun basligi "ZAYIF ISARET"e
-    duser, rapor damga BASMAZ ve damgaya ait testlerin HEPSI yesil kalir.
-    Ustelik o sabit, raporun TEK "daha sessiz baslik" dalinin anahtari:
-    yonetici kuralin (daha gurultulu, asla daha sessiz) tek istisnasinin
-    knob'u damgasizdi.
+    OLCULEN KUSUR: `calibration.SIGMA_SCALE_MIN_REFERENCE_SHARE` (o
+    zamanki adiyla `SELECTION_BIAS_MIN_REFERENCE_SHARE`) iki listenin de
+    disindaydi. `1.01`e cekildiginde 400/400 gozlemli - yani mumkun olan
+    EN GUCLU dayanakli - bir kosumun satirina bile "DAYANAK ZAYIF" notu
+    eklenir, rapor damga BASMAZ ve damgaya ait testlerin HEPSI yesil
+    kalir.
 
     ELLE SENKRON COZUM DEGIL - kusur zaten elle senkrondan dogdu. Bu test
     dort degil, iki listenin ADLADIGI HER modulu tarar ve her sayisal

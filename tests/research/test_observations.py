@@ -21,7 +21,7 @@ from polybot.research.calibration import (
     Candidate,
     CandidateScore,
     FoldDropReason,
-    selection_bias_verdict,
+    sigma_scale_spread,
     walk_forward_from_data,
 )
 from tests.research.synthetic import (
@@ -586,7 +586,15 @@ def test_a_fully_built_walk_forward_drops_nothing(tmp_path):
     assert dict(result.folds_dropped) == {}
 
 
-# ---- secim kuralinin sigma'yi KUCULTMEYE verdigi odul OLCULUR ------------
+# ---- adaylar arasi sigma OLCEK YAYILIMI - OLCUM, HUKUM DEGIL -----------
+#
+# Bu blok bir donem `selection_bias_verdict` adindaydi ve "DIKKAT - SECIM
+# YANLILIGI" basiyordu. Iddia OLCULDU ve CURUTULDU (bkz.
+# docs/ARASTIRMA_SECIM_YANLILIGI.md): Brier strictly proper'dir, sigma'yi
+# yariya indirmek n=4.000.000'da Brier'i +0.004419 KOTULESTIRIYOR ve
+# kasitli kucultulmus aday hicbir tekrarda SECILMIYOR. Ustelik uyari
+# sentetik kosumda GERCEK ileriye donuk sigma'nin kendisini de
+# isaretliyordu. Olcum kaldi, hukum gitti.
 
 def _score(label_hl, brier, ratio, n=None, observations=100):
     from polybot.pricing.conventions import StrikeConvention
@@ -600,33 +608,75 @@ def _score(label_hl, brier, ratio, n=None, observations=100):
     )
 
 
-def test_choosing_the_lowest_sigma_candidate_is_reported_as_a_bias():
-    """Olculen sekil: izgaradaki en kisa yari omur sistematik olarak en
-    dusuk sigma'yi uretiyor ve `min(egitim Brier)` onu seciyor.
+def test_the_sigma_scale_line_reports_the_spread_and_passes_no_verdict():
+    """OLCULEN yayilim KALIR, HUKUM GIDER.
 
-    Model basabasin ustundeyse daha kucuk sigma HER ZAMAN daha dusuk
-    Brier verir - yani kural dogrulugu degil kendinden eminligi
-    odullendiriyor OLABILIR. Olcum bunu SOYLEMELI; secim kuralini
-    degistirmek ayri ve daha buyuk bir karar.
+    Eski metin "model basabasin ustundeyse daha kucuk sigma HER ZAMAN
+    daha dusuk Brier verir" diyordu; D1 bunu curuttu (dogruluk 0.9224
+    iken sigma/2 Brier'i +0.004419 BOZUYOR). Satir artik hangi adayin
+    hangi orani urettigini SOYLER ve bunun bir yanlilik OLDUGUNU
+    iddia ETMEZ.
     """
     scores = [_score(30.0, 0.18, 0.604), _score(60.0, 0.19, 0.803)]
-    verdict = selection_bias_verdict(scores, scores[0].candidate)
-    assert "SECIM YANLILIGI" in verdict
-    assert "0.604" in verdict
+    text = sigma_scale_spread(scores, scores[0].candidate)
+    assert "0.604" in text and "0.803" in text
+    # HUKUM CUMLELERI GITTI. ("SECIM YANLILIGI" dizesi metinde yalnizca
+    # arastirma belgesinin DOSYA ADINDA gecebilir - hukum olarak degil.)
+    assert "DIKKAT" not in text
+    assert "yanlilik" not in text
+    assert "odullendir" not in text
+    assert "HER ZAMAN" not in text
 
 
-def test_choosing_a_candidate_that_is_not_the_most_confident_is_not_a_bias():
-    scores = [_score(30.0, 0.20, 0.604), _score(60.0, 0.18, 0.803)]
-    verdict = selection_bias_verdict(scores, scores[1].candidate)
-    assert "SECIM YANLILIGI" not in verdict
+def test_the_sigma_scale_line_still_says_which_candidate_is_lowest():
+    """Hangi adayin en dusuk orani urettigi bir OLCUMDUR ve kalir -
+    yalnizca ondan bir hukum CIKARILMAZ."""
+    low_chosen = [_score(30.0, 0.18, 0.604), _score(60.0, 0.19, 0.803)]
+    text = sigma_scale_spread(low_chosen, low_chosen[0].candidate)
+    assert "EN DUSUK orani URETIYOR" in text
+
+    high_chosen = [_score(30.0, 0.20, 0.604), _score(60.0, 0.18, 0.803)]
+    other = sigma_scale_spread(high_chosen, high_chosen[1].candidate)
+    assert "EN DUSUK orani URETMIYOR" in other
 
 
-def test_a_bias_cannot_be_claimed_without_a_measurable_reference():
-    """Gerceklesmis sigma referansi yoksa hukum VERILMEZ - "yanlilik yok"
-    ile "bakilamadi" ayni gorunmez."""
+def test_the_sigma_scale_line_names_the_axis_it_measures_on():
+    """IKI SIGMA REFERANSI VAR ve bu satir GERIYE donuk olanidir.
+
+    Hangi referansa dayandigi satirin KENDISINDE yazmazsa, ileriye
+    donuk referansla ayni soruyu cevapliyormus gibi okunur - bu isin
+    en tehlikeli sessizligi tam olarak budur.
+    """
+    scores = [_score(30.0, 0.18, 0.604), _score(60.0, 0.19, 0.803)]
+    text = sigma_scale_spread(scores, scores[0].candidate)
+    assert "GERIYE" in text
+    assert "ILERIYE" in text          # dogru referansa yonlendirir
+    assert "docs/ARASTIRMA_SECIM_YANLILIGI.md" in text
+
+
+def test_the_sigma_scale_line_carries_the_measured_finite_sample_tilt():
+    """Iddianin DOGRU cikan kucuk kismi SILINMEZ - olculmus haliyle
+    kalir: n=500'de %1.9, n=2000'de sifir (D2)."""
+    scores = [_score(30.0, 0.18, 0.604), _score(60.0, 0.19, 0.803)]
+    text = sigma_scale_spread(scores, scores[0].candidate)
+    assert "n=500" in text and "1.9" in text and "n=2000" in text
+
+
+def test_candidates_that_do_not_separate_are_reported_as_not_separating():
+    """Esigin ALTINDAKI yayilim "adaylar ayrismiyor" demektir - bu bir
+    olcumdur ve "yayilim var" ile ayni cumleye cokemez."""
+    tight = [_score(30.0, 0.18, 0.600), _score(60.0, 0.19, 0.610)]
+    assert "AYRISMIYOR" in sigma_scale_spread(tight, tight[0].candidate)
+    wide = [_score(30.0, 0.18, 0.604), _score(60.0, 0.19, 0.803)]
+    assert "AYRISIYOR" in sigma_scale_spread(wide, wide[0].candidate)
+
+
+def test_the_spread_cannot_be_stated_without_a_measurable_reference():
+    """Gerceklesmis sigma referansi yoksa yayilim OLCULEMEZ - "yayilim
+    yok" ile "bakilamadi" ayni gorunmez."""
     scores = [_score(30.0, 0.18, None), _score(60.0, 0.19, None)]
-    verdict = selection_bias_verdict(scores, scores[0].candidate)
-    assert verdict.startswith("OLCULEMEDI")
+    assert sigma_scale_spread(scores, scores[0].candidate).startswith(
+        "OLCULEMEDI")
 
 
 def test_walk_forward_publishes_a_score_for_every_candidate(tmp_path):
@@ -638,23 +688,10 @@ def test_walk_forward_publishes_a_score_for_every_candidate(tmp_path):
     finally:
         archive.close()
     assert len(result.selection_scores) == len(result.candidates)
-    assert {s.candidate for s in result.selection_scores} \
-        == set(result.candidates)
-    assert result.selection_bias
+    assert {s.candidate for s in result.selection_scores}         == set(result.candidates)
+    assert result.sigma_scale_spread
 
 
-def test_a_bias_that_cannot_be_shown_is_not_reported_as_absence_of_bias():
-    """"Secim en dusuk sigma'yi SECMEDI" ile "sectigi en dusuktu ama
-    adaylar zaten ayrismiyor" AYRI sonuclardir; ikincisi yanliligin
-    OLCULEMEDIGI durumdur ve "yanlilik yok" diye okunamaz."""
-    tight = [_score(30.0, 0.18, 0.600), _score(60.0, 0.19, 0.610)]
-    verdict = selection_bias_verdict(tight, tight[0].candidate)
-    assert verdict.startswith("OLCULEMEDI")
-    assert "yanlilik YOK" not in verdict
-
-    other = [_score(30.0, 0.20, 0.604), _score(60.0, 0.18, 0.803)]
-    assert selection_bias_verdict(other, other[1].candidate).startswith(
-        "yanlilik YOK")
 # ---- oranin YANINDAKI `n`, oranin KENDI sorusunu cevaplar ---------------
 
 def _obs_with_ratio(i, ratio):
@@ -692,31 +729,30 @@ def test_the_sigma_ratio_carries_its_own_n_not_the_training_size():
     assert score.sigma_realized_ratio == pytest.approx(0.61)
 
 
-def test_a_verdict_built_on_a_minority_of_observations_says_so_loudly():
-    """`selection_bias_verdict` medyanlarin uzerine hukum kuruyor. O
-    medyan gozlemlerin kucuk bir azinligindan geliyorsa hukum O KADAR
-    GUCLU KURULMAZ - ve dayanagin zayifligi satirin KENDISINDE durur."""
+def test_a_spread_built_on_a_minority_of_observations_says_so_loudly():
+    """Yayilim medyanlarin uzerinde duruyor. O medyan gozlemlerin kucuk
+    bir azinligindan geliyorsa dayanagin zayifligi satirin KENDISINDE
+    durur - satir GURULTULENIR, sessizlesmez."""
     weak = [_score(30.0, 0.18, 0.604, n=20, observations=400),
             _score(60.0, 0.19, 0.803, n=20, observations=400)]
-    verdict = selection_bias_verdict(weak, weak[0].candidate)
-    assert "SECIM YANLILIGI" in verdict
-    assert not verdict.startswith("DIKKAT - SECIM YANLILIGI")
-    assert "20/400" in verdict
+    text = sigma_scale_spread(weak, weak[0].candidate)
+    assert "DAYANAK ZAYIF" in text
+    assert "20/400" in text
 
     strong = [_score(30.0, 0.18, 0.604, n=400, observations=400),
               _score(60.0, 0.19, 0.803, n=400, observations=400)]
-    assert selection_bias_verdict(
-        strong, strong[0].candidate).startswith("DIKKAT - SECIM YANLILIGI")
+    assert "DAYANAK ZAYIF" not in sigma_scale_spread(
+        strong, strong[0].candidate)
 
 
-def test_every_verdict_carries_the_ratios_own_n():
-    """"yanlilik YOK" da bir hukumdur ve ayni medyanlarin uzerinde
-    duruyor: dayanak her dalda gorunmeli."""
+def test_every_branch_carries_the_ratios_own_n():
+    """Yayilim her dalda ayni medyanlarin uzerinde duruyor: dayanak her
+    dalda gorunmeli."""
     scores = [_score(30.0, 0.20, 0.604, n=17, observations=400),
               _score(60.0, 0.18, 0.803, n=19, observations=400)]
-    verdict = selection_bias_verdict(scores, scores[1].candidate)
-    assert "yanlilik YOK" in verdict
-    assert "17/400" in verdict and "19/400" in verdict
+    text = sigma_scale_spread(scores, scores[1].candidate)
+    assert "EN DUSUK orani URETMIYOR" in text
+    assert "17/400" in text and "19/400" in text
 
 
 def test_walk_forward_scores_never_claim_more_reference_than_they_have(
