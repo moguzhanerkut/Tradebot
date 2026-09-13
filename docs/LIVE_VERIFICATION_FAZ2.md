@@ -505,15 +505,15 @@ yol açmıyor (30 s geri çekilme + yeniden abonelik), ama her olayı
 
 | # | Madde | Durum |
 |---|---|---|
-| A | Spot beslemesi sessizce ölüyor (29 dk ölçüldü); alarm yok, pano yeşil | **AÇIK — en öncelikli** |
+| A | Spot beslemesi sessizce ölüyor (29 dk ölçüldü); alarm yok, pano yeşil | **AÇIK — en öncelikli.** Besleme kendi kendine döndü ama arşivde kalıcı iz bıraktı: §8 |
 | B | Açılmamış market "bitti" görünüyor; varsayılan seçim boş grafik | **AÇIK** |
 | C | Toplayıcının Windows'ta nazik durdurma yolu yok | **AÇIK** |
 | D | Panoyu açmanın tek komutu yok; `--api` `/` için 404 | **AÇIK** |
 | E | `1013 slow consumer` (6 olay), her biri ~10 s örnekleme boşluğu | **AÇIK** |
-| F | **Güvenilirlik eğrisinin kendisi hiç çizilmedi** — veri yok (3/500) | **DOĞRULANMADI** |
+| F | **Güvenilirlik eğrisinin kendisi hiç çizilmedi** — veri yok (§8'de 331/500) | **HÂLÂ DOĞRULANMADI** |
 | G | Shadow PnL yolu hiç emir doldurmadı (`status=no_orders`) | **DOĞRULANMADI** |
 | H | Walk-forward hiç kurulmadı (3 gözlem / 150 gerek) | **DOĞRULANMADI** |
-| I | Kapsamanın %80'e çıkması: `one_sided_book` + `stale_book` = 10/28 uzun koşumla çözülmez | **AÇIK SORU** |
+| I | Kapsamanın %80'e çıkması | **KISMEN CEVAPLANDI — §8; ilk okumam fazla kötümserdi** |
 | J | Model karar anında doymuş olasılık üretiyor (σ ~1e-5); n=3 ile hüküm yok | **AÇIK SORU** |
 | K | Bayat düşüşün tam sayısı bilinmiyor (günlük kısıtı: 1-99 arası görünmez) | **KABUL EDİLMİŞ** |
 
@@ -546,3 +546,82 @@ taskkill /PID <collector-pid> /T /F          # Windows'ta SIGINT çalışmıyor
 `resolve` çıkış kodu **bit maskesidir**: `0` temiz, `1` tur eksik,
 `4` çatışma/şema alarmı, `5` ikisi, `2` arşiv hiç açılamadı. Tek sayı
 olarak okunmamalı.
+
+---
+
+# 8. Ek ölçüm — 2026-09-13 02:14 UTC (~28 saat kesintisiz koşum)
+
+Toplayıcı ilk rapordan sonra durdurulmadı. Aşağıdakiler **canlı
+endpoint'ten** okundu (arşiv kilidi toplayıcıda olduğu için doğrudan
+sorgu yapılmadı); `python -m polybot.resolve` ve kanıt kapısı bu turda
+**koşturulmadı**, çünkü ikisi de kilidi ister.
+
+## 8.1 Spot beslemesi kendi kendine döndü — ama iz kalıcı
+
+```
+last_price_ts  2026-09-13T02:14:16Z   yas = 2,9 s
+last_book_ts   2026-09-13T02:14:16Z   yas = 2,1 s
+prices 349.111 | books 157.978.927 | dropped_total 0 | clob_restarts 29
+```
+
+Bulgu A'nın kesintisi **kendiliğinden** kapandı; müdahale edilmedi.
+**Bu bulguyu geçersiz kılmaz, tersine tamamlar:** kesinti geçiciydi ve
+tam da bu yüzden hiç kimse fark etmeden geçti. Kalıcı sonucu kanıt
+kapısının dışlama sayacında duruyor — `stale_spot: 20` (§8.2). Yani
+"görünmeyen" kesinti, ölçülebilir bir veri kaybına dönüştü ve o kayıp
+artık geri alınamaz.
+
+~28 saatte `dropped_total` hâlâ **0**.
+
+## 8.2 Kanıt kapısının girdileri — 28 saat sonra
+
+`/api/calibration?convention=twap_at_open`:
+
+| | İlk rapor (1,7 saat) | Şimdi (~28 saat) |
+|---|---|---|
+| Tamamlanmış 15dk market | 28 | **484** |
+| Ölçülebilen gözlem | 3 | **331** / 500 |
+| **Kapsama** | **%10,7** | **%68,4** (gereken %80) |
+| `sufficient` | false | **false** |
+| `bins` | null | **null** |
+
+Dışlama sebepleri (toplam 153):
+
+| Sebep | İlk rapor | Şimdi | Şimdiki pay |
+|---|---|---|---|
+| `no_ticks` | — (yoktu) | **66** | %13,6 |
+| `no_strike` | 7 | 27 | %5,6 |
+| `one_sided_book` | 6 | 23 | %4,8 |
+| `stale_spot` | — (yoktu) | **20** | %4,1 |
+| `no_resolution` | 8 | 8 | %1,7 |
+| `sigma_far_from_realized` | — (yoktu) | 5 | %1,0 |
+| `stale_book` | 4 | 4 | %0,8 |
+
+## 8.3 İlk okumam fazla kötümserdi — düzeltiyorum
+
+§1.1'de `one_sided_book` (6) ve `stale_book` (4) için "uzun koşumla
+çözülmez, 10/28 tek başına %80 şartını tehdit ediyor" yazmıştım.
+**Oran olarak yanlış çıktı.** İkisi de mutlak sayıda ya sabit kaldı
+(`stale_book` 4 → 4) ya da örnekten çok daha yavaş büyüdü
+(`one_sided_book` %21 → %4,8). Kapsama %10,7'den %68,4'e çıktı.
+
+Doğru olan kısım: bunlar **sıfırlanmadı**. Yanlış olan kısım: 28
+marketlik bir örnekten oran çıkarmıştım — kapının kendi kararlarında
+reddettiği şeyin aynısını yapmışım. Kaydı burada düzeltmek, ilk
+cümleyi silmekten yeğdir.
+
+**Yeni darboğaz başka:** `no_ticks` (66) tek başına en büyük sebep ve
+ilk raporda **hiç görünmüyordu**. `stale_spot` (20) da öyle — o da
+Bulgu A'nın kalıcı izi. İkisi birlikte 86, yani dışlananların %56'sı.
+Kapsamayı %80'e çıkarmak için asıl bakılacak yer burası; `no_ticks`'in
+kök nedeni bu turda **ölçülmedi**.
+
+## 8.4 Hâlâ doğrulanmayanlar
+
+F, G, H değişmedi: `bins` hâlâ `null` (331 < 500), yani **güvenilirlik
+eğrisi bu turda da hiç çizilmedi**. Shadow PnL ve walk-forward için
+kapı koşturulmadı. Bu satırlar "geçti" diye yazılamaz.
+
+Kalan yol: 500 gözlem için ~%68 kapsamada kabaca 731 tamamlanmış market
+gerekiyor; 484'teyiz ve saatte ~16 market geliyor. Yani **~15 saat daha**
+kesintisiz koşum — kapsama düşmezse.
