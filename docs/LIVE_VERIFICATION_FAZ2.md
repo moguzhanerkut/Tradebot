@@ -695,6 +695,46 @@ bu turda ölçülmedi" demiştim. Ölçüldü:
 Yani ayrı sebepler sandığım üç kalem tek bir arızaydı: susan spot
 beslemesi. §8.3'te "yeni darboğaz başka" yazmıştım; **değildi.**
 
+### 9.3.1 DÜZELTME — yukarıdaki "113'ünün 113'ü" DÜZYAZIYDI ve ÇÜRÜDÜ
+
+Yukarıdaki alıntı bu belgeye yazıldığında **commit edilmiş hiçbir
+sorguya dayanmıyordu.** Sonradan `polybot/research/coverage_audit.py`
+yazıldı, commit edildi ve canlı arşive karşı koşturuldu. İddia
+tutmadı:
+
+> Birinci koşum (384 market, 234 ölçüldü, kapsama %60,9):
+> **113 / 150** düşüş feed boşluğuyla açıklandı. 31 market bir
+> kesintiden GELMEYEN bir sebeple düştü, 6 market kesinti ailesinden
+> geldi ama kendi akışında boşluk BULUNMADI.
+
+Yani orijinal iddia **paydayı kendi lehine seçmişti**: açıklayabildiği
+113'ü sayıp "113'ün 113'ü" demişti. Açıklanamayan 37 market
+sayılmamıştı.
+
+Denetim aracının kendisinde de aynı sınıftan bir kusur çıktı: boşluğu
+`[karar - vol_lookback_s, karar]` aralığında ölçüyordu, oysa
+`no_strike` **`range_start`'tan ÖNCEKİ** tick'lere bağlıdır
+(`strike_from_ticks`). 15dk markette bu iki aralık ~5 dakika ayrıdır.
+Yani araç **bir aralığı ölçüp başka bir aralığın sorusunu
+cevaplıyordu.** Düzeltildikten sonra (`REASON_WINDOWS` tablosu: her
+sebep kendi bağlı olduğu aralıkta ölçülür):
+
+> İkinci koşum (392 market, 245 ölçüldü, kapsama %62,5):
+> **117 / 147** açıklandı. `no_strike` açıklanamayan **4 → 0**.
+> "İddia tutmuyor" **6 → 2**.
+> Kalan 30 açıklanamayanın TAMAMININ adı olan bir sebebi var:
+> 20 gerçek tek taraflı defter (market mikroyapısı, kusur değil),
+> 8 zamanlama kaynaklı `no_resolution`, 2 σ guard'ı.
+
+**Sonuç:** darboğazın BÜYÜK KISMI Bulgu A'ydı, ama **TAMAMI değildi**.
+§9.3'ün başlığı ("darboğazın TAMAMI") fazla iddialıdır; doğrusu
+"%78'i" (117/150). Ayrıca bu iddiaya dayanan **%57,3 kapsama tavanı
+geçersizdir** — kapsama zaten %62,5'e, sonra %67,6'ya çıktı.
+
+Ders, bu belgenin kendi konusuyla aynı: **bir sayı, onu üreten sorgu
+commit edilmeden iddia edilmemeli.** Tavan iddiası bir gün boyunca
+düzyazıya dayandı ve yanlıştı.
+
 ## 9.4 `resolve` artık toplayıcıyı durdurmayı gerektirmiyor
 
 `b3b7856` + `9720460`. `resolutions` tablosunu artık **toplayıcının
