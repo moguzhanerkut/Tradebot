@@ -408,6 +408,77 @@ def overconfident_count(
                if confidence_ratio(o) > threshold)
 
 
+# `guven - dogruluk` boslugunun GURULTULU sayilmasi icin gereken buyukluk.
+#
+# BU BIR KAPI SARTI DEGIL. Bosluk, kapinin hicbir kosuluna girmez;
+# yalnizca satirin basina "DIKKAT" koyar.
+#
+# NEDEN 0.05: Brier ayrisiminda guvenilirlik terimi yaklasik olarak
+# boslugun KARESIDIR. 0.10'luk bir bosluk Brier'e ~0.01 ekler - modelin
+# olculen tum ustunlugu (1. sartin farki 0.01 mertebesinde, bkz.
+# `BUCKET_BRIER_GAP`) kadar. 0.05 onun yarisi, katkisi ise ceyregi
+# (~0.0025): henuz kapinin kararini cevirmeyen ama gorulmesi gereken
+# buyukluk.
+#
+# ISARET IKI YONLU OKUNUR: pozitif bosluk model fazla EMIN (sigma fazla
+# kucuk), negatif bosluk fazla CEKINGEN (sigma fazla buyuk) demektir. Bu
+# yuzden esik MUTLAK degere uygulanir; tek yonlu bir alarm ters yondeki
+# arizayi raporda gorunmez kilardi.
+CONFIDENCE_GAP_ALARM = 0.05
+
+
+@dataclass(frozen=True)
+class ConfidenceGap:
+    """`ortalama(max(p, 1-p)) - dogruluk` ve onu ureten iki sayi.
+
+    HICBIR VOL REFERANSI GEREKTIRMEZ. Rapordaki oteki iki sigma olcusu
+    (GERIYE donuk bant, ILERIYE donuk etkin sigma) bir dis referansa
+    dayaniyor; bu olcu YALNIZCA modelin kendi tahminlerine ve gerceklesen
+    sonuclara bakar, yani referansin kendi arizasi bu sayiyi bozamaz.
+
+        > 0  model fazla EMIN     (sigma fazla KUCUK)
+        < 0  model fazla CEKINGEN (sigma fazla BUYUK)
+
+    `Brier(c) = a(1-c)^2 + (1-a)c^2` ozdesliginin dogrudan olcusudur:
+    minimum `c = a`dadir, yani kalibre bir modelde bosluk 0'dir. Olculen
+    sentetik kosumda gercek sigma'da ortalama guven 0.9224 ve dogruluk
+    0.9224 cikti - fark -0.0000 (docs/ARASTIRMA_SECIM_YANLILIGI.md, D1).
+
+    UC SAYI DA TASINIR, tek bir "bosluk" degil: ayni bosluk (0.05) hem
+    "guven 0.95 / dogruluk 0.90" hem "guven 0.55 / dogruluk 0.50"
+    olabilir ve ikisi bambaska modellerdir.
+    """
+    n: int
+    confidence: float
+    accuracy: float
+
+    @property
+    def gap(self) -> float:
+        return self.confidence - self.accuracy
+
+
+def confidence_gap(
+    observations: Sequence[Observation]
+) -> ConfidenceGap | None:
+    """Gozlemlerden `guven - dogruluk`. Gozlem yoksa None.
+
+    None, 0.0 DEGIL: sifir bosluk "olculdu ve model kalibre" demektir,
+    gozlemsizlik ise hicbir sey bilinmedigi.
+
+    `p == 0.5` tam ortada kalir: tahmin "Down" sayilir ve guven 0.5'tir -
+    yani sansla beklenen dogruluk ile guven birbirine esittir ve bosluga
+    sistematik bir katki YAPMAZ.
+    """
+    if not observations:
+        return None
+    n = len(observations)
+    confidence = sum(max(o.model_prob, 1.0 - o.model_prob)
+                     for o in observations) / n
+    accuracy = sum(1 for o in observations
+                   if (o.model_prob > 0.5) == (o.outcome == 1)) / n
+    return ConfidenceGap(n=n, confidence=confidence, accuracy=accuracy)
+
+
 class GateFailure(StrEnum):
     """`passed=False`in SEBEBI - HER BIRI ayri ayri sayilir.
 
@@ -669,6 +740,13 @@ class ProofGateReport:
     non_default_thresholds: Mapping[str, str]
     elapsed_s: float
     book_queries: int
+    # `guven - dogruluk` IKI KAPSAMDA. `Brier model` / `ornek disi
+    # Brier` ciftiyle AYNI gerekce: biri secim penceresini DE iceren tum
+    # gozlemler, oteki gercekten ornek-disi TEST dilimi. Tek alan
+    # olsaydi okuyan hangi kume uzerinde durdugunu bilemezdi.
+    # Olculemezse None - 0.0 DEGIL.
+    confidence_gap: "ConfidenceGap | None" = None
+    out_of_sample_confidence_gap: "ConfidenceGap | None" = None
 
     @property
     def excluded_total(self) -> int:
@@ -834,6 +912,47 @@ class ProofGateReport:
             return ("DIKKAT - " + head
                     + ". Gozlemlerin COGUNLUGUNU bu guard hic sinamadi.")
         return head
+
+    def _confidence_gap_line(self) -> str:
+        """`guven - dogruluk` - HICBIR VOL REFERANSI GEREKTIRMEYEN SINAV.
+
+        HER ZAMAN BASILIR. Raporun sigma hakkindaki oteki iki satiri
+        (GERIYE donuk bant, ILERIYE donuk etkin sigma) birer DIS
+        REFERANSA dayaniyor; bu satir yalnizca modelin kendi
+        tahminlerine ve gerceklesen sonuclara bakar - yani referansin
+        kendi arizasi bu sayiyi bozamaz.
+
+        IKI KAPSAM AYRI AYRI: tum gozlemler (secim penceresi DAHIL, yani
+        ORNEK ICI) ve gercekten ornek-disi TEST dilimi. `Brier model` /
+        `ornek disi Brier` ciftiyle ayni gerekce - tek sayi, hangi kume
+        uzerinde durdugunu gizlerdi.
+
+        KAPI SARTI DEGIL ve olmamali: bu bir kalibrasyon olcusudur,
+        kapinin dort sartindan biri degil. Yalnizca `CONFIDENCE_GAP_ALARM`
+        asildiginda satirin basina "DIKKAT" gelir.
+        """
+
+        def part(gap: "ConfidenceGap | None", scope: str) -> str:
+            if gap is None:
+                return f"{scope}: olculemedi (gozlem yok)"
+            return (f"{scope}: {gap.gap:+.4f} "
+                    f"(guven {gap.confidence:.4f} - dogruluk "
+                    f"{gap.accuracy:.4f}, n={gap.n})")
+
+        head = ("guven - dogruluk (asiri-eminlik, vol referansi "
+                "GEREKTIRMEZ): ")
+        body = (part(self.confidence_gap, "tum gozlemler [ORNEK ICI]")
+                + "  |  "
+                + part(self.out_of_sample_confidence_gap, "TEST dilimi"))
+        tail = (f"POZITIF = model fazla EMIN (sigma fazla kucuk), NEGATIF = "
+                f"fazla CEKINGEN. Esik {CONFIDENCE_GAP_ALARM:.2f} (mutlak). "
+                f"KAPI SARTI DEGIL - kapinin hicbir kosuluna girmez.")
+        loud = any(g is not None and abs(g.gap) > CONFIDENCE_GAP_ALARM
+                   for g in (self.out_of_sample_confidence_gap,
+                             self.confidence_gap))
+        if loud:
+            return f"DIKKAT - {head}{body}. {tail}"
+        return f"{head}{body}. {tail}"
 
     def _realized_band_line(self) -> str:
         """GERIYE donuk oranin BANDI - IKI TARAF AYRI AYRI. DUSURMEZ.
@@ -1046,6 +1165,9 @@ class ProofGateReport:
         lines.append(self._realized_band_line())
         lines.append(self._forward_sigma_line())
         lines.append(self._saturated_price_line())
+        # VOL REFERANSI GEREKTIRMEYEN SINAV EN SONDA VE AYRI: ustteki uc
+        # satir birer dis referansa dayaniyor, bu satir dayanmiyor.
+        lines.append(self._confidence_gap_line())
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [
@@ -1404,6 +1526,7 @@ def _live_module_thresholds() -> dict[str, object]:
         "proof_gate.BUCKET_BRIER_GAP": BUCKET_BRIER_GAP,
         "proof_gate.MODEL_CONFIDENCE_RATIO_ALARM":
             MODEL_CONFIDENCE_RATIO_ALARM,
+        "proof_gate.CONFIDENCE_GAP_ALARM": CONFIDENCE_GAP_ALARM,
         "calibration.CLOB_PRICE_TICK": calibration.CLOB_PRICE_TICK,
         "calibration.DEFAULT_HORIZON_S": calibration.DEFAULT_HORIZON_S,
         "calibration.DEFAULT_DECISION_LEAD_S":
@@ -1476,6 +1599,9 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "proof_gate.FRESH_BOOK_AGE_S": 2.0,
     "proof_gate.BUCKET_BRIER_GAP": 0.01,
     "proof_gate.MODEL_CONFIDENCE_RATIO_ALARM": 10.0,
+    # `guven - dogruluk` satirinin "DIKKAT" esigi. Buyutulurse gercek bir
+    # kalibrasyon sapmasi sakin bir satirda gecer.
+    "proof_gate.CONFIDENCE_GAP_ALARM": 0.05,
     "calibration.CLOB_PRICE_TICK": 0.001,
     "calibration.DEFAULT_HORIZON_S": 900,
     "calibration.DEFAULT_DECISION_LEAD_S": 30.0,
@@ -1880,6 +2006,8 @@ def run_proof_gate(
         out_of_sample_n=len(oos),
         out_of_sample_model_brier=oos_model,
         out_of_sample_market_brier=oos_market,
+        confidence_gap=confidence_gap(observations),
+        out_of_sample_confidence_gap=confidence_gap(oos),
         per_convention=MappingProxyType({
             name: (s.model_brier(), s.market_brier())
             for name, s in by_convention.items()

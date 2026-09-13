@@ -1669,3 +1669,105 @@ def test_both_new_lines_are_always_printed(tmp_path):
     assert sum(1 for x in text.splitlines()
                if "sigma GERIYE donuk bant" in x) == 1
     assert sum(1 for x in text.splitlines() if "doygun fiyat" in x) == 1
+
+
+# --- DOGRUDAN SINAV: guven - dogruluk, HICBIR VOL REFERANSI OLMADAN ------
+#
+# "sigma fazla kucuk mu" sorusu bir vol referansi olmadan da
+# cevaplanabilir ve bu, `Brier(c) = a(1-c)^2 + (1-a)c^2` ozdesliginin
+# dogrudan olcusudur (docs/ARASTIRMA_SECIM_YANLILIGI.md, D1: gercek
+# sigma'da ortalama guven 0.9224 ve dogruluk 0.9224, fark -0.0000).
+# POZITIF = model fazla EMIN, NEGATIF = fazla CEKINGEN.
+
+def test_the_confidence_gap_is_derived_from_the_observations_alone():
+    """Elle turetilmis deger; ciktidan OKUNMADI.
+
+    Dort gozlem: p = 0.9 / 0.9 / 0.8 / 0.6, sonuclar 1 / 0 / 1 / 1.
+    guven = (0.9 + 0.9 + 0.8 + 0.6) / 4 = 0.80
+    dogruluk: 1. dogru, 2. YANLIS, 3. dogru, 4. dogru = 0.75
+    bosluk = +0.05 -> model fazla EMIN.
+    """
+    from polybot.research.proof_gate import confidence_gap
+
+    rows = [_observation(model_prob=0.9, outcome=1),
+            _observation(model_prob=0.9, outcome=0),
+            _observation(model_prob=0.8, outcome=1),
+            _observation(model_prob=0.6, outcome=1)]
+    gap = confidence_gap(rows)
+    assert gap is not None
+    assert gap.n == 4
+    assert gap.confidence == pytest.approx(0.80)
+    assert gap.accuracy == pytest.approx(0.75)
+    assert gap.gap == pytest.approx(0.05)
+
+
+def test_a_timid_model_produces_a_negative_confidence_gap():
+    """Isaret IKI YONLU olmak zorunda: "fazla emin" ile "fazla cekingen"
+    ayni sayinin iki ucudur ve biri gorunmezse okuyan tek yonlu bir alet
+    sanir."""
+    from polybot.research.proof_gate import confidence_gap
+
+    rows = [_observation(model_prob=0.6, outcome=1) for _ in range(10)]
+    gap = confidence_gap(rows)
+    assert gap.gap == pytest.approx(-0.4)
+
+
+def test_the_confidence_gap_cannot_be_measured_without_observations():
+    from polybot.research.proof_gate import confidence_gap
+    assert confidence_gap([]) is None
+
+
+def test_the_confidence_gap_line_is_always_printed_with_both_scopes(tmp_path):
+    """Satirin YOKLUGU ile "olculdu ve sifir" ayni goruntuyu uretirdi.
+
+    IKI KAPSAM, IKI SAYI, HER BIRI KENDI `n`I ILE: tum gozlemler
+    (secim penceresi DAHIL) ve gercekten ornek-disi TEST dilimi. Tek
+    sayi basilsaydi okuyan hangi kume uzerinde durdugunu bilemezdi -
+    `Brier model` / `ornek disi Brier` ciftiyle ayni gerekce.
+    """
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "guven - dogruluk" in x)
+    assert f"n={report.sample_size}" in line
+    assert "TEST dilimi" in line
+    assert "kapi sartina GIRMEZ" in line.lower() or "KAPI SARTI DEGIL" in line
+
+
+def test_the_confidence_gap_line_gets_loud_when_it_is_big(tmp_path):
+    """Yeterince buyuk bir bosluk GURULTULU soylenmeli."""
+    from polybot.research.proof_gate import CONFIDENCE_GAP_ALARM
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "guven - dogruluk" in x)
+    gap = report.confidence_gap
+    assert gap is not None
+    if abs(gap.gap) > CONFIDENCE_GAP_ALARM:
+        assert line.startswith("DIKKAT")
+    else:
+        assert not line.startswith("DIKKAT")
+    # Esik HER DALDA satirda yazili: okuyan neye gore gurultulu
+    # oldugunu sormak zorunda kalmasin.
+    assert f"{CONFIDENCE_GAP_ALARM:.2f}" in line
+
+
+def test_the_confidence_gap_is_not_a_gate_condition(tmp_path):
+    """GORUNURLUK ALETI, KAPI SARTI DEGIL. Bosluk ne kadar buyurse
+    buyusun `passed` ve `failures` ondan ETKILENMEZ - satir yalnizca
+    GURULTULENIR."""
+    from polybot.research.proof_gate import ConfidenceGap
+
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.passed is True
+    loud = replace(report,
+                   confidence_gap=ConfidenceGap(600, 0.99, 0.50),
+                   out_of_sample_confidence_gap=ConfidenceGap(120, 0.99, 0.50))
+    line = next(x for x in loud.describe().splitlines()
+                if "guven - dogruluk" in x)
+    assert line.startswith("DIKKAT")
+    assert "+0.4900" in line
+    # KAPININ KARARI DEGISMEDI.
+    assert loud.passed is True
+    assert loud.failures == ()
+    assert not any("guven" in r for r in loud.reasons)
