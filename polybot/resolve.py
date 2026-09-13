@@ -3,8 +3,15 @@
 Kalibrasyonun tek gercek referansi budur: modelin %70 dedigi marketlerin
 gercekten %70'i "Up" kapandi mi sorusu ancak bu tablo doluysa sorulabilir.
 
-Toplayici sureciyle ayni arsiv dosyasini paylasmaz - `python -m polybot.resolve`
-toplayici DURUKKEN calisir (DuckDB yazma kolu surec disi ve tekelcidir).
+Bu modul IKI yerden kosar ve mantigi TEK KOPYADIR:
+
+  - `python -m polybot.resolve` (elle): kendi arsivini acar, yani toplayici
+    DURUKKEN calisir - DuckDB yazma kolu surec disi ve tekelcidir.
+  - `Collector._resolve_loop` (periyodik): toplayicinin ZATEN acik olan
+    arsivini kullanir, yani kilit sorunu yoktur.
+
+Tek fark arsiv cagrilarinin NEREDE kostugudur ve onu `call` parametresi
+tasir (bkz. `collect_resolutions`).
 """
 import argparse
 import asyncio
@@ -101,6 +108,16 @@ class CollectResult:
     # Soguk baslangic ("arsiv daha yeni") ile gercek ariza ("sema bozuldu")
     # ayrimi buna dayanir.
     oldest_pending_s: float = 0.0
+    # Tur BASINDA olculen: sonucu OLMASI GEREKEN (bitisinin uzerinden
+    # `older_than_s` gecmis) ama OLMAYAN market sayisi.
+    #
+    # BIR KOVA DEGILDIR, muhasebeye girmez: `requested` bunun ustune bir de
+    # yeniden kontrol penceresindeki (sonucu ZATEN olan) marketleri sayar.
+    # Ayri durmasinin sebebi ayri bir soruya cevap vermesi: `written`
+    # "bu turda ne topladim", bu ise "arsivde ne EKSIK". Kapsama kanit
+    # kapisinda `no_resolution` sebep sayacinin derinlerinde gorunur,
+    # yani DUSTUKTEN sonra; bu sayi dusmeden once gorunur.
+    pending_markets: int = 0
 
     def accounted(self) -> int:
         """Bir kovaya dusen slug sayisi. `requested` ile ayni olmali.
@@ -118,9 +135,20 @@ class CollectResult:
                 + self.failed_writes + self.missing)
 
 
+async def _here(fn, *args):
+    """Arsiv cagrisini OLAY DONGUSUNDE kosturur - `call`in varsayilani.
+
+    `python -m polybot.resolve` donguyu kimseyle paylasmaz, yani bloklamak
+    serbesttir. Toplayici surecinde DEGILDIR: orada `asyncio.to_thread`
+    gecilir (imzasi birebir ayni, bkz. `Collector.run_resolve_once`).
+    """
+    return fn(*args)
+
+
 async def collect_resolutions(client, config: Config, archive: Archive,
                               slugs: list[str],
-                              batch_size: int = BATCH_SIZE) -> CollectResult:
+                              batch_size: int = BATCH_SIZE,
+                              call=None) -> CollectResult:
     """Verilen slug'larin sonuclarini Gamma'dan alip arsivler.
 
     Yazilan sonucu, patlayan parca sayisini VE yazilamayan satir sayisini
@@ -129,11 +157,13 @@ async def collect_resolutions(client, config: Config, archive: Archive,
     istegin ya da tek bir event'in patlamasi digerlerini dusurmez - ama
     sayilir, cunku sifir sonuc tek basina bir ariza isareti degildir.
 
-    DuckDB yazimi BLOKLAR ve burada olay dongusunun icinde yapilir: bu modul
-    tek basina calisan bir giris noktasidir, donguyu paylastigi baska bir is
-    yoktur. Toplayici surecine gomulurse `asyncio.to_thread` gerekir
-    (bkz. `Collector._write`).
+    `call`: arsiv cagrisini saran await edilebilir (`call(fn, *args)`).
+    DuckDB yazimi BLOKLAR; bu modul tek basina kostugunda bloklamak
+    serbesttir ama toplayici surecinde AYNI dongude saniyede ~900 CLOB
+    mesaji ve 1 Hz defter ornekleme var. Varsayilan `_here` (dongude),
+    toplayicinin gectigi `asyncio.to_thread` (ayri is parcaciginda).
     """
+    call = call or _here
     written = 0
     unchanged = 0
     conflicts = 0
@@ -191,7 +221,7 @@ async def collect_resolutions(client, config: Config, archive: Archive,
                     unparseable += 1
                 continue
             try:
-                inserted = archive.write_resolution(r)
+                inserted = await call(archive.write_resolution, r)
             except Exception:
                 # Tek satirin yazimi patlarsa geri kalan sonuclar yazilsin -
                 # ama sayilsin: hepsi patlarsa tur sessizce "0 yazildi" derdi.
@@ -316,10 +346,34 @@ def _oldest_pending_age_s(archive: Archive) -> float:
     return max(0.0, utc_now().timestamp() - rows[0][0])
 
 
+def _pending_count(archive: Archive, older_than_s: int) -> int:
+    """Sonucu OLMASI GEREKEN ama olmayan market sayisi.
+
+    Olcut `_pending_slugs`in ILK kumesiyle AYNI: bitisinin uzerinden
+    `older_than_s` gecmis ve hic sonucu olmayan marketler. Heniz sirasi
+    gelmemis (UMA payi dolmamis) market BU SAYIYA GIRMEZ - girseydi sayi
+    hicbir zaman sifir olmaz ve "kapsama dusuyor" isareti olarak
+    kullanilamazdi.
+
+    `_pending_slugs`in DONDURDUGU liste bu sayidan BUYUKTUR: o liste
+    yeniden kontrol penceresindeki (sonucu ZATEN olan) marketleri de
+    icerir. Ikisi ayri soru, bu yuzden ayri sorgu.
+    """
+    now = utc_now().timestamp()
+    rows = archive.query_params(
+        "SELECT count(*) FROM markets m "
+        "WHERE epoch(m.range_end) <= ? "
+        "  AND NOT EXISTS (SELECT 1 FROM resolutions r "
+        "                  WHERE r.market_id = m.market_id)",
+        [now - older_than_s])
+    return int(rows[0][0]) if rows and rows[0][0] is not None else 0
+
+
 async def backfill(archive: Archive, config: Config,
                    older_than_s: int = DEFAULT_BACKFILL_DELAY_S,
                    client=None, batch_size: int = BATCH_SIZE,
-                   recheck_window_s: int = DEFAULT_RECHECK_WINDOW_S) -> CollectResult:
+                   recheck_window_s: int = DEFAULT_RECHECK_WINDOW_S,
+                   call=None) -> CollectResult:
     """Sonucu eksik marketleri tamamlar, yakin gecmistekileri yeniden kontrol eder.
 
     `collect_resolutions`'in sonucunu OLDUGU GIBI gecirir: ariza sayaclari
@@ -327,26 +381,106 @@ async def backfill(archive: Archive, config: Config,
 
     `client` verilmezse kendi HTTP istemcisini acar; test ve cagiran taraf
     kendi istemcisini gecirebilir.
+
+    `call`: arsiv cagrilarini saran await edilebilir (bkz.
+    `collect_resolutions`). SORGULAR da bloklar - `_pending_slugs` butun
+    `markets` tablosunu tariyor - yani yalnizca yazimi sarmalamak
+    yetmezdi.
     """
-    oldest_pending_s = _oldest_pending_age_s(archive)
-    slugs = _pending_slugs(archive, older_than_s, recheck_window_s)
+    call = call or _here
+    oldest_pending_s = await call(_oldest_pending_age_s, archive)
+    # TUR BASINDA olculur, sonunda DEGIL: turun kendi yazimlari sayiyi
+    # dusurseydi "arsivde ne eksik" ile "bu turda ne topladim" ayni alana
+    # yazilmis olurdu ve eksigin BUYUDUGU hic gorunmezdi.
+    pending_markets = await call(_pending_count, archive, older_than_s)
+    slugs = await call(_pending_slugs, archive, older_than_s, recheck_window_s)
     if not slugs:
+        # OLCULER BU YOLDA DA TASINIR. Eskiden `oldest_pending_s`
+        # hesaplanip ATILIYORDU: bitisi UMA payinin icinde kalan bir
+        # bekleyen market varken tur "0" diyordu - olculmemis degil,
+        # SIFIR. Iki gerceklik, tek sayi.
         return CollectResult(requested=0, written=0, unchanged=0,
                              conflicts=0, failed_batches=0, failed_writes=0,
                              unparseable=0, not_resolved_yet=0, missing=0,
-                             unprocessed=0)
+                             unprocessed=0,
+                             oldest_pending_s=oldest_pending_s,
+                             pending_markets=pending_markets)
     # "sonucu eksik" DEMEZ: bu liste sonucu olmayanlar ILE yeniden kontrol
     # penceresindeki (sonucu ZATEN olan) marketlerin toplamidir.
     log.info("sorulacak market: %d (sonucu olmayanlar + yeniden kontrol "
              "penceresi)", len(slugs))
     if client is not None:
         result = await collect_resolutions(client, config, archive, slugs,
-                                           batch_size)
+                                           batch_size, call=call)
     else:
         async with httpx.AsyncClient(timeout=25) as owned:
             result = await collect_resolutions(owned, config, archive, slugs,
-                                               batch_size)
-    return replace(result, oldest_pending_s=oldest_pending_s)
+                                               batch_size, call=call)
+    return replace(result, oldest_pending_s=oldest_pending_s,
+                   pending_markets=pending_markets)
+
+
+# Alarm SEBEP KODLARI. Kod, CLI'in bastigi cumleden AYRI durur: cumleyi
+# elle kosan insan okur, kodu panoda arka planda kosan tur gosterir.
+ALARM_CONFLICT = "conflict"              # arsiv upstream ile CELISIYOR
+ALARM_UNPARSEABLE = "unparseable"        # "resolved" ama sonuc OKUNAMADI
+ALARM_NO_ANSWER = "no_answer"            # HICBIR slug cevap almadi
+ALARM_UNKNOWN_STATUS = "unknown_status"  # daha once GORULMEMIS durum degeri
+ALARM_ALL_PENDING = "all_pending"        # hepsi cozulmemis VE en eskisi bayat
+ALARM_ACCOUNTING = "accounting"          # sayilmayan bir dal var
+RERUN_FAILED_BATCHES = "failed_batches"
+RERUN_FAILED_WRITES = "failed_writes"
+
+
+def alarm_reasons(result: CollectResult) -> tuple[str, ...]:
+    """INSAN ISI olan durumlarin sebep kodlari (CLI cikis biti 4).
+
+    KOSULLAR TEK YERDE. `resolve` artik iki yerden kosuyor - elle ve
+    toplayicinin icindeki periyodik gorevden - ve elle kosan insan
+    `*** CATISMA ***` satirini ekranda gorur, arka planda kosan turun
+    ciktisini ise kimse gormez. Kosullar iki yere kopyalansaydi biri
+    degistiginde oteki sessizce eski kurala gore karar verirdi; panonun
+    "sessiz" demesi icin CLI'in "alarm" demesi yetmezdi.
+
+    `result.requested` sarti olan dallar BILEREK oyle: sorulan market
+    yokken "hicbiri cevap vermedi" ya da "hepsi cozulmemis" demek,
+    bosta gecen bir turu ariza gibi gostermek olurdu.
+    """
+    reasons = []
+    if result.conflicts:
+        reasons.append(ALARM_CONFLICT)
+    if result.unparseable:
+        reasons.append(ALARM_UNPARSEABLE)
+    # SINIR alarmlari. Esik uydurulmuyor: "hepsi" bir sinirdir ve Faz 1'de
+    # gercekten yasanmis arizanin imzasidir.
+    if result.requested and result.missing == result.requested:
+        reasons.append(ALARM_NO_ANSWER)
+    if result.unknown_statuses:
+        reasons.append(ALARM_UNKNOWN_STATUS)
+    # HEPSI cozulmemis + bekleyenlerin en eskisi COKTAN gecmis: bu artik
+    # gecikme degil. Yas kontrolu SOGUK BASLANGICI disarida birakir.
+    if (result.requested and result.not_resolved_yet == result.requested
+            and result.oldest_pending_s >= STALE_PENDING_S):
+        reasons.append(ALARM_ALL_PENDING)
+    if result.accounted() + result.unprocessed != result.requested:
+        reasons.append(ALARM_ACCOUNTING)
+    return tuple(reasons)
+
+
+def rerun_reasons(result: CollectResult) -> tuple[str, ...]:
+    """Turu TEKRAR KOSTURMAK gereken durumlarin sebep kodlari (cikis biti 1).
+
+    Alarmdan AYRI: burada yapilacak sey beklemek ve tekrar denemektir,
+    orada bir insanin karar vermesi. Tek listeye toplansalardi otomasyon
+    "tekrar kos" ile "tekrar kosmak gecmez"i ayirt edemezdi - cikis
+    kodunun bit maskesi olmasinin sebebi de bu.
+    """
+    reasons = []
+    if result.failed_batches:
+        reasons.append(RERUN_FAILED_BATCHES)
+    if result.failed_writes:
+        reasons.append(RERUN_FAILED_WRITES)
+    return tuple(reasons)
 
 
 def main() -> None:
@@ -427,10 +561,23 @@ def main() -> None:
             print(f"kontrol EDILMEYEN: {result.unprocessed} market "
                   f"({result.failed_batches} parca cevap alamadi)")
 
-    rerun = False        # bit 0: tur eksik, tekrar kosulmali
-    alarm = False        # bit 2: insan bakmali, tekrar kosmak gecmez
+    # KOSULLAR BURADA DEGIL: `alarm_reasons`/`rerun_reasons` tek kopyadir
+    # ve ayni karari toplayicinin periyodik turu da okur. Burada yalnizca
+    # o kararin INSAN CUMLESI yazilir.
+    alarms = alarm_reasons(result)
+    reruns = rerun_reasons(result)
+    rerun = bool(reruns)     # bit 0: tur eksik, tekrar kosulmali
+    alarm = bool(alarms)     # bit 2: insan bakmali, tekrar kosmak gecmez
+    # HANGI SEBEP ICIN CUMLE KURULDUGU SAYILIR. Kosullar ayri bir
+    # fonksiyona tasinmakla bir risk acildi: `alarm_reasons`a yeni bir
+    # kod eklenip buraya cumle yazilmazsa arac sifir DISI bir kodla
+    # cikar ve EKRANA HICBIR SEY YAZMAZDI - "bir sey yanlis ama ne
+    # oldugunu soylemiyorum" en kotu alarm seklidir. Kosul ile cumlenin
+    # birlikte durdugu eski halde bu mumkun degildi.
+    explained = set()
 
-    if result.conflicts:
+    if ALARM_CONFLICT in alarms:
+        explained.add(ALARM_CONFLICT)
         # Bilesendeki TEK "insan gercekten harekete gecmeli" sinyali; en
         # sessizi olamaz.
         print(f"*** CATISMA: {result.conflicts} market icin arsivdeki sonuc "
@@ -438,20 +585,18 @@ def main() -> None:
         print("    Arsivdeki satirlar KORUNDU. Kalibrasyonun tek referansi "
               "bu tablo; hangisinin dogru olduguna insan karar vermeli "
               "(slug ve iki sonuc icin loglara bakin).")
-        alarm = True
-    if result.unparseable:
+    if ALARM_UNPARSEABLE in alarms:
+        explained.add(ALARM_UNPARSEABLE)
         print(f"OKUNAMAYAN SONUC: {result.unparseable} market'in sonucu "
               "cikarilamadi (beklenmeyen bicim)")
         print("    Gamma alan bicimi degismis olabilir; bu haliyle arsive "
               "yeni sonuc GIRMIYOR.")
-        alarm = True
-    # SINIR alarmlari. Esik uydurmuyoruz: "hepsi" bir sinirdir ve ikisi de
-    # Faz 1'de gercekten yasanmis arizanin imzasidir.
-    if result.requested and result.missing == result.requested:
+    if ALARM_NO_ANSWER in alarms:
+        explained.add(ALARM_NO_ANSWER)
         print("*** HICBIR SLUG CEVAP ALMADI: slug semasi degismis olabilir, "
               "arsiv bu haliyle hic buyumez ***")
-        alarm = True
-    if result.unknown_statuses:
+    if ALARM_UNKNOWN_STATUS in alarms:
+        explained.add(ALARM_UNKNOWN_STATUS)
         # Hangi degerin "bekliyor" demek oldugunu hala BILMIYORUZ; bilmedigimizi
         # iddia da etmiyoruz. Yalnizca DAHA ONCE GORULMEMIS bir deger ortaya
         # cikti: kismi bir yeniden adlandirma boylece sessiz kalamaz.
@@ -459,33 +604,34 @@ def main() -> None:
               f"{', '.join(result.unknown_statuses)} ***")
         print("    Gamma 'resolved' yerine baska bir deger yayiyor olabilir. "
               "Normalse KNOWN_STATUSES'e eklenmeli (once dogrulanarak).")
-        alarm = True
-    # HEPSI cozulmemis + bekleyenlerin en eskisi COKTAN gecmis: bu artik
-    # gecikme degil. Yas kontrolu SOGUK BASLANGICI disarida birakir - yeni
-    # bir arsivde birkac market'in heniz cozulmemis olmasi normaldir ve ilk
-    # kosuda alarm ureten bir arac, operatore alarmlarini yok saymayi ogretir.
-    if (result.requested and result.not_resolved_yet == result.requested
-            and result.oldest_pending_s >= STALE_PENDING_S):
+    if ALARM_ALL_PENDING in alarms:
+        explained.add(ALARM_ALL_PENDING)
         hours = result.oldest_pending_s / 3600
         print("*** MARKETLERIN HEPSI 'heniz cozulmemis' gorunuyor ve en "
               f"eskisi {hours:.1f} saattir bekliyor: 'resolved' durum degeri "
               "degismis olabilir ***")
-        alarm = True
-    if result.failed_batches:
+    if RERUN_FAILED_BATCHES in reruns:
+        explained.add(RERUN_FAILED_BATCHES)
         print(f"BASARISIZ PARCA: {result.failed_batches} istek Gamma'dan "
               "cevap alamadi - bu turda eksik sonuc var, tekrar kosulmali")
-        rerun = True
-    if result.failed_writes:
+    if RERUN_FAILED_WRITES in reruns:
+        explained.add(RERUN_FAILED_WRITES)
         # Parca arizasindan AYRI bildirilir: biri agi, digeri arsivi isaret
         # eder ve yapilacak sey farklidir.
         print(f"YAZILAMAYAN SATIR: {result.failed_writes} sonuc ayristirildi "
               "ama arsive yazilamadi - disk ya da sema sorunu olabilir")
-        rerun = True
-    if result.accounted() + result.unprocessed != result.requested:
+    if ALARM_ACCOUNTING in alarms:
+        explained.add(ALARM_ACCOUNTING)
         print(f"*** MUHASEBE TUTMUYOR: sorulan {result.requested}, "
               f"kovalar {result.accounted()}, islenmeyen {result.unprocessed} "
               "- sayilmayan bir dal var ***")
-        alarm = True
+    unexplained = [r for r in (*alarms, *reruns) if r not in explained]
+    if unexplained:
+        print("*** CUMLESI YAZILMAMIS ALARM SEBEBI: "
+              f"{', '.join(unexplained)} ***")
+        print("    Bu kod `alarm_reasons`/`rerun_reasons` icinde var ama "
+              "burada aciklanmiyor; sebep kodunu ekleyen degisiklik "
+              "insan cumlesini yazmayi unutmus.")
     if rerun or alarm:
         print("(ayrinti icin loglara bakin)")
         raise SystemExit((1 if rerun else 0) | (4 if alarm else 0))

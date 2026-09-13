@@ -1297,3 +1297,219 @@ async def test_duplicate_slug_breaks_accounting_loudly(tmp_path, caplog):
     assert result.accounted() + result.unprocessed != result.requested
     assert "MUHASEBE TUTMUYOR" in caplog.text          # sessiz degil
     a.close()
+
+
+# --- toplayici sureci icinden kosmak ------------------------------------
+# `resolve` artik iki yerden kosuyor: elle (`main`) ve toplayicinin
+# icindeki periyodik gorevden. IKI KOPYA OLMAMASI icin ortak yol tektir;
+# tek fark ARSIV CAGRILARININ NEREDE kostugudur.
+
+async def test_archive_calls_go_through_the_given_wrapper(tmp_path):
+    """`call`, arsiv cagrisini saran await edilebilir.
+
+    Toplayici surecinde DuckDB yazimi olay dongusunu BLOKLAR: saniyede
+    ~900 CLOB mesaji akarken milisaniyelerce durmak tuketiciyi
+    yavaslatir ve sunucu yavas tuketiciyi `1013` ile atar. Sarmalayici
+    olmadan bu modul toplayiciya gomulemez - `collect_resolutions`in
+    kendi docstring'i bunu zaten soyluyordu.
+    """
+    a = Archive(tmp_path)
+    seen = []
+
+    async def call(fn, *args):
+        seen.append(fn.__name__)
+        return fn(*args)
+
+    slugs = [e["slug"] for e in _events()]
+    result = await collect_resolutions(_GammaClient(), _config(), a, slugs,
+                                       call=call)
+
+    assert result.written == len(slugs)
+    # HER yazim sarmalayicidan gecmeli: biri kacarsa dongu o kadar durur.
+    assert seen == ["write_resolution"] * len(slugs)
+    a.close()
+
+
+async def test_backfill_routes_its_queries_through_the_wrapper(tmp_path, monkeypatch):
+    """Sorgular da BLOKLAR: `_pending_slugs` butun `markets` tablosunu tarar.
+
+    Yazimi sarmalayip sorguyu dongude birakmak, 1.800 marketlik bir
+    taramayi olay dongusune birakirdi - defter ornekleme kadansi tam da
+    orada kayardi.
+    """
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    a.flush()
+    _freeze(monkeypatch, max(m.range_end for m in markets) + timedelta(hours=2))
+    seen = []
+
+    async def call(fn, *args):
+        seen.append(fn.__name__)
+        return fn(*args)
+
+    await backfill(a, _config(), client=_GammaClient(), call=call)
+
+    assert "_pending_slugs" in seen, "bekleyen market sorgusu dongude kaldi"
+    assert "_pending_count" in seen
+    assert "_oldest_pending_age_s" in seen
+    assert "write_resolution" in seen
+    a.close()
+
+
+async def test_backfill_counts_markets_that_should_have_a_resolution(
+        tmp_path, monkeypatch):
+    """KAPSAMANIN ONCU GOSTERGESI: bitmis ama sonucu olmayan market sayisi.
+
+    Kapsama kanit kapisinda olculuyor ve orada `no_resolution` bir sebep
+    sayacinin derinlerinde duruyor. Bu sayi, kapsama duSMEDEN once
+    gorunen tek isaret.
+    """
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    a.flush()
+    _freeze(monkeypatch, max(m.range_end for m in markets) + timedelta(hours=2))
+
+    before = await backfill(a, _config(), client=_GammaClient(fail_on=[
+        m.slug for m in markets]), batch_size=99)
+    assert before.pending_markets == len(markets)
+
+    after = await backfill(a, _config(), client=_GammaClient())
+    assert after.pending_markets == len(markets), (
+        "sayim tur BASINDA yapilir: turun kendi yazimlari sayiyi "
+        "dusurseydi 'bu turda ne buldum' ile 'arsivde ne eksik' ayni "
+        "alana yazilmis olurdu")
+
+    idle = await backfill(a, _config(), client=_GammaClient())
+    assert idle.pending_markets == 0
+    a.close()
+
+
+async def test_an_idle_round_still_reports_the_pending_age(tmp_path, monkeypatch):
+    """Sorulacak market yokken de olculer TASINIR.
+
+    Eskiden `oldest_pending_s` bu yolda hesaplanip ATILIYORDU: bitisi
+    UMA payinin icinde kalan (yani heniz sorulamayan) bekleyen bir
+    market varken tur "0" diyordu - olculmemis degil, SIFIR.
+    """
+    a = Archive(tmp_path)
+    markets = _seed_markets(a)
+    a.flush()
+    # Marketler bitti ama UMA payi (older_than_s) daha dolmadi.
+    latest = max(m.range_end for m in markets)
+    oldest = min(m.range_end for m in markets)
+    now = latest + timedelta(seconds=60)
+    _freeze(monkeypatch, now)
+
+    result = await backfill(a, _config(), older_than_s=3600,
+                            client=_GammaClient())
+
+    assert result.requested == 0
+    assert result.oldest_pending_s == pytest.approx(
+        (now - oldest).total_seconds(), abs=1)
+    # ...ama "sonucu OLMASI GEREKEN" sayisi sifirdir: heniz sirasi gelmedi.
+    assert result.pending_markets == 0
+    a.close()
+
+
+# --- CLI'in alarm KARARI tek yerde --------------------------------------
+
+def test_the_cli_alarm_conditions_are_a_reusable_function(monkeypatch, tmp_path, capsys):
+    """`main`in bastigi her alarmin bir SEBEP KODU var ve kod tek yerde.
+
+    Toplayicinin icindeki periyodik tur, CLI kadar GURULTULU olmali:
+    elle kosan insan `OKUNAMAYAN SONUC` satirini gorur, arka planda kosan
+    tur icin o satiri gorecek kimse yoktur. Kosullar iki yere
+    kopyalansaydi biri degistiginde oteki sessizce eski kurala gore
+    karar verirdi - bu kod tabaninin tekrar tekrar bulunan kusuru.
+    """
+    from polybot.resolve import alarm_reasons, rerun_reasons
+
+    clean = _result(requested=10, written=10)
+    assert alarm_reasons(clean) == ()
+    assert rerun_reasons(clean) == ()
+
+    assert alarm_reasons(_result(requested=1, conflicts=1)) == ("conflict",)
+    assert alarm_reasons(_result(requested=1, unparseable=1)) == ("unparseable",)
+    assert alarm_reasons(_result(requested=3, missing=3)) == ("no_answer",)
+    assert alarm_reasons(
+        _result(requested=1, written=1,
+                unknown_statuses=("finalized",))) == ("unknown_status",)
+    assert alarm_reasons(_result(requested=5, not_resolved_yet=5,
+                                 oldest_pending_s=8 * 3600)) == ("all_pending",)
+    assert alarm_reasons(_result(requested=100, written=10)) == ("accounting",)
+    assert rerun_reasons(_result(requested=10, failed_batches=1,
+                                 unprocessed=10)) == ("failed_batches",)
+    assert rerun_reasons(_result(requested=10, written=9,
+                                 failed_writes=1)) == ("failed_writes",)
+
+    # ...ve CLI GERCEKTEN bu fonksiyonlari kullanir: kosullar orada
+    # kopyalanmis olsaydi asagidaki yama hicbir seyi degistirmezdi.
+    import polybot.resolve as resolve
+    monkeypatch.setattr(resolve, "alarm_reasons", lambda r: ())
+    monkeypatch.setattr(resolve, "rerun_reasons", lambda r: ())
+
+    async def _fake(*a, **kw):
+        return _result(requested=10, written=9, conflicts=1, failed_batches=1,
+                       unprocessed=0)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+    _run_main(monkeypatch, tmp_path)         # SystemExit ATMAMALI
+
+
+def test_a_reason_code_without_a_sentence_is_reported_not_swallowed(
+        monkeypatch, tmp_path, capsys):
+    """OZ-INCELEMEDE BULUNAN SESSIZLIK (bu diffin kendi actigi).
+
+    Kosullar `alarm_reasons`a tasininca kosul ile INSAN CUMLESI ayri
+    yerlere dustu. `alarm_reasons`a yeni bir kod eklenip `main`e cumle
+    yazilmazsa arac sifir DISI bir kodla cikardi ve ekrana o sebep
+    hakkinda TEK KELIME yazmazdi: "bir sey yanlis ama ne oldugunu
+    soylemiyorum". Kosul ile cumlenin birlikte durdugu eski halde bu
+    mumkun degildi.
+    """
+    import polybot.resolve as resolve
+
+    monkeypatch.setattr(resolve, "alarm_reasons",
+                        lambda r: ("gamma_moved_to_graphql",))
+
+    async def _fake(*a, **kw):
+        return _result(requested=10, written=10)
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit as exc:
+        assert exc.code & 4
+    else:
+        raise AssertionError("aciklanmamis alarm sessizce gecti")
+    out = capsys.readouterr().out
+    assert "gamma_moved_to_graphql" in out
+    assert "CUMLESI YAZILMAMIS" in out
+
+
+def test_every_reason_code_the_cli_can_raise_has_a_sentence(
+        monkeypatch, tmp_path, capsys):
+    """Bugun tanimli HER sebep kodunun bir cumlesi VAR.
+
+    Ustteki test bosluğu GURULTULU yapiyor; bu test bugun bosluk
+    OLMADIGINI olcuyor. Ikisi ayri soru: biri "kacarsa gorur muyuz",
+    oteki "su an kacan var mi".
+    """
+    import polybot.resolve as resolve
+
+    alarms = tuple(v for k, v in vars(resolve).items()
+                   if k.startswith("ALARM_"))
+    reruns = tuple(v for k, v in vars(resolve).items()
+                   if k.startswith("RERUN_"))
+    assert len(alarms) + len(reruns) >= 8, (alarms, reruns)
+    monkeypatch.setattr(resolve, "alarm_reasons", lambda r: alarms)
+    monkeypatch.setattr(resolve, "rerun_reasons", lambda r: reruns)
+
+    async def _fake(*a, **kw):
+        return _result(requested=10, written=10, unknown_statuses=("x",))
+    monkeypatch.setattr(resolve, "backfill", _fake)
+
+    try:
+        _run_main(monkeypatch, tmp_path)
+    except SystemExit:
+        pass
+    assert "CUMLESI YAZILMAMIS" not in capsys.readouterr().out
