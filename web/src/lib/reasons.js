@@ -22,6 +22,13 @@ const TEXT = {
   vol_unavailable: "volatilite tahmin edilemedi",
   bad_sigma: "volatilite geçersiz",
   zero_sigma: "volatilite sıfır — donmuş feed kesin fiyat üretirdi",
+  // MUTLAK taban, bir ORAN DEĞİL. Eski sebep (`sigma_far_from_realized`)
+  // sigma'yı GERİYE dönük gerçekleşmiş sigma'ya oranlıyordu ve yanlış
+  // eksendeydi: kümelenme varken o referans, fiyatlamanın ihtiyacı olanı
+  // 1,13-1,78 kat şişiriyor, yani guard tam da sıçrama sonrası sakinleşmiş
+  // marketleri düşürüyordu. Bkz. `fair_value.MIN_SIGMA_PER_SQRT_S`.
+  sigma_below_floor:
+    "volatilite mutlak tabanın altında (yıllık %1) — akış düz, piyasa değil",
   sparse_window: "kapanış penceresi seyrek örneklendi",
   no_observed_ticks: "kapanış penceresi açık ama içinde tek gözlem yok",
   bad_observed_price: "kapanış penceresinde geçersiz fiyat",
