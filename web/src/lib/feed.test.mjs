@@ -10,7 +10,8 @@ import { test } from "node:test";
 
 import {
   BOOK_STALE_S, EXPECTED_STATUS_SCHEMA, HEADER_SEVERITY, PRICE_STALE_S,
-  bookFreezeCell, clobCell, headerStatus, lossCell, rtdsConnectCell,
+  bookFreezeCell, clobCell, headerStatus, lossCell, resolveAlarms,
+  resolveCell, resolveConflictCell, resolvePendingCell, rtdsConnectCell,
   rtdsRestartCell, spotCell, twapWindowCell,
 } from "./feed.js";
 import { LIVE, ENDED, PENDING, marketState, pickDefault } from "./market.js";
@@ -393,6 +394,17 @@ const base = () => ({
       twap_window_measured: 12, twap_window_assumed: 0,
       twap_window_assumed_by_reason: {},
       book_stale_drops: 0, books_open: 6, tokens_without_book: 0,
+      // SONUC TOPLAMA saglikli: son tur 2 dakika once TAM kosdu, 1504
+      // market soruldu (48 yeni + 1456 dogrulandi) - olculen ikinci
+      // elle kosumun sayilari.
+      resolve_interval_s: 900, resolve_runs_ok: 4, resolve_runs_partial: 0,
+      resolve_runs_failed: 0, resolve_runs_skipped_guard: 0,
+      resolve_last_age_s: 120, resolve_last_ok_age_s: 120,
+      resolve_last_requested: 1504, resolve_last_written: 48,
+      resolve_last_unchanged: 1456, resolve_last_conflicts: 0,
+      resolve_last_failed_batches: 0, resolve_last_failed_writes: 0,
+      resolve_last_alarms: [], resolve_conflicts_total: 0,
+      resolve_pending_markets: 12,
     },
   },
 });
@@ -408,10 +420,25 @@ const SETUPS = {
     c.health.collector.dropped_rows = { books: 1240 };
     return c;
   },
+  sonuc_catismasi: (c) => {
+    c.health.collector.resolve_conflicts_total = 3;
+    c.health.collector.resolve_last_conflicts = 3;
+    c.health.collector.resolve_last_alarms = ["conflict"];
+    return c;
+  },
+  sonuc_alarmi: (c) => {
+    c.health.collector.resolve_last_alarms = ["unparseable"];
+    return c;
+  },
   twap_varsayim: (c) => {
     c.health.collector.twap_window_measured = 0;
     c.health.collector.twap_window_assumed = 12;
     c.health.collector.twap_window_assumed_by_reason = { no_config: 12 };
+    return c;
+  },
+  sonuc_toplanmiyor: (c) => {
+    c.health.collector.resolve_last_ok_age_s = 6 * 3600;
+    c.health.collector.resolve_last_age_s = 6 * 3600;
     return c;
   },
   spot_sustu: (c) => { c.health.last_price_ts = ago(600); return c; },
@@ -738,4 +765,182 @@ test("kilit sinyali yoksa baslik kilit CUMLESI kurmaz", () => {
   const st = headerStatus(health, true, NOW, { locked: false });
   assert.equal(st.id, "arsivliyor");
   assert.equal(st.detail, null);
+});
+
+// --- SONUC TOPLAMA: kapsamanin sessizce coktugu yer -------------------
+//
+// Olculdu: iki elle kosumdan ONCE arsivde 1548 markete karsilik yalnizca
+// 76 sonuc vardi ve kanit kapisinin kapsamasi 296 markette
+// `no_resolution` yuzunden dusuyordu. Arsiv sayaclari bunu HIC
+// gosteremez - defter ve fiyat akarken baslik "arsivliyor" der.
+
+const resolving = (over = {}) => ({
+  resolve_interval_s: 900, resolve_runs_ok: 4, resolve_runs_partial: 0,
+  resolve_runs_failed: 0, resolve_runs_skipped_guard: 0,
+  resolve_last_age_s: 120, resolve_last_ok_age_s: 120,
+  resolve_last_requested: 1504, resolve_last_written: 48,
+  resolve_last_unchanged: 1456, resolve_last_conflicts: 0,
+  resolve_last_failed_batches: 0, resolve_last_failed_writes: 0,
+  resolve_last_alarms: [], resolve_conflicts_total: 0,
+  resolve_pending_markets: 12, uptime_s: 7200,
+  ...over,
+});
+
+test("'hic kosmadi' ile 'kosdu, yeni sonuc yok' AYNI CUMLEYI kurmaz", () => {
+  // Ucu de "0 yeni sonuc" uretir; ayni cumleye cokerlerse insanin
+  // gordugu surum en sakin olani olur.
+  const never = resolveCell(resolving({
+    resolve_runs_ok: 0, resolve_last_age_s: null,
+    resolve_last_ok_age_s: null, resolve_last_requested: null,
+    resolve_last_written: null, resolve_last_unchanged: null,
+    resolve_pending_markets: null, uptime_s: 7200,
+  }));
+  const idle = resolveCell(resolving({
+    resolve_last_requested: 0, resolve_last_written: 0,
+    resolve_last_unchanged: 0,
+  }));
+  const confirmed = resolveCell(resolving({ resolve_last_written: 0 }));
+
+  assert.notEqual(never.text, idle.text);
+  assert.notEqual(idle.text, confirmed.text);
+  assert.equal(never.never, true);
+  assert.equal(never.warn, true, "pay bitmisken 'hic kosmadi' sakin olamaz");
+  assert.equal(idle.warn, false);
+  assert.match(idle.text, /sorulacak market yoktu/);
+  // "1504 market kontrol edildi, hepsi dogrulandi" bir SAGLIK isaretidir.
+  assert.match(confirmed.text, /1456/);
+  assert.equal(confirmed.warn, false);
+});
+
+test("yeni ayaga kalkmis toplayici 'hic kosmadi' diye suclanmaz", () => {
+  // Dongu ONCE bekler sonra kosar: ilk periyot boyunca tur olmamasi
+  // NORMALDIR. Pay bitince "henuz" biter.
+  const starting = resolveCell(resolving({
+    resolve_runs_ok: 0, resolve_last_age_s: null,
+    resolve_last_ok_age_s: null, resolve_last_requested: null,
+    uptime_s: 60,
+  }));
+  assert.equal(starting.warn, false);
+  assert.match(starting.text, /henüz/);
+});
+
+test("kosuyor ama TAM kosmuyor: bayatlik yasa BAGLI, sayiya degil", () => {
+  // Kumulatif `resolve_runs_ok` "su an kosuyor mu" sorusuna cevap
+  // veremez: 9 saat once 4 kez kosmus bir toplayici da 4 gosterir.
+  const stale = resolveCell(resolving({
+    resolve_last_age_s: 6 * 3600, resolve_last_ok_age_s: 6 * 3600,
+  }));
+  assert.equal(stale.stale, true);
+  assert.equal(stale.warn, true);
+  // Esik toplayicinin KENDI periyodundan turer: periyot buyurse ayni
+  // yas artik bayat sayilmaz.
+  const slow = resolveCell(resolving({
+    resolve_interval_s: 8 * 3600,
+    resolve_last_age_s: 6 * 3600, resolve_last_ok_age_s: 6 * 3600,
+  }));
+  assert.equal(slow.stale, false);
+});
+
+test("atlanan ve patlayan turlar, kosmus turlarin arkasina saklanmaz", () => {
+  // UC AYRI SEBEP, UC AYRI CUMLE - hicbiri "4 tur kosdu"nun icinde
+  // erimez.
+  assert.match(resolveCell(resolving({ resolve_runs_skipped_guard: 7 })).text,
+    /7 tur atlandı/);
+  assert.match(resolveCell(resolving({ resolve_runs_failed: 2 })).text,
+    /2 tur başarısız/);
+  assert.match(resolveCell(resolving({ resolve_runs_partial: 3 })).text,
+    /3 tur eksik/);
+});
+
+test("GECMISTEKI tek bir ariza, SIMDIKI ZAMAN cumlesini yanik birakamaz", () => {
+  // KENDI DIFFIMDE BULUNAN SESSIZLIK. Sayaclar MONOTON: `resolve_runs_
+  // failed: 2` bir kez olustuktan sonra surec omru boyunca duruyor.
+  // Hucre bu sayiya uyari baglasaydi baslik "sonuç toplanmıyor" diye
+  // - SIMDIKI ZAMAN - sonsuza kadar yazardi ve o cumle yanikken
+  // GERCEK bir durus ondan ayirt edilemezdi.
+  const recovered = resolving({
+    resolve_runs_failed: 2, resolve_runs_skipped_guard: 7,
+    resolve_runs_partial: 3, resolve_last_ok_age_s: 30,
+    resolve_last_age_s: 30,
+  });
+  assert.equal(resolveCell(recovered).warn, false);
+  const ctx = base();
+  Object.assign(ctx.health.collector, recovered);
+  assert.equal(of(ctx).id, "arsivliyor");
+  // ...ama sayilar KAYBOLMAZ: uyarinin sebebi onlarda.
+  assert.match(resolveCell(recovered).text, /7 tur atlandı/);
+
+  // Ariza SURUYORSA tazelik zaten vurur: atlamalar birikince
+  // `resolve_last_ok_age_s` buyur.
+  const stuck = resolving({
+    resolve_runs_skipped_guard: 40, resolve_last_ok_age_s: 6 * 3600,
+    resolve_last_age_s: 6 * 3600,
+  });
+  assert.equal(resolveCell(stuck).warn, true);
+});
+
+test("yayinlanmamis sonuc sayaclari 'hic kosmadi' diye okunamaz", () => {
+  // Bu alanlari HIC bilmeyen (eski) bir toplayici ile GERCEKTEN hic
+  // kosmamis bir toplayici AYRI gerceklikler.
+  const cell = resolveCell({ status_schema: EXPECTED_STATUS_SCHEMA });
+  assert.equal(cell.unmeasured, true);
+  assert.equal(cell.text, "—");
+  assert.equal(cell.warn, false);
+});
+
+test("CATISMA gurultuludur ve bir sonraki temiz turda KAYBOLMAZ", () => {
+  const cell = resolveConflictCell(resolving({
+    resolve_conflicts_total: 3, resolve_last_conflicts: 3,
+  }));
+  assert.equal(cell.warn, true);
+  assert.match(cell.text, /3/);
+  // Temiz bir tur sonrasi: tur sayaci 0 ama KUMULATIF duruyor.
+  const after = resolveConflictCell(resolving({
+    resolve_conflicts_total: 3, resolve_last_conflicts: 0,
+  }));
+  assert.equal(after.warn, true, "catisma sessizce kayboldu");
+  assert.match(after.text, /3/);
+});
+
+test("catisma basligi yazar ve CUMLESI insan isi oldugunu soyler", () => {
+  const st = of(SETUPS.sonuc_catismasi(base()));
+  assert.equal(st.id, "sonuc_catismasi");
+  assert.equal(st.dot, "bg-ask");
+  assert.match(st.detail, /insan/i);
+});
+
+test("sema alarmi CATISMANIN icinde kaybolmaz, ayri sayilir", () => {
+  // `conflict` kendi durumunu atesler; sema alarmlari listesi onu
+  // TASIMAZ, yoksa catisma siradan bir sebep kodu gibi gorunurdu.
+  assert.deepEqual(resolveAlarms({ resolve_last_alarms: ["conflict"] }), []);
+  assert.deepEqual(
+    resolveAlarms({ resolve_last_alarms: ["conflict", "unparseable"] }),
+    ["unparseable"]);
+  assert.deepEqual(resolveAlarms({}), []);
+});
+
+test("sonucu eksik market SAYISI tek basina alarm degildir", () => {
+  // Tur arasinda biten marketler birikir; "sifirdan buyuk" normaldir.
+  const cell = resolvePendingCell(resolving({ resolve_pending_markets: 12 }));
+  assert.equal(cell.warn, false);
+  assert.match(cell.text, /12/);
+});
+
+test("bekleyen market VAR ama son tur HIC sormadi: bu olamaz", () => {
+  // Ikisi de ayni olcutten (`older_than_s`) turuyor, yani ayni anda
+  // dogru olamazlar. Oluyorsa bir invariant kirilmistir ve bunu
+  // soyleyen baska hicbir yuzey yok.
+  const cell = resolvePendingCell(resolving({
+    resolve_pending_markets: 40, resolve_last_requested: 0,
+  }));
+  assert.equal(cell.warn, true);
+});
+
+test("sonuc toplama durdugunda baslik bunu SOYLER", () => {
+  const st = of(SETUPS.sonuc_toplanmiyor(base()));
+  assert.equal(st.id, "sonuc_toplanmiyor");
+  assert.notEqual(st.text, "arşivliyor");
+  assert.notEqual(st.dot, "bg-bid");
+  // Sonucu adiyla anar: "tur kacirildi" degil, "kapsama dusuyor".
+  assert.match(st.detail, /kapsam/i);
 });

@@ -27,6 +27,11 @@ class Config:
     # saniyede ~25.000 satir demekti; arsivleme bu sabit kadansta yapilir.
     book_sample_hz: float = 1.0
     goodbyedpi_mode: str = "-2"   # mod -5 kullanilmaz
+    # Periyodik sonuc toplama turlari arasi bekleme (saniye).
+    # `None` = TURET: bkz. `collector.resolve_interval_for`. Sabit bir
+    # varsayilan yazmak, periyodu marketlerin ufkundan degil bu satirdan
+    # gelen bir sihirli sayi yapardi.
+    resolve_interval_s: float | None = None
     # Arayuz sunucusu toplayici sureci ICINDE calissin mi? DuckDB dosya kilidi
     # surec disi ve tekelcidir: canli arsivi okumanin baska yolu yok. Kapaliyken
     # toplayici hicbir sey degistirmeden eskisi gibi calisir.

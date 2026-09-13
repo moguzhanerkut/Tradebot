@@ -10,6 +10,7 @@ import Trades from "./components/Trades";
 import { useLiveHealth, useNow, usePoll } from "./lib/api";
 import {
   bookFreezeCell, clobCell, headerStatus, lossCell, measured,
+  resolveCell, resolveConflictCell, resolvePendingCell,
   rtdsConnectCell, rtdsRestartCell, spotCell, twapWindowCell, versionCell,
 } from "./lib/feed";
 import { clock, count, horizon, mmss, symbolFor, usd } from "./lib/format";
@@ -72,6 +73,15 @@ function FeedStrip({ collector }) {
   const tokensTracked = measured(collector, "tokens_tracked");
   const tokensSilent = measured(collector, "tokens_silent");
   const quiet = (tokensSilent ?? 0) > 0;
+  // SONUC TOPLAMA. Arsiv sayaclarinin HIC gosteremedigi sey: defter ve
+  // fiyat akarken sonuc tablosu bosalabilir, baslik "arsivliyor" der ve
+  // kanit kapisinin kapsamasi sessizce coker (olculdu: 1548 markete
+  // karsilik 76 sonuc).
+  const resolve = resolveCell(collector);
+  const resolvePending = resolvePendingCell(collector);
+  // CATISMA insanin harekete gecmesi gereken TEK durum; kumulatif,
+  // cunku tur basina sayac bir sonraki temiz turda 0'a doner.
+  const resolveConflicts = resolveConflictCell(collector);
   return (
     <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-rule px-4 py-2 text-micro">
       {/* SURUM SATIRI EN BASTA: uyusmazlik varsa yanindaki her sayinin
@@ -146,6 +156,28 @@ function FeedStrip({ collector }) {
         Spot soketi açılamadı{" "}
         <span className="num text-ink">{connects.text}</span>
         {connects.warn ? " · akış hiç başlamadı" : ""}
+      </span>
+      {/* SONUC TOPLAMA AYRI BIR HUCRE. Bu satırın ölçtüğü şey başka
+          hiçbir sayaçta görünmüyor: defter ve fiyat akarken sonuç
+          tablosu bomboş kalabilir ve kalibrasyonun tek referansı odur. */}
+      <span className={resolve.warn || resolve.unmeasured ? "text-warn" : "text-dim"}>
+        Sonuç toplama <span className="num text-ink">{resolve.text}</span>
+      </span>
+      {/* KAPSAMANIN ÖNCÜ GÖSTERGESİ: aynı gerçek kanıt kapısında da var
+          ama `no_resolution` sebep sayacının derinlerinde, yani kapsama
+          DÜŞTÜKTEN sonra. */}
+      <span className={resolvePending.warn ? "text-warn" : "text-dim"}>
+        Sonucu eksik market{" "}
+        <span className="num text-ink">{resolvePending.text}</span>
+        {resolvePending.impossible
+          ? " · son tur hiçbir şey sormadı"
+          : ""}
+      </span>
+      <span className={resolveConflicts.warn ? "text-ask"
+        : resolveConflicts.unmeasured ? "text-warn" : "text-dim"}>
+        Sonuç çakışması{" "}
+        <span className="num text-ink">{resolveConflicts.text}</span>
+        {resolveConflicts.warn ? " · insan kararı gerekiyor" : ""}
       </span>
     </div>
   );

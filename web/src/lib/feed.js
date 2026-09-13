@@ -48,7 +48,7 @@ export const PRICE_STALE_S = 30;
  * numara, iki dilde ve BIR TESTLE baglanir (bkz. tests/test_collector.py,
  * `test_the_dashboard_status_schema_matches_the_collectors`).
  */
-export const EXPECTED_STATUS_SCHEMA = 6;
+export const EXPECTED_STATUS_SCHEMA = 7;
 
 /**
  * Sayisal bir saglik alani: alan YOKSA `null` ("olculmedi"), 0 DEGIL.
@@ -409,6 +409,176 @@ export function lossCell(collector) {
 }
 
 /**
+ * Sonuc toplayicinin KAC TURDUR kosmadigi "kosmuyor" sayilir.
+ *
+ * Esik panoda TANIMLANMAZ, toplayicinin KENDI periyodundan
+ * (`resolve_interval_s`) turer: ikinci bir sayi olsaydi periyot
+ * degistiginde pano ile toplayici ayni olayi farkli anlarda "durdu"
+ * ilan ederdi - `PRICE_STALE_S`in bir testle baglanmasinin sebebi de
+ * buydu. Bes tur: art arda bes kacirilmis tur jitter degildir
+ * (varsayilan periyotta ~75 dakika hic sonuc toplanmamis demek).
+ */
+export const RESOLVE_STALE_PERIODS = 5;
+
+/**
+ * Sonuc toplama hucresi: `{text, warn, ...}`.
+ *
+ * NEDEN VAR. `resolve` ELLE kosturuluyordu ve unutuldugunda kapsama
+ * SESSIZCE cokuyordu: olculdu, iki elle kosumdan once arsivde 1548
+ * markete karsilik yalnizca 76 sonuc vardi ve kanit kapisinin
+ * kapsamasi 296 markette `no_resolution` yuzunden dusuyordu. Arsiv
+ * sayaclari bunu HIC gosteremez - defter ve fiyat akarken `last_book_ts`
+ * taze kalir, baslik "arsivliyor" der ve kalibrasyonun referans tablosu
+ * bosalmaya devam eder.
+ *
+ * DORT AYRI GERCEKLIK, DORT AYRI CUMLE:
+ *   - "henuz sirasi gelmedi" (toplayici yeni ayaga kalkti)
+ *   - "hic kosmadi" (pay bitti, hala tur yok)
+ *   - "kosdu, yeni sonuc yok" (sorulan 1504, dogrulanan 1456)
+ *   - "kosuyor ama TAM kosmuyor" (tur tamamlaniyor, parcalari patliyor)
+ */
+export function resolveCell(collector) {
+  const interval = measured(collector, "resolve_interval_s");
+  const runsOk = measured(collector, "resolve_runs_ok");
+  const partial = measured(collector, "resolve_runs_partial");
+  const failed = measured(collector, "resolve_runs_failed");
+  const skipped = measured(collector, "resolve_runs_skipped_guard");
+  const okAge = measured(collector, "resolve_last_ok_age_s");
+  const lastAge = measured(collector, "resolve_last_age_s");
+  const requested = measured(collector, "resolve_last_requested");
+  const written = measured(collector, "resolve_last_written");
+  const unchanged = measured(collector, "resolve_last_unchanged");
+  const failedBatches = measured(collector, "resolve_last_failed_batches");
+  const failedWrites = measured(collector, "resolve_last_failed_writes");
+  // OLCU YAYINLANMAMISSA UYDURULMAZ: `?? 0` burada "0 tur kosdu" diye
+  // okunur ve hucre, sonuc toplamayi HIC bilmeyen eski bir toplayiciyi
+  // "hic kosmadi" diye SUCLARDI - ayri bir gerceklik.
+  if (runsOk == null) {
+    return {
+      interval, runsOk: null, partial, failed, skipped, okAge, lastAge,
+      requested, written, unchanged, failedBatches, failedWrites,
+      never: null, starting: null, stale: null, unmeasured: true,
+      text: "—", warn: false,
+    };
+  }
+  // ESIK TOPLAYICIDAN TURER; yayinlanmamissa "bayat" IDDIA EDILMEZ.
+  const staleAfter = interval == null ? null : interval * RESOLVE_STALE_PERIODS;
+  const never = lastAge == null;
+  // "HENUZ" SONSUZA KADAR SURMEZ. Dongu once bekler sonra kosar, yani
+  // ilk periyot boyunca tur olmamasi NORMALDIR; payi gecince artik
+  // baslangic degil ARIZADIR.
+  const uptime = measured(collector, "uptime_s");
+  const starting = never && uptime != null && interval != null
+    ? uptime <= interval : null;
+  // `okAge` null VE tur tamamlanmis: kosuyor ama hicbiri TAM kosmadi.
+  const stale = staleAfter == null ? null
+    : okAge == null ? !starting : okAge > staleAfter;
+  const parts = [];
+  if (never) {
+    parts.push(starting === true ? "henüz sırası gelmedi" : "hiç koşmadı");
+  } else {
+    parts.push(`${span(lastAge)} önce`);
+    parts.push(requested === 0
+      // "0 yeni sonuc" cumlesi, 1504 market kontrol edilen SAGLIKLI bir
+      // turda da kurulurdu; `requested` bu yuzden okunur.
+      ? "sorulacak market yoktu"
+      : `${shown(written)} yeni · ${shown(unchanged)} doğrulandı`);
+  }
+  // Atlanan ve patlayan turlar, KOSMUS turlarin yaninda ayri ayri yazilir.
+  if (skipped) parts.push(`${skipped} tur atlandı (bağlantı)`);
+  if (failed) parts.push(`${failed} tur başarısız`);
+  if (partial) parts.push(`${partial} tur eksik`);
+  // UYARI YALNIZCA TAZELIKTEN TURER, KUMULATIF SAYACTAN DEGIL.
+  //
+  // KENDI DIFFIMDE BULUNAN SESSIZLIK. Ilk hali `skipped > 0 ||
+  // failed > 0` ile de uyariyordu; bu sayaclar surec omru boyunca
+  // MONOTON artiyor, yani tek bir gecici arizadan sonra hucre - ve
+  // ona bagli `sonuc_toplanmiyor` basligi - SONSUZA KADAR yanik
+  // kalirdi. Baslik SIMDIKI ZAMAN cumlesi kuruyor ("sonuc
+  // toplanmiyor") ve o cumle yanik kaldigi surece GERCEK bir durus
+  // ondan ayirt EDILEMEZ olurdu: tam da `spot_kesiliyor` /
+  // `spot_kesilmisti` ayriminin var olma sebebi.
+  //
+  // Ve `rtds` kesintisinden farkli olarak burada KALICI KAYIP YOK:
+  // patlayan ya da atlanan bir tur ayni marketleri bir sonraki turda
+  // yeniden sorar (bkz. `resolve.rerun_reasons`). KALICI bir ariza
+  // zaten tazelige vurur - atlamalar surerse `okAge` buyur ve
+  // `stale` atesler. Sayilar METINDE kalir: uyarinin SEBEBINI onlar
+  // anlatir.
+  return {
+    interval, runsOk, partial, failed, skipped, okAge, lastAge, requested,
+    written, unchanged, failedBatches, failedWrites,
+    never, starting, stale, unmeasured: false,
+    text: parts.join(" · "),
+    warn: stale === true || (never && starting !== true),
+  };
+}
+
+/**
+ * SONUCU EKSIK MARKET: `{pending, text, warn}`.
+ *
+ * KAPSAMANIN ONCU GOSTERGESI. Ayni gercek kanit kapisinda da var ama
+ * `no_resolution` sebep sayacinin derinlerinde, yani kapsama DUSTUKTEN
+ * sonra gorunuyor. Bir miktar bekleyen market NORMALDIR: tur arasinda
+ * biten marketler birikir ve bir sonraki turda sorulur - bu yuzden
+ * "sifirdan buyuk" tek basina uyari DEGIL.
+ *
+ * Uyari SEKLI baska: bekleyen market VAR ama son tur HICBIR SEY
+ * sormadi. Ikisi ayni olcutten (`older_than_s`) turedigi icin bu ikisi
+ * AYNI ANDA dogru olamaz; oluyorsa arada bir invariant kirilmistir ve
+ * bunu soyleyen baska hicbir yuzey yok.
+ */
+export function resolvePendingCell(collector) {
+  const pending = measured(collector, "resolve_pending_markets");
+  const requested = measured(collector, "resolve_last_requested");
+  const impossible = (pending ?? 0) > 0 && requested === 0;
+  return {
+    pending, requested, impossible, unmeasured: pending == null,
+    text: pending == null ? "—" : pending === 0 ? "yok" : `${pending} market`,
+    warn: impossible,
+  };
+}
+
+/**
+ * SONUC CATISMASI: `{total, last, text, warn}`.
+ *
+ * Arsivdeki sonuc upstream ile CELISIYOR - bu bilesendeki TEK "insan
+ * gercekten harekete gecmeli" sinyali. Tur basina sayac bir sonraki
+ * temiz turda 0'a doner ve yeniden kontrol penceresi (24 saat) dolunca
+ * catisan market bir daha hic sorulmaz; kumulatif sayac olmasaydi
+ * catisma sessizce KAYBOLUR, arsivdeki yanlis satir ise kalirdi.
+ */
+export function resolveConflictCell(collector) {
+  const total = measured(collector, "resolve_conflicts_total");
+  const last = measured(collector, "resolve_last_conflicts");
+  return {
+    total, last, unmeasured: total == null,
+    text: total == null ? "—" : total === 0 ? "yok"
+      : `${total} çakışma` + (last ? ` · son turda ${last}` : " · son turda yok"),
+    warn: (total ?? 0) > 0,
+  };
+}
+
+/**
+ * Sonuc turunun SEMA ALARMLARI - catisma HARIC.
+ *
+ * Sebep kodlari toplayicidan gelir ve `resolve.alarm_reasons` TEK
+ * KOPYADIR: `python -m polybot.resolve` elle kosturuldugunda bu
+ * kosullar ekrana `*** ... ***` diye basilir ve cikis kodunun 4 bitini
+ * yakar. Arka planda kosan turun ciktisini GOREN KIMSE YOK; kodlar
+ * panoya cikmasaydi otomasyon, elle kosumdan DAHA SESSIZ olurdu.
+ *
+ * Catisma DISARIDA: kendi durumu var ve daha ciddi. Ikisi tek listede
+ * olsaydi catisma, bir sema alarminin arkasinda siradan bir kod gibi
+ * gorunurdu.
+ */
+export function resolveAlarms(collector) {
+  const raw = collector?.resolve_last_alarms;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((reason) => reason !== "conflict");
+}
+
+/**
  * Baslik durumlarinin TEK SIRALI SIDDET LISTESI - en ciddi en ustte.
  *
  * NEDEN LISTE, NEDEN IF ZINCIRI DEGIL. Dagilmis bir if zincirinde
@@ -479,6 +649,38 @@ export const HEADER_STATES = [
       + " Sink yazmıyor: disk dolu ya da DB kolu kapalı olabilir.",
   },
   {
+    id: "sonuc_catismasi",
+    dot: "bg-ask",
+    text: () => "sonuç çakışması",
+    // "SATIR KAYBI"NIN HEMEN ARDINDA, BILEREK. Ikisi de arsivin
+    // BUTUNLUGU hakkinda ve ikisi de kendi kendine duzelmiyor; fark su
+    // ki dusen satir EKSIK veri, catisan sonuc YANLIS veridir ve
+    // kalibrasyonun TEK referans tablosunda duruyor. Asagidaki her
+    // durum bir BESLEME ya da OLCUM arizasi; bu ise zaten yazilmis bir
+    // satirin upstream ile celismesi ve kapanmasi icin bir INSANIN
+    // karar vermesi gerekiyor - bekleyerek gecmez.
+    when: (c) => c.connected && c.resolveConflicts.warn,
+    detail: (c) => `Arşivdeki sonuç upstream ile ÇELİŞİYOR:`
+      + ` ${c.resolveConflicts.text}.`
+      + " Arşivdeki satırlar KORUNDU. Kalibrasyonun tek referansı bu"
+      + " tablo; hangisinin doğru olduğuna insan karar vermeli"
+      + " (slug ve iki sonuç için toplayıcı loglarına bakın).",
+  },
+  {
+    id: "sonuc_alarmi",
+    dot: "bg-ask",
+    text: () => "sonuç şeması değişmiş olabilir",
+    // Catismanin ALTINDA: orada YANLIS bir satir var, burada YENI satir
+    // GIRMIYOR. Yine de besleme durumlarinin USTUNDE, cunku sonuc
+    // toplama sessizce durdugunda hicbir sayac artmaz - `written == 0`
+    // saglikli bir bosta turla BIREBIR ayni gorunur.
+    when: (c) => c.connected && c.resolveAlarms.length > 0,
+    detail: (c) => `Sonuç turu alarm üretti: ${c.resolveAlarms.join(", ")}.`
+      + " Gamma'nın alan biçimi ya da slug şeması değişmiş olabilir;"
+      + " bu haliyle arşive yeni sonuç GİRMİYOR olabilir. Tekrar koşmak"
+      + " geçmez: `python -m polybot.resolve` ile bakın.",
+  },
+  {
     id: "twap_varsayim",
     dot: "bg-warn",
     text: () => "TWAP penceresi varsayım",
@@ -497,6 +699,34 @@ export const HEADER_STATES = [
         + " tablosundan geliyor.")
       + " Varsayılan pencere yanlışsa fiyat da yanlıştır ve bunu"
       + " söyleyen başka hiçbir ölçü yok: kapsama %100 kalır.",
+  },
+  {
+    id: "sonuc_toplanmiyor",
+    dot: "bg-warn",
+    text: () => "sonuç toplanmıyor",
+    // "TWAP VARSAYIM"IN HEMEN ALTINDA, BILEREK. Ikisi de OLCUM arizasi
+    // (besleme arizasi degil) ve ikisi de kendi kendine duzelmiyor;
+    // fark su ki yanlis pencere YANLIS fiyat uretir - kapsama %100
+    // kalir ve hicbir sayac artmaz - sonuc toplamanin durmasi ise
+    // EKSIK olcum uretir ve kapsamayi dusurur, yani kapi raporunda
+    // (gec de olsa) gorunur. Yanlis, eksikten once gelir.
+    //
+    // Besleme durumlarinin USTUNDE: onlar SU AN olan ve birkac hucrede
+    // birden gorunen seyler; bu, baska hicbir yerde gorunmeyen ve
+    // zarari BIRIKEN bir sessizlik. Olculdu: iki elle kosumdan once
+    // arsivde 1548 markete karsilik 76 sonuc vardi.
+    when: (c) => c.connected && c.resolve.warn,
+    detail: (c) => `Sonuç toplama: ${c.resolve.text}`
+      + (c.resolve.interval == null ? ""
+        : ` (periyot ${span(c.resolve.interval)})`)
+      + `. Sonucu eksik market: ${c.resolvePending.text}.`
+      + " Kalibrasyonun tek referansı sonuç tablosu; bu süre boyunca"
+      + " kanıt kapısının kapsaması sessizce düşüyor."
+      + (c.resolve.failedBatches || c.resolve.failedWrites
+        ? ` Son turda ${shown(c.resolve.failedBatches)} parça cevap`
+          + ` alamadı, ${shown(c.resolve.failedWrites)} sonuç arşive`
+          + " yazılamadı."
+        : ""),
   },
   {
     id: "spot_sustu",
@@ -732,6 +962,12 @@ function headerContext(health, connected, nowMs, opts) {
     twap: twapWindowCell(col),
     freeze: bookFreezeCell(col),
     connects: rtdsConnectCell(col),
+    // SONUC TOPLAMA. Ucu de ayri soru: "kosuyor mu", "ne kadari eksik",
+    // "arsiv upstream ile celisiyor mu".
+    resolve: resolveCell(col),
+    resolvePending: resolvePendingCell(col),
+    resolveConflicts: resolveConflictCell(col),
+    resolveAlarms: resolveAlarms(col),
     // `null` = OLCULMEDI. Olculmemis tazelik TAZE sayilmaz: simdiki
     // zaman cumlesi olculmemis bir veriden kurulamaz.
     cutFresh: cutAge == null ? null : cutAge <= recent,

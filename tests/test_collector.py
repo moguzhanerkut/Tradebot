@@ -1682,22 +1682,32 @@ def test_an_assumed_twap_window_is_counted_and_published(tmp_path):
 # "sema uyusuyor" diye SAKIN kalirdi - yani surum alani, tam da
 # gorunurluk IZLENIMI yaratan seye donusurdu.
 _STATUS_SCHEMA_KEYS = {
-    6: (
-        "book_stale_drops", "books_open", "clob_restarts", "clob_streaming",
-        "dropped_rows", "dropped_total", "empty_discovery_cycles",
-        "last_rtds_connect_fail_age_s", "last_rtds_cut_age_s",
-        "price_never_ticked", "price_silence_threshold_s", "price_silent_max_s",
-        "price_silent_s", "price_startup_grace_s", "price_symbols_silent",
-        "price_symbols_tracked", "rtds_connect_timeout_s",
-        "rtds_restarts_connect_error", "rtds_restarts_connect_timeout",
-        "rtds_restarts_error", "rtds_restarts_other",
-        "rtds_restarts_other_by_reason", "rtds_restarts_silence",
-        "rtds_silence_threshold_s", "shards_silent", "shards_tracked",
-        "silence_threshold_s", "silent_price_symbols", "silent_tokens",
-        "sink_failures", "skipped_discovery_cycles", "status_schema",
-        "tokens_live", "tokens_silent", "tokens_tracked",
-        "tokens_without_book", "twap_window_assumed",
-        "twap_window_assumed_by_reason", "twap_window_measured", "uptime_s",
+    7: (
+        'book_stale_drops', 'books_open', 'clob_restarts',
+        'clob_streaming', 'dropped_rows', 'dropped_total',
+        'empty_discovery_cycles', 'last_rtds_connect_fail_age_s',
+        'last_rtds_cut_age_s', 'price_never_ticked',
+        'price_silence_threshold_s', 'price_silent_max_s',
+        'price_silent_s', 'price_startup_grace_s',
+        'price_symbols_silent', 'price_symbols_tracked',
+        'resolve_conflicts_total', 'resolve_interval_s',
+        'resolve_last_age_s', 'resolve_last_alarms',
+        'resolve_last_conflicts', 'resolve_last_failed_batches',
+        'resolve_last_failed_writes', 'resolve_last_ok_age_s',
+        'resolve_last_requested', 'resolve_last_unchanged',
+        'resolve_last_written', 'resolve_pending_markets',
+        'resolve_runs_failed', 'resolve_runs_ok',
+        'resolve_runs_partial', 'resolve_runs_skipped_guard',
+        'rtds_connect_timeout_s', 'rtds_restarts_connect_error',
+        'rtds_restarts_connect_timeout', 'rtds_restarts_error',
+        'rtds_restarts_other', 'rtds_restarts_other_by_reason',
+        'rtds_restarts_silence', 'rtds_silence_threshold_s',
+        'shards_silent', 'shards_tracked', 'silence_threshold_s',
+        'silent_price_symbols', 'silent_tokens', 'sink_failures',
+        'skipped_discovery_cycles', 'status_schema', 'tokens_live',
+        'tokens_silent', 'tokens_tracked', 'tokens_without_book',
+        'twap_window_assumed', 'twap_window_assumed_by_reason',
+        'twap_window_measured', 'uptime_s',
     ),
 }
 
@@ -1742,6 +1752,23 @@ def test_the_dashboard_status_schema_matches_the_collectors(tmp_path):
     match = re.search(r"export const EXPECTED_STATUS_SCHEMA = (\d+);", src)
     assert match, "feed.js icinde EXPECTED_STATUS_SCHEMA bulunamadi"
     assert int(match.group(1)) == collector.STATUS_SCHEMA
+
+
+def test_the_dashboard_knows_the_conflict_reason_code_by_its_real_name():
+    """`resolve.ALARM_CONFLICT` iki dilde kopyalanmis bir sabit.
+
+    Pano, catismayi sema alarmlari listesinden AYIRMAK icin bu kodu
+    ADIYLA suzuyor. Python tarafinda kod degistirilip JS unutulursa
+    catisma, `sonuc_alarmi` durumunun icinde SIRADAN bir sebep kodu
+    gibi gorunur - kendi (daha ciddi) durumu hala atesler ama cumlesi
+    iki kez, ikincisi yanlis yerde kurulur. Esitligi yorum degil bu
+    test zorlar (bkz. `PRICE_STALE_S` icin ayni desen).
+    """
+    src = (Path(__file__).resolve().parents[1]
+           / "web" / "src" / "lib" / "feed.js").read_text(encoding="utf-8")
+    assert f'"{collector.resolve.ALARM_CONFLICT}"' in src, (
+        f"feed.js catisma sebep kodunu "
+        f"({collector.resolve.ALARM_CONFLICT!r}) adiyla taniyamiyor")
 
 
 def test_the_status_schema_is_published_first_and_is_read_by_the_dashboard(tmp_path):
@@ -2110,3 +2137,379 @@ def test_the_cut_counter_carries_its_own_freshness(tmp_path):
     c.handle_rtds_restart("proxy-reset")
     assert c.feed_status()["last_rtds_cut_age_s"] < 1.0
     archive.close()
+
+
+# ------------- periyodik sonuc toplama
+#
+# `polybot.resolve` ELLE kosturuluyordu ve kapsamanin en buyuk kalemini
+# kapatiyordu: bir kosumdan ONCE arsivde 1548 markete karsilik 76 sonuc
+# vardi ve kanit kapisinin kapsamasi 296 markette `no_resolution`
+# yuzunden dusuyordu. Kimse hatirlamazsa kapsama SESSIZCE cokuyor.
+
+def _resolve_result(**kw):
+    """`CollectResult` - varsayilani TEMIZ ve BOSTA bir tur."""
+    fields = dict(requested=0, written=0, unchanged=0, conflicts=0,
+                  failed_batches=0, failed_writes=0, unparseable=0,
+                  not_resolved_yet=0, missing=0, unprocessed=0)
+    fields.update(kw)
+    return collector.resolve.CollectResult(**fields)
+
+
+def test_the_resolve_period_is_derived_not_invented():
+    """Periyot SIHIRLI SABIT degil: marketlerin ufkundan turer.
+
+    En uzun ufuk (900 sn) kadar beklemek, bir periyotta en fazla BIR
+    market penceresi dolusu marketin sorulmadan birikmesi demektir. Ust
+    sinir `resolve.DEFAULT_BACKFILL_DELAY_S`: `resolve` zaten market
+    bitiminden o kadar sonra soruyor, yani daha uzun bir periyot
+    tazeligi ufkun degil periyodun belirlemesi olurdu.
+    """
+    base = Config()
+    assert collector.resolve_interval_for(base) == max(base.horizons)
+    assert collector.resolve_interval_for(
+        replace(base, horizons=[86400])) == collector.resolve.DEFAULT_BACKFILL_DELAY_S
+    # Ufuk listesi bosalirsa periyot KAYBOLMAZ: sonuc toplama, kesif
+    # bozuldu diye durmamali.
+    assert collector.resolve_interval_for(
+        replace(base, horizons=[])) == collector.resolve.DEFAULT_BACKFILL_DELAY_S
+    # ...ve CLI'dan ezilebilir.
+    assert collector.resolve_interval_for(
+        replace(base, resolve_interval_s=120.0)) == 120.0
+
+
+def test_the_resolve_period_is_settable_from_the_cli():
+    args = collector._parse_args(["--resolve-interval", "120"])
+    assert collector.resolve_interval_for(
+        collector._apply_args(Config(), args)) == 120.0
+
+
+def test_a_nonpositive_resolve_period_is_refused_not_silently_ignored():
+    """0 "kapali" DEMEZ; kapali olmak da sessizce olmaz.
+
+    Sessizce kabul edilseydi periyot 0 ile dongu ya sonsuz hizda kosar ya
+    da (negatifte) hic kosmazdi - ve hic kosmamak tam da bu isin ortadan
+    kaldirmak icin var oldugu durum.
+    """
+    for bad in ("0", "-5"):
+        with pytest.raises(SystemExit):
+            collector._parse_args(["--resolve-interval", bad])
+
+
+async def test_the_periodic_round_uses_the_collectors_own_archive(
+        monkeypatch, tmp_path):
+    """Arsiv YENIDEN ACILMAZ ve arsiv cagrilari dongude KOSMAZ.
+
+    DuckDB yazma kolu surec disi ve tekelci: ikinci bir `Archive` zaten
+    acilamazdi. Yazimin BLOKLAMASI ise acilabilir olsa bile ariza
+    olurdu - bu yuzden `call` olarak `asyncio.to_thread` gecilir.
+    """
+    seen = {}
+
+    async def fake_backfill(archive_, config_, *a, **kw):
+        seen["archive"] = archive_
+        seen["call"] = kw.get("call")
+        seen["client"] = kw.get("client")
+        return _resolve_result(requested=3, written=3)
+
+    monkeypatch.setattr(collector.resolve, "backfill", fake_backfill)
+    archive = Archive(tmp_path)
+    client = object()
+    c = Collector(_config(tmp_path), archive, client=client)
+
+    result = await c.run_resolve_once()
+
+    archive.close()
+    assert result.written == 3
+    assert seen["archive"] is archive
+    assert seen["call"] is asyncio.to_thread
+    # Toplayicinin KENDI istemcisi: tarayici UA'si ve DPI ayarlari onda.
+    assert seen["client"] is client
+
+
+async def test_resolve_is_skipped_while_the_connection_is_unhealthy(
+        monkeypatch, tmp_path, caplog):
+    """Olu link uzerinden Gamma dovulmez - ama ATLAMA SAYILIR ve BAGIRIR.
+
+    Sayilmasaydi "kostu, yeni sonuc yok" ile "hic kosmadi" tek duruma
+    coker ve insanin gordugu sakin olani olurdu."""
+    calls = []
+
+    async def fake_backfill(*a, **kw):
+        calls.append(1)
+        return _resolve_result(requested=2, written=2)
+
+    monkeypatch.setattr(collector.resolve, "backfill", fake_backfill)
+    monkeypatch.setattr(collector, "RESOLVE_SKIP_ALERT_EVERY", 2)
+    archive = Archive(tmp_path)
+    guard = _FakeGuard(healthy=False, checks_needed=5)
+    c = Collector(_config(tmp_path), archive, guard, client=object())
+    c.resolve_interval_s = 0.001
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        task = asyncio.create_task(c._resolve_loop())
+        await asyncio.wait_for(guard.checked.wait(), timeout=2)
+        assert calls == [], "bozuk baglantida sonuc istegi yapilmamali"
+        st = c.feed_status()
+        assert st["resolve_runs_skipped_guard"] >= 1
+        assert st["resolve_runs_ok"] == 0
+        # HIC KOSMADI: yasi 0 degil, OLCULMEDI.
+        assert st["resolve_last_ok_age_s"] is None
+        assert st["resolve_last_requested"] is None
+        guard.healthy = True
+        for _ in range(400):
+            if calls:
+                break
+            await asyncio.sleep(0.005)
+        await _cancel(task)
+
+    archive.close()
+    assert calls, "baglanti duzelince tur kosmali"
+    escalations = [r for r in caplog.records if r.levelno >= logging.ERROR
+                   and "SONUC TOPLANMIYOR" in r.getMessage()]
+    assert escalations, "atlamalar birikince sonucu adiyla anan bir ERROR"
+
+
+async def test_a_failing_resolve_round_is_counted_and_the_task_survives(
+        monkeypatch, tmp_path, caplog):
+    """Ag hatasi gorevi OLDURMEMELI - olen bir gorev sessizce kapsama kaybi."""
+    attempts = []
+
+    async def flaky(*a, **kw):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("baglanti koptu")
+        return _resolve_result(requested=4, written=4)
+
+    monkeypatch.setattr(collector.resolve, "backfill", flaky)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive, client=object())
+    c.resolve_interval_s = 0.001
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        task = asyncio.create_task(c._resolve_loop())
+        for _ in range(600):
+            if c.resolve_runs_ok:
+                break
+            await asyncio.sleep(0.005)
+        await _cancel(task)
+
+    st = c.feed_status()
+    archive.close()
+    assert len(attempts) >= 2, "gorev ilk hatada olmus"
+    assert st["resolve_runs_failed"] == 1
+    assert st["resolve_runs_ok"] >= 1
+    assert st["resolve_last_written"] == 4
+
+
+async def test_a_partial_round_is_neither_ok_nor_a_failure(
+        monkeypatch, tmp_path):
+    """UC AYRI KOVA: atlandi / TAM kosdu / KISMEN basarisiz / patladi.
+
+    Butun parcalari patlamis bir tur da `written == 0` doner; `runs_ok`
+    onu saysaydi pano "az once basariyla kosdu" derdi ve arsiv hicbir
+    satir kazanmamis olurdu. `runs_failed`e yazilsaydi bu kez "tur hic
+    kosamadi" denirdi - oysa tur kosdu, sonucun bir kismini aldi ve
+    kalani bir sonraki turda tekrar soracak."""
+    async def all_batches_failed(*a, **kw):
+        return _resolve_result(requested=50, failed_batches=1, unprocessed=50)
+
+    monkeypatch.setattr(collector.resolve, "backfill", all_batches_failed)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive, client=object())
+
+    await c.run_resolve_once()
+
+    st = c.feed_status()
+    archive.close()
+    assert st["resolve_runs_ok"] == 0
+    assert st["resolve_runs_partial"] == 1
+    assert st["resolve_runs_failed"] == 0
+    # ...ama TUR TAMAMLANDI: son turun yasi olculur, "TAM kosan"inki degil.
+    assert st["resolve_last_age_s"] is not None
+    assert st["resolve_last_ok_age_s"] is None
+    assert st["resolve_last_failed_batches"] == 1
+
+
+def test_never_ran_and_ran_with_nothing_new_look_different(tmp_path):
+    """UC AYRI GERCEKLIK, UC AYRI CIKTI.
+
+    Olculen iki elle kosum: 1. turda 1416 YENI sonuc, 2. turda 48 yeni +
+    1456 DOGRULANMIS. "Hic kosmadi", "kostu, yeni yok" ve "kostu, hepsi
+    dogrulandi" ayni sayilarla anlatilamaz.
+    """
+    archive = Archive(tmp_path)
+    never = Collector(_config(tmp_path), archive).feed_status()
+
+    idle = Collector(_config(tmp_path), archive)
+    idle._note_resolve_result(_resolve_result(requested=0))
+    idle_st = idle.feed_status()
+
+    busy = Collector(_config(tmp_path), archive)
+    busy._note_resolve_result(_resolve_result(
+        requested=1504, written=48, unchanged=1456, pending_markets=12))
+    busy_st = busy.feed_status()
+    archive.close()
+
+    assert never["resolve_last_requested"] is None
+    assert never["resolve_last_ok_age_s"] is None
+    assert never["resolve_pending_markets"] is None
+
+    assert idle_st["resolve_last_requested"] == 0
+    assert idle_st["resolve_last_ok_age_s"] is not None
+
+    assert busy_st["resolve_last_requested"] == 1504
+    assert busy_st["resolve_last_written"] == 48
+    assert busy_st["resolve_last_unchanged"] == 1456
+    assert busy_st["resolve_pending_markets"] == 12
+
+    keys = [k for k in never if k.startswith("resolve_")]
+    assert {k: never[k] for k in keys} != {k: idle_st[k] for k in keys}
+    assert {k: idle_st[k] for k in keys} != {k: busy_st[k] for k in keys}
+
+
+def test_a_conflict_is_loud_and_does_not_vanish_next_round(tmp_path, caplog):
+    """CATISMA insanin harekete gecmesi gereken TEK durum.
+
+    Tur basina sayac bir sonraki temiz turda 0'a doner; yeniden kontrol
+    penceresi (24 saat) dolduktan sonra catisan market bir daha hic
+    sorulmaz ve pano sessizce sakinlesirdi - oysa arsivdeki satir hala
+    upstream ile CELISIYOR olur.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        c._note_resolve_result(_resolve_result(
+            requested=10, unchanged=8, conflicts=2))
+
+    st = c.feed_status()
+    assert st["resolve_last_conflicts"] == 2
+    assert st["resolve_conflicts_total"] == 2
+    assert collector.resolve.ALARM_CONFLICT in st["resolve_last_alarms"]
+    shouted = [r for r in caplog.records if r.levelno >= logging.ERROR
+               and "CELISIYOR" in r.getMessage()]
+    assert shouted, "catisma yalnizca sayilmis, bagirilmamis"
+
+    c._note_resolve_result(_resolve_result(requested=10, unchanged=10))
+    st = c.feed_status()
+    archive.close()
+    assert st["resolve_last_conflicts"] == 0
+    assert st["resolve_conflicts_total"] == 2, "catisma sessizce kayboldu"
+    assert st["resolve_last_alarms"] == []
+
+
+def test_the_periodic_round_shouts_the_same_alarms_the_cli_prints(tmp_path, caplog):
+    """Elle kosan insan ekranda gorur; arka planda kosani kimse gormez.
+
+    `alarm_reasons` TEK KOPYA: CLI'in okunamayan sonuc icin bastigi
+    kosul, periyodik turda da alarm uretmeli - yoksa otomasyon, elle
+    kosumdan DAHA SESSIZ olurdu.
+    """
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive)
+
+    with caplog.at_level(logging.INFO, logger="polybot.collector"):
+        c._note_resolve_result(_resolve_result(
+            requested=100, written=90, unparseable=10))
+
+    st = c.feed_status()
+    archive.close()
+    assert st["resolve_last_alarms"] == [collector.resolve.ALARM_UNPARSEABLE]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR
+            and collector.resolve.ALARM_UNPARSEABLE in r.getMessage()]
+
+
+async def test_a_slow_resolve_round_does_not_stall_book_sampling(
+        monkeypatch, tmp_path):
+    """1500 market soran bir tur, 1 Hz defter ornekleyi DURDURMAMALI.
+
+    Arsiv cagrilari `asyncio.to_thread` ile ayri is parcaciginda kosar;
+    dongude kossalardi bu testteki ornekleme sayaci turun suresi boyunca
+    hic artmazdi.
+    """
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow_backfill(archive_, config_, *a, **kw):
+        started.set()
+        await kw["call"](time.sleep, 0.25)
+        finished.set()
+        return _resolve_result(requested=1, written=1)
+
+    monkeypatch.setattr(collector.resolve, "backfill", slow_backfill)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path, book_sample_hz=200.0), archive,
+                  client=object())
+    c.resolve_interval_s = 0.001
+    ticks = []
+    original = c.sample_books_once
+    c.sample_books_once = lambda: (ticks.append(1), original())[1]
+
+    sampler = asyncio.create_task(c._sample_books_loop())
+    resolver = asyncio.create_task(c._resolve_loop())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    before = len(ticks)
+    await asyncio.wait_for(finished.wait(), timeout=5)
+    after = len(ticks)
+    await _cancel(sampler)
+    await _cancel(resolver)
+    archive.close()
+
+    # 200 Hz x 0,25 sn = ~50 tur. Bloklayan bir tur bunu sifira indirirdi.
+    assert after - before >= 10, (
+        f"tur boyunca yalnizca {after - before} defter ornegi alindi")
+
+
+async def test_run_starts_the_resolve_loop(monkeypatch, tmp_path):
+    """Dongu `run()`a BAGLI olmali: baglanmazsa sayaclar sonsuza kadar 0
+    kalir ve "hic kosmadi" hicbir zaman degismez."""
+    monkeypatch.setattr(collector.gamma, "discover", _StubDiscover([]))
+    started = asyncio.Event()
+
+    async def fake_stream(*a, **kw):
+        await asyncio.Event().wait()
+
+    async def fake_backfill(*a, **kw):
+        started.set()
+        return _resolve_result()
+
+    monkeypatch.setattr(collector.clob_ws, "stream", fake_stream)
+    monkeypatch.setattr(collector.rtds, "stream", fake_stream)
+    monkeypatch.setattr(collector.resolve, "backfill", fake_backfill)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path, resolve_interval_s=0.001), archive,
+                  client=object())
+
+    task = asyncio.create_task(c.run())
+    await asyncio.wait_for(started.wait(), timeout=3)
+    await _cancel(task)
+    archive.close()
+
+
+async def test_a_round_whose_bookkeeping_explodes_still_lands_in_a_bucket(
+        monkeypatch, tmp_path):
+    """OZ-INCELEMEDE BULUNAN SESSIZLIK (bu diffin kendi actigi).
+
+    `_note_resolve_result` once `try`in DISINDAYDI. Oradan kacan bir
+    istisna turu HICBIR kovaya dusurmezdi: ne `runs_ok` ne
+    `runs_failed` artar, dongunun disardaki `except`i yalnizca loglar
+    ve pano "hic tur tamamlanmadi" derdi - oysa tur kosdu, ag istegi
+    yapildi ve belki arsive satir da yazildi.
+    """
+    async def fake_backfill(*a, **kw):
+        return _resolve_result(requested=3, written=3)
+
+    monkeypatch.setattr(collector.resolve, "backfill", fake_backfill)
+    archive = Archive(tmp_path)
+    c = Collector(_config(tmp_path), archive, client=object())
+
+    def boom(_result):
+        raise RuntimeError("sayac guncellenemedi")
+    c._note_resolve_result = boom
+
+    assert await c.run_resolve_once() is None
+
+    st = c.feed_status()
+    archive.close()
+    assert st["resolve_runs_failed"] == 1
+    assert st["resolve_runs_ok"] == 0

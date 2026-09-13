@@ -1,9 +1,16 @@
 """Toplayici orkestrator: 7/24 calisip veri kaybetmeden arsiv biriktiren surec.
 
-Market kesfi, RTDS fiyat akisi ve CLOB emir defteri tek bir asenkron surecte
-birlestirilip arsive yazilir. Bu fazda emir gonderilmez; tek amac boslugsuz
-arsivlemektir, bu yuzden "sessizce hicbir sey toplamamak" cokmekten daha
-kotudur ve her sessiz ariza yolu loga cikarilir.
+Market kesfi, RTDS fiyat akisi, CLOB emir defteri VE market sonuclari tek bir
+asenkron surecte birlestirilip arsive yazilir. Bu fazda emir gonderilmez; tek
+amac boslugsuz arsivlemektir, bu yuzden "sessizce hicbir sey toplamamak"
+cokmekten daha kotudur ve her sessiz ariza yolu loga cikarilir.
+
+Sonuc toplama (`polybot.resolve`) buraya SONRADAN alindi ve sebebi olculdu:
+elle kosturuldugu surece unutuluyordu ve unutuldugunda kanit kapisinin
+kapsamasi sessizce cokuyordu (arsivde 1548 markete karsilik 76 sonuc).
+Yan fayda: DuckDB yazma kolu surec disi ve tekelci oldugu icin ayri bir
+surecten kosan `resolve`, toplayicinin DURDURULMASINI gerektiriyordu;
+iceriden kosunca kilit zaten bu surecte.
 
 Mimariyi belirleyen canli olcum (2026-09-10):
 
@@ -34,6 +41,7 @@ from polybot.feed.clob_ws import BookStore
 from polybot.feed.rtds import symbols_for
 from polybot.net.goodbyedpi import GoodbyeDPI
 from polybot.net.guard import ConnectionGuard
+from polybot import resolve
 from polybot.store.writer import Archive
 
 log = logging.getLogger(__name__)
@@ -62,6 +70,13 @@ MARKET_RETENTION_S = 120.0
 # arsiv tamamen susar - bu projenin en kotu sonucu, sessizce hicbir sey
 # toplamak.
 HEALTH_SKIP_ALERT_EVERY = 5
+# Baglanti bozuk oldugu icin atlanan SONUC TOPLAMA turu bu sayida
+# birikince ERROR basilir. Kesif turundan AYRI bir sayi, cunku AYRI bir
+# kadans: kesif 60 saniyede bir, sonuc toplama `resolve_interval_for`
+# kadar (varsayilan 900 sn) bir kosar. Uc tur = ~45 dakika boyunca hic
+# sonuc toplanmamis demektir ve o sure kapsamanin sessizce dustugu
+# suredir.
+RESOLVE_SKIP_ALERT_EVERY = 3
 # Ardisik sink arizasi bu sayida birikince ERROR ile yukseltilir. Her arizada
 # traceback basmak (canlida ~6 tick/sn) kalici veri kaybini siradan log
 # gurultusu gibi gosterirdi.
@@ -157,9 +172,43 @@ _KNOWN_RESTART_REASONS = (
 # degisince. Panodaki karsiligi `web/src/lib/feed.js`,
 # `EXPECTED_STATUS_SCHEMA`; esitligi
 # `test_the_dashboard_status_schema_matches_the_collectors` zorluyor.
-STATUS_SCHEMA = 6
+STATUS_SCHEMA = 7
 GAMMA_PROBE_TIMEOUT_S = 20.0
 DPI_EXE = Path("tools/goodbyedpi/x86_64/goodbyedpi.exe")
+
+
+def resolve_interval_for(config: Config) -> float:
+    """Periyodik sonuc toplama turlari arasi bekleme - TURETILIR, uydurulmaz.
+
+    UC OLCULMUS GERCEKTEN cikar:
+
+      1. Marketler 5 ve 15 dakika ufuklu (`config.horizons`), yani market
+         SURELI bir olaydir ve bitisleri o kadansta birikir.
+      2. `resolve` bir marketi bitiminden `DEFAULT_BACKFILL_DELAY_S`
+         (1800 sn) once HIC sormaz - UMA cozumu canlida bitisten ~1 dakika
+         sonra geliyor, pay guvenli taraf.
+      3. Bir turda sorulan slug sayisi (olculdu: ~1.500) periyottan
+         BAGIMSIZ: yeniden kontrol penceresi 24 saat. Yani daha sik
+         kosmak listeyi kisaltmaz, yalnizca ayni listeyi daha sik sorar.
+
+    Buradan: periyot EN UZUN UFUK kadardir (900 sn). Bir periyotta en
+    fazla bir market penceresi dolusu market sorulmadan birikir. Ust
+    sinir `DEFAULT_BACKFILL_DELAY_S`: daha uzun bir periyotta tazeligi
+    artik UMA payi degil BIZIM beklememiz belirlerdi - yani bir toplama
+    araci, topladigi seyin en yavas parcasi olurdu.
+
+    Ufuk listesi bosalirsa (kesif semasi degistiyse) periyot KAYBOLMAZ:
+    sonuc toplama, kesif bozuldu diye durmamali - arsivdeki eski
+    marketlerin sonuclari hala eksik olabilir.
+    """
+    override = config.resolve_interval_s
+    if override:
+        return float(override)
+    horizons = [float(h) for h in (config.horizons or ())
+                if isinstance(h, (int, float)) and h > 0]
+    if not horizons:
+        return float(resolve.DEFAULT_BACKFILL_DELAY_S)
+    return min(max(horizons), float(resolve.DEFAULT_BACKFILL_DELAY_S))
 
 
 def _to_float(raw) -> float | None:
@@ -255,6 +304,38 @@ class Collector:
         # Baglanti bozuk diye arka arkaya atlanan kesif turu sayisi.
         self.skipped_discovery_cycles = 0
         self._tokens_changed = asyncio.Event()
+        # --- periyodik sonuc toplama -------------------------------------
+        # `polybot.resolve` ELLE kosturuluyordu ve unutuldugunda kapsama
+        # SESSIZCE cokuyordu: olculdu, iki elle kosumdan once arsivde 1548
+        # markete karsilik 76 sonuc vardi ve kanit kapisinin kapsamasi 296
+        # markette `no_resolution` yuzunden dusuyordu. Tek belirtisi kapi
+        # raporunun derinlerindeki bir sebep sayacaydi.
+        self.resolve_interval_s = resolve_interval_for(config)
+        # TUR SAYACLARI SEBEBE GORE AYRI. Tek sayac olsaydi "muhafiz
+        # sagliksiz, atlandi", "kostu ve patladi" ve "kostu, kismen
+        # basarisiz" ayni sayida toplanir ve insanin gordugu surum en
+        # sakin olani olurdu.
+        self.resolve_runs_ok = 0              # tur TAM kosdu
+        self.resolve_runs_partial = 0         # kosdu ama parca/satir patladi
+        self.resolve_runs_failed = 0          # tur ISTISNA ile dustu
+        self.resolve_runs_skipped_guard = 0   # muhafiz sagliksiz: HIC denenmedi
+        # Ardisik atlama - yalnizca ERROR kadansi icin (C3 deseni).
+        self._resolve_skips = 0
+        # EN SON TAMAMLANAN turun ani ve EN SON TAM KOSAN turun ani
+        # (monotonic). AYRI: "kosuyor ama her turda patliyor" ile
+        # "hic kosmuyor" ayni cumleyi kurmamali. Ikisi de None =
+        # OLCULMEDI, 0 DEGIL.
+        self._resolve_last_at: float | None = None
+        self._resolve_last_ok_at: float | None = None
+        # EN SON TAMAMLANAN turun sonucu; hic tamamlanmadiysa None.
+        self._resolve_last: resolve.CollectResult | None = None
+        self._resolve_last_alarms: list[str] | None = None
+        # CATISMA KUMULATIF SAYILIR. Tur basina sayac bir sonraki temiz
+        # turda 0'a doner ve yeniden kontrol penceresi (24 saat) dolunca
+        # catisan market bir daha hic sorulmaz - oysa arsivdeki satir
+        # hala upstream ile CELISIYOR olur. Bilesenin TEK "insan
+        # harekete gecmeli" sinyali sessizce kaybolamaz.
+        self.resolve_conflicts_total = 0
         # Toplayicinin ayaga kalktigi an. "Ilk tick henuz gelmedi"yi
         # SINIRLAMAK icin var (bkz. PRICE_STARTUP_GRACE_S): sinirsiz bir
         # "henuz", hic baslamamis bir beslemeyi sonsuza kadar saglikli
@@ -665,6 +746,201 @@ class Collector:
                 silent.append(shard)
         return silent
 
+    # --- periyodik sonuc toplama -----------------------------------------
+
+    def _resolve_connection_ok(self) -> bool:
+        """Sonuc toplama turu kosturulsun mu. Atlanan turlari sayar ve bagirir.
+
+        `_connection_ok`in KARDESI ama AYRI SAYAC: iki dongu ayri
+        kadanslarda kosuyor ve "kesif atlandi" ile "sonuc toplama
+        atlandi" ayri sonuclara cikiyor - biri yeni market goremiyor,
+        oteki bitmis marketin sonucunu alamiyor. Tek sayaca toplansalardi
+        sayi iki soruya birden cevap verirdi.
+
+        Olcut `is_healthy()`, `trading_allowed` DEGIL: bu fazda islem
+        yok ve kardes dongu de ayni yoklamayi okuyor. Iki dongunun
+        "baglanti saglikli mi" sorusuna FARKLI cevap vermesi, tek basina
+        bir sessizlik kaynagi olurdu.
+        """
+        if self.guard is None:
+            return True
+        if bool(self.guard.is_healthy()):
+            if self._resolve_skips:
+                log.info("baglanti saglikli, sonuc toplama suruyor "
+                         "(atlanan tur: %d)", self._resolve_skips)
+            self._resolve_skips = 0
+            return True
+        self.resolve_runs_skipped_guard += 1
+        self._resolve_skips += 1
+        if self._resolve_skips % RESOLVE_SKIP_ALERT_EVERY == 0:
+            log.error(
+                "SONUC TOPLANMIYOR: baglanti %d turdur bozuk (~%.0f sn), "
+                "sonuc toplama turu HIC denenmedi. Bitmis marketlerin "
+                "sonucu arsive girmiyor; kalibrasyonun tek referansi bu "
+                "tablo ve kanit kapisinin kapsamasi bu sure boyunca "
+                "sessizce dusuyor.",
+                self._resolve_skips,
+                self._resolve_skips * self.resolve_interval_s,
+            )
+        return False
+
+    def _note_resolve_result(self, result) -> None:
+        """Tamamlanan bir turun sonucunu kaydeder ve alarmlarini BAGIRIR.
+
+        Elle kosan insan `python -m polybot.resolve`'un ekrana bastigi
+        `*** CATISMA ***` satirini gorur; arka planda kosan turun
+        ciktisini GOREN KIMSE YOKTUR. Bu yuzden kosullar `resolve`
+        modulundeki TEK KOPYADAN (`alarm_reasons` / `rerun_reasons`)
+        okunur ve burada yeniden yazilmaz: biri degistirilip oteki
+        unutulsaydi otomasyon, elle kosumdan DAHA SESSIZ olurdu.
+        """
+        alarms = resolve.alarm_reasons(result)
+        reruns = resolve.rerun_reasons(result)
+        self._resolve_last_at = time.monotonic()
+        self._resolve_last = result
+        self._resolve_last_alarms = list(alarms)
+        self.resolve_conflicts_total += result.conflicts
+        if reruns:
+            # TUR TAMAMLANDI AMA EKSIK. "Tam kosdu"dan ayri sayilir:
+            # butun parcalari patlamis bir tur da `written == 0` doner ve
+            # ayni kovaya girseydi pano "az once basariyla kosdu" derken
+            # arsiv hicbir satir kazanmamis olurdu.
+            self.resolve_runs_partial += 1
+            log.warning(
+                "sonuc turu EKSIK kaldi (%s): sorulan %d, kontrol "
+                "EDILMEYEN %d. Bir sonraki tur tekrar soracak.",
+                ", ".join(reruns), result.requested, result.unprocessed)
+        else:
+            self.resolve_runs_ok += 1
+            self._resolve_last_ok_at = self._resolve_last_at
+        if result.conflicts:
+            # Bilesendeki TEK "insan gercekten harekete gecmeli" sinyali;
+            # en sessizi olamaz.
+            log.error(
+                "SONUC CATISMASI: %d market icin arsivdeki sonuc upstream "
+                "ile CELISIYOR (bu turda), surec omrunde toplam %d. "
+                "Arsivdeki satirlar KORUNDU. Kalibrasyonun tek referansi "
+                "bu tablo; hangisinin dogru olduguna INSAN karar vermeli.",
+                result.conflicts, self.resolve_conflicts_total)
+        other = [r for r in alarms if r != resolve.ALARM_CONFLICT]
+        if other:
+            log.error(
+                "sonuc turu ALARM uretti: %s - sorulan %d market icin "
+                "arsive yeni sonuc girmiyor olabilir (Gamma semasi "
+                "degismis?). Tekrar kosmak GECMEZ, insan bakmali.",
+                ", ".join(other), result.requested)
+        log.info(
+            "sonuc turu: sorulan %d, yeni %d, dogrulanan %d, catisan %d, "
+            "sonucu eksik bekleyen market %d",
+            result.requested, result.written, result.unchanged,
+            result.conflicts, result.pending_markets)
+
+    async def run_resolve_once(self):
+        """Bir sonuc toplama turu. ISTISNA SIZDIRMAZ, DONGUYU BLOKLAMAZ.
+
+        Arsiv TOPLAYICININ KENDI nesnesidir - yeniden acilmaz: DuckDB
+        yazma kolu surec disi ve tekelci, yani ikinci bir `Archive`
+        zaten acilamazdi. `polybot.resolve` CLI'i toplayici DURUKKEN
+        kosmak zorundaydi tam da bu yuzden; iceriden kosunca kilit
+        sorunu ortadan kalkar.
+
+        `call=asyncio.to_thread`: DuckDB yazimi ve `markets` taramasi
+        BLOKLAR. Olay dongusunde kossalardi 1 Hz defter ornekleme ve
+        saniyede ~900 mesajlik CLOB tuketimi tur boyunca dururdu -
+        sunucu yavas tuketiciyi `1013` ile atiyor.
+        """
+        try:
+            if not self._resolve_connection_ok():
+                return None
+            result = await resolve.backfill(
+                self.archive, self.config, client=self.client,
+                call=asyncio.to_thread)
+            # KAYIT DA `try` ICINDE. Disarida kalsaydi buradan kacan bir
+            # istisna turu HICBIR kovaya dusurmezdi: ne `runs_ok` ne
+            # `runs_failed` artar, dongunun disardaki `except`i onu
+            # yalnizca loglardi ve pano "hic tur olmadi" derdi.
+            self._note_resolve_result(result)
+            return result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.resolve_runs_failed += 1
+            log.exception(
+                "sonuc toplama turu BASARISIZ (%d. kez): bu turda arsive "
+                "HICBIR sonuc yazilmadi ya da sonuc kaydedilemedi.",
+                self.resolve_runs_failed)
+            return None
+
+    async def _resolve_loop(self) -> None:
+        """Periyodik sonuc toplama. Tur hatasi toplayiciyi dusurmez.
+
+        ONCE BEKLER, sonra kosar - `_discovery_loop` ile ayni desen. Acilista
+        kosmak cazip ama muhafiz o an HENUZ sagliksiz (`ConnectionGuard`
+        `_healthy = False` ile basliyor ve ilk yoklamayi yeni yapiyor),
+        yani ilk tur atlanmis sayilir ve sayaca sahte bir atlama yazardi.
+        """
+        while True:
+            await asyncio.sleep(self.resolve_interval_s)
+            try:
+                await self.run_resolve_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("sonuc toplama turu basarisiz, toplayici "
+                              "devam ediyor")
+
+    def _resolve_status(self) -> dict:
+        """Sonuc toplamanin panoya cikan hali.
+
+        HER ALAN AYRI BIR SORU. `None` her yerde OLCULMEDI demek, 0
+        DEGIL: "hic kosmadi" ile "kosdu, yeni sonuc yok" ayni sayilarla
+        anlatilamaz - olculen iki elle kosum tam da bu ayrimi
+        gerektiriyordu (1416 yeni; sonra 48 yeni + 1456 dogrulanmis).
+        """
+        now = time.monotonic()
+        last = self._resolve_last
+        return {
+            # Panonun "kac turdur kosmuyor" esigini TURETTIGI sayi.
+            "resolve_interval_s": self.resolve_interval_s,
+            "resolve_runs_ok": self.resolve_runs_ok,
+            "resolve_runs_partial": self.resolve_runs_partial,
+            "resolve_runs_failed": self.resolve_runs_failed,
+            "resolve_runs_skipped_guard": self.resolve_runs_skipped_guard,
+            # TAZELIK, SAYIDAN AYRI: kumulatif bir sayac "su an kosuyor
+            # mu" sorusuna cevap veremez. Iki yas da ayri: biri "tur
+            # tamamlandi mi", oteki "TAM kosdu mu".
+            "resolve_last_age_s": (
+                None if self._resolve_last_at is None
+                else now - self._resolve_last_at),
+            "resolve_last_ok_age_s": (
+                None if self._resolve_last_ok_at is None
+                else now - self._resolve_last_ok_at),
+            # SON TURUN SONUCU. `requested` olmasaydi "0 yeni sonuc"
+            # cumlesi, 1.500 market kontrol edilen saglikli bir turda da
+            # kurulurdu.
+            "resolve_last_requested": None if last is None else last.requested,
+            "resolve_last_written": None if last is None else last.written,
+            "resolve_last_unchanged": None if last is None else last.unchanged,
+            "resolve_last_conflicts": None if last is None else last.conflicts,
+            # Ag arizasi ile arsiv arizasi AYRI: biri beklemeyi, oteki
+            # diske bakmayi gerektirir.
+            "resolve_last_failed_batches": (
+                None if last is None else last.failed_batches),
+            "resolve_last_failed_writes": (
+                None if last is None else last.failed_writes),
+            # CLI'in ekrana bastigi alarmlarin SEBEP KODLARI (tek kopya:
+            # `resolve.alarm_reasons`). Arka planda kosan turun ciktisini
+            # kimse gormedigi icin panoya cikar.
+            "resolve_last_alarms": self._resolve_last_alarms,
+            "resolve_conflicts_total": self.resolve_conflicts_total,
+            # KAPSAMANIN ONCU GOSTERGESI: sonucu OLMASI GEREKEN ama
+            # olmayan market. Kanit kapisinda ayni gercek `no_resolution`
+            # sebep sayacinin derinlerinde, yani kapsama DUSTUKTEN sonra
+            # gorunuyor.
+            "resolve_pending_markets": (
+                None if last is None else last.pending_markets),
+        }
+
     def _twap_window_sources(self) -> tuple[int, int, dict[str, int]]:
         """Izlenen marketlerin penceresi OLCULDU MU, VARSAYILDI MI.
 
@@ -856,6 +1132,10 @@ class Collector:
             "twap_window_assumed_by_reason": twap_by_reason,
             "empty_discovery_cycles": self.empty_discovery_cycles,
             "skipped_discovery_cycles": self.skipped_discovery_cycles,
+            # SONUC TOPLAMA. Arsiv sayaclari bunu HIC gosteremez: sonuc
+            # tablosu dolu da olsa bos da olsa `last_book_ts` taze kalir
+            # ve baslik "arsivliyor" der - kapsama ise sessizce coker.
+            **self._resolve_status(),
         }
 
     def reset_books(self, token_ids) -> None:
@@ -1099,6 +1379,7 @@ class Collector:
             ("tampon yazimi", self._flush_loop()),
             ("defter ornekleme", self._sample_books_loop()),
             ("CLOB supervizoru", self._clob_supervisor()),
+            ("sonuc toplama", self._resolve_loop()),
             ("RTDS akisi",
              rtds.stream(self.config, self.config.assets, self.handle_price,
                          on_restart=self.handle_rtds_restart)),
@@ -1244,6 +1525,22 @@ async def _amain(args: argparse.Namespace | None = None) -> None:
         log.info("arsiv kapatildi")
 
 
+def _positive_seconds(raw: str) -> float:
+    """Pozitif saniye. 0 ve negatif REDDEDILIR, sessizce yorumlanmaz.
+
+    0'i "kapali" saymak cazip ama bu bilesenin var olma sebebi tam da
+    sonuc toplamanin KOSMAMASIYDI: kapatma yolunu, ustelik hicbir sey
+    yazmadan acmak, ortadan kaldirilan arizayi bir bayrak arkasina
+    saklamak olurdu.
+    """
+    value = float(raw)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            "periyot POZITIF olmali; 0/negatif deger sonuc toplamayi "
+            "SESSIZCE kapatirdi")
+    return value
+
+
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="polybot.collector",
@@ -1257,6 +1554,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--api-host", default=None, help="Varsayilan 127.0.0.1")
     parser.add_argument("--api-port", type=int, default=None,
                         help="Varsayilan 8000")
+    parser.add_argument(
+        "--resolve-interval", type=_positive_seconds, default=None,
+        help="Periyodik sonuc toplama turlari arasi saniye. Verilmezse "
+             "marketlerin ufkundan turetilir (bkz. resolve_interval_for).")
     return parser.parse_args(argv)
 
 
@@ -1267,6 +1568,7 @@ def _apply_args(config: Config, args: argparse.Namespace) -> Config:
         api_enabled=config.api_enabled or args.api,
         api_host=args.api_host or config.api_host,
         api_port=args.api_port or config.api_port,
+        resolve_interval_s=args.resolve_interval or config.resolve_interval_s,
     )
 
 
