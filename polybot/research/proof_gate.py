@@ -277,7 +277,7 @@ BUCKET_BRIER_GAP = 0.01
 # Model piyasadan KAC KAT daha emin olunca rapor GURULTU CIKARIR.
 #
 # BU BIR KAPI SARTI DEGIL, BIR GORUNURLUK ALETIDIR. Sigma'nin dis
-# referansi `fair_value`da (bkz. `MIN_SIGMA_REALIZED_RATIO`); buradaki
+# tabani `fair_value`da (bkz. `MIN_SIGMA_PER_SQRT_S`); buradaki
 # sayi baska bir soruyu sorar: uretilen OLASILIK, piyasanin fiyatina
 # gore ne kadar uc? Olculen bir ornekte model 0.000042, piyasa 0.035
 # diyordu - 800 KAT daha emin - ve bu hicbir yerde isaretlenmiyordu.
@@ -835,6 +835,70 @@ class ProofGateReport:
                     + ". Gozlemlerin COGUNLUGUNU bu guard hic sinamadi.")
         return head
 
+    def _realized_band_line(self) -> str:
+        """GERIYE donuk oranin BANDI - IKI TARAF AYRI AYRI. DUSURMEZ.
+
+        Bu bant bir donem marketi DUSURUYORDU (`sigma_far_from_realized`)
+        ve yanlis eksendeydi: kumelenme varken geriye donuk referans,
+        fiyatlamanin ihtiyaci olani 1.13-1.78 kat sisirir, yani guard tam
+        da SICRAMA SONRASI SAKINLESMIS marketleri dusurmeye egilimliydi
+        (bkz. `fair_value.MIN_SIGMA_PER_SQRT_S`).
+
+        DUSURME GITTI, SAYIM GITMEDI - ve artik iki taraf AYRI. Canli
+        kosumda 5 market o tek sayacla dusmustu ve hangi taraftan
+        dustukleri SONRADAN OGRENILEMEDI; tek sayac "donmus akis" ile
+        "mikroyapi gurultusuyle sisirilmis sigma"yi topluyordu.
+        """
+        total = len(self.observations)
+        measured = [o.sigma_realized_ratio for o in self.observations
+                    if o.sigma_realized_ratio is not None]
+        below = sum(1 for r in measured
+                    if r < fair_value.SIGMA_REALIZED_BAND_LOW)
+        above = sum(1 for r in measured
+                    if r > fair_value.SIGMA_REALIZED_BAND_HIGH)
+        return (
+            f"sigma GERIYE donuk bant [{fair_value.SIGMA_REALIZED_BAND_LOW:g}, "
+            f"{fair_value.SIGMA_REALIZED_BAND_HIGH:g}]: ALTINDA {below}, "
+            f"USTUNDE {above} gozlem (oran {len(measured)}/{total} gozlemde "
+            f"olculebildi). BU BANT ARTIK MARKET DUSURMEZ - yanlis eksende "
+            f"olcuyordu; sigma'nin tek dusurme siniri MUTLAK tabandir "
+            f"(yillik %{fair_value.MIN_SIGMA_ANNUAL * 100:.1f}, sebep "
+            f"sigma_below_floor). Iki taraf AYRI sayilir: alt taraf donmus "
+            f"akisin, ust taraf mikroyapi gurultusunun imzasidir.")
+
+    def _saturated_price_line(self) -> str:
+        """Varyans POZITIFKEN modelin TAM 0.0/1.0 dedigi gozlem sayisi.
+
+        BU BIR OLASILIK DEGIL, KAYAN NOKTA DOYGUNLUGUDUR: `norm.cdf`
+        z ~ 8.29'da tam 1.0, z ~ -37.68'de tam 0.0 doner. Gauss modeli
+        pozitif varyansta hicbir sonuca tam 0 ya da 1 atamaz; bu sayilar
+        modelin kendi dagiliminin DISINDADIR ve Brier'de tek bir yanlis
+        sonuc 1.0 ceza demektir.
+
+        CANLI OLCUM: 212 olculebilen gozlemin 11'inde (%5.2) oluyordu ve
+        HICBIR YERDE sayilmiyordu. `_confidence_line` bunu KISMEN
+        goruyor (model kesin, piyasa degilse oran sonsuz) ama iki taraf
+        da kesinse oran 1.0 cikar ve gozlem sessizce gecer.
+
+        KAPI SARTI DEGIL VE OLMAMALI: "sonucu 90 saniye kala gercekten
+        belirlenmis market" ile "donmus akis" AYNI z'yi uretir ve bu
+        olcunun ikisini ayiran bir tarafi yok. Sigma tabani (mutlak,
+        `sigma_below_floor`) ikincisini yakalar; bu satir yalnizca
+        birincisinin ne siklikta olduguna ISIK TUTAR.
+        """
+        total = len(self.observations)
+        hit = sum(1 for o in self.observations
+                  if o.model_prob <= 0.0 or o.model_prob >= 1.0)
+        tail = ("varyans POZITIFKEN tam 0.0/1.0 bir olasilik degil kayan "
+                "nokta doygunlugudur (norm.cdf z~8.29'da 1.0, z~-37.68'de "
+                "0.0 doner). Bu bir KAPI SARTI DEGIL: belirlenmis sonuc ile "
+                "donmus akis ayni z'yi uretir ve bu olcu ikisini AYIRMAZ - "
+                "ikincisi icin sigma tabanina (sigma_below_floor) bakin")
+        head = f"doygun fiyat: {hit}/{total} gozlemde model TAM 0.0/1.0 dedi"
+        if hit:
+            return f"DIKKAT - {head} ({tail})."
+        return f"{head} ({tail})"
+
     def _forward_sigma_line(self) -> str:
         """sigma / ILERIYE donuk ETKIN sigma - "sigma fazla kucuk mu"nun EKSENI.
 
@@ -979,7 +1043,9 @@ class ProofGateReport:
         # Yan yana durmalari bilincli: okuyan hangisinin hangi soruyu
         # cevapladigini karsilastirarak gorsun.
         lines.append(self._sigma_reference_line())
+        lines.append(self._realized_band_line())
         lines.append(self._forward_sigma_line())
+        lines.append(self._saturated_price_line())
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [
@@ -1375,10 +1441,11 @@ def _live_module_thresholds() -> dict[str, object]:
             shadow_fees.MAKER_REBATE_RATES.get("crypto"),
         "fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO":
             fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO,
-        "fair_value.MIN_SIGMA_REALIZED_RATIO":
-            fair_value.MIN_SIGMA_REALIZED_RATIO,
-        "fair_value.MAX_SIGMA_REALIZED_RATIO":
-            fair_value.MAX_SIGMA_REALIZED_RATIO,
+        "fair_value.MIN_SIGMA_ANNUAL": fair_value.MIN_SIGMA_ANNUAL,
+        "fair_value.SIGMA_REALIZED_BAND_LOW":
+            fair_value.SIGMA_REALIZED_BAND_LOW,
+        "fair_value.SIGMA_REALIZED_BAND_HIGH":
+            fair_value.SIGMA_REALIZED_BAND_HIGH,
         "fair_value.MIN_REALIZED_REFERENCE_RETURNS":
             fair_value.MIN_REALIZED_REFERENCE_RETURNS,
     }
@@ -1440,8 +1507,14 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "shadow.fees.FEE_RATES[crypto]": 0.07,
     "shadow.fees.MAKER_REBATE_RATES[crypto]": 0.20,
     "fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO": 0.25,
-    "fair_value.MIN_SIGMA_REALIZED_RATIO": 0.25,
-    "fair_value.MAX_SIGMA_REALIZED_RATIO": 4.0,
+    # SIGMA'NIN TEK DUSURME SINIRI - mutlak, dis referanssiz. Olculen
+    # canli dagilimda %1.0/yil 212 marketin 1'ini dusurur; %4.3/yil
+    # 19'unu dusururdu (bkz. `fair_value.MIN_SIGMA_PER_SQRT_S`).
+    "fair_value.MIN_SIGMA_ANNUAL": 0.01,
+    # ARTIK DUSURMEYEN ama RAPORLANAN bant. Degistirilirse raporun
+    # saydigi "bant disi gozlem" sayisi degisir, dusen market DEGISMEZ.
+    "fair_value.SIGMA_REALIZED_BAND_LOW": 0.25,
+    "fair_value.SIGMA_REALIZED_BAND_HIGH": 4.0,
     "fair_value.MIN_REALIZED_REFERENCE_RETURNS": 30,
 })
 
@@ -1475,6 +1548,12 @@ _THRESHOLD_MODULES: Mapping[str, object] = MappingProxyType({
 UNCERTIFIED_MODULE_THRESHOLDS = (
     "proof_gate.EXACT_TAIL_NODE_BUDGET",
     "fair_value.DEFAULT_VOL_LOOKBACK_S",
+    # TUREV VE BIRIM CEVRIMI, KNOB DEGIL: `MIN_SIGMA_PER_SQRT_S`
+    # tamamen `MIN_SIGMA_ANNUAL`den (onayli) ve yil uzunlugundan cikar.
+    # Ikisini de onaylamak ayni esigi IKI KEZ onaylamak olurdu ve biri
+    # elle degistirildiginde oteki sessizce onunla celisirdi.
+    "fair_value.MIN_SIGMA_PER_SQRT_S",
+    "fair_value.SECONDS_PER_YEAR",
     "coverage_audit.FEED_GAP_S",
 )
 

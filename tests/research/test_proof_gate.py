@@ -1609,3 +1609,63 @@ def test_each_candidate_row_carries_both_sigma_references(tmp_path):
     for line, score in zip(lines, report.walk_forward.selection_scores):
         assert "geri=" in line and "ileri=" in line
         assert f"ileri n={score.sigma_forward_n}/{score.observations}" in line
+
+
+# --- eski guard'in yerine gecen IKI OLCUM -------------------------------
+#
+# `sigma_far_from_realized` bir DUSURME sebebiydi ve yanlis eksendeydi
+# (bkz. `fair_value.MIN_SIGMA_PER_SQRT_S`). Dusurme gitti; onun tasidigi
+# BILGI gitmedi ve iki AYRI satira bolundu - biri bandin hangi tarafinin
+# asildigini, oteki fiyatin kayan noktada doygunlasip doygunlasmadigini
+# sayar. Ikisi tek satirda toplansaydi, eski guard'in ayirt edemedigi
+# ikilik raporun icine tasinirdi.
+
+def test_the_report_counts_each_side_of_the_realized_band_separately(tmp_path):
+    """OLCULEN KUSUR: canli kosumda 5 market `sigma_far_from_realized`
+    ile dusmustu ve hangi TARAFTAN dustukleri sonradan ogrenilemedi -
+    tek sayac iki bambaska arizayi (donmus akis / mikroyapi gurultusu)
+    topluyordu."""
+    from polybot.pricing.fair_value import (
+        SIGMA_REALIZED_BAND_HIGH, SIGMA_REALIZED_BAND_LOW)
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "sigma GERIYE donuk bant" in x)
+    below = sum(1 for o in report.observations
+                if o.sigma_realized_ratio is not None
+                and o.sigma_realized_ratio < SIGMA_REALIZED_BAND_LOW)
+    above = sum(1 for o in report.observations
+                if o.sigma_realized_ratio is not None
+                and o.sigma_realized_ratio > SIGMA_REALIZED_BAND_HIGH)
+    assert f"ALTINDA {below}" in line
+    assert f"USTUNDE {above}" in line
+    # ARTIK BIR DUSURME SEBEBI DEGIL, ve satir bunu SOYLUYOR.
+    assert "DUSURMEZ" in line
+    assert "sigma_far_from_realized" not in report.describe()
+
+
+def test_the_report_counts_prices_that_saturated_to_zero_or_one(tmp_path):
+    """VARYANS POZITIFKEN TAM 0.0/1.0 BIR OLASILIK DEGIL, KAYAN NOKTA
+    DOYGUNLUGUDUR - ve canli arsivde 212 olculen gozlemin 11'inde
+    gercekten oluyor. Hicbir yerde sayilmiyordu.
+
+    KAPI SARTI DEGIL: "sonucu gercekten belirlenmis market" ile "donmus
+    akis" ayni z'yi uretir ve ikisini ayiran bir olcu YOK. Sayilmasi
+    ise sart.
+    """
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "doygun fiyat" in x)
+    saturated = sum(1 for o in report.observations
+                    if o.model_prob <= 0.0 or o.model_prob >= 1.0)
+    assert f"{saturated}/{len(report.observations)}" in line
+    if saturated:
+        assert line.startswith("DIKKAT")
+
+
+def test_both_new_lines_are_always_printed(tmp_path):
+    """Satirin YOKLUGU ile "olculdu ve temiz" ayni goruntuyu uretirdi."""
+    text = _gate_with_n_markets(tmp_path, n=24).describe()
+    assert sum(1 for x in text.splitlines()
+               if "sigma GERIYE donuk bant" in x) == 1
+    assert sum(1 for x in text.splitlines() if "doygun fiyat" in x) == 1

@@ -18,6 +18,11 @@ Ikisi tek kanaldan donseydi cagiran "veri yok"u "kodum yanlis"tan ayiramaz
 ve ikisini de ayni sekilde yutardi.
 
 
+SIGMA'NIN MUTLAK BIR TABANI VAR (bkz. MIN_SIGMA_PER_SQRT_S) ve bu taban
+bir ORAN DEGIL: hicbir dis referansa bagli olmadigi icin referansin kendi
+arizasi bir marketi dusuremez, ve referansin olculemedigi yerde sigma
+sinirsiz kalmaz.
+
 SIGMA = 0 FIYATLANAMAZ (C1). Duz bir fiyat serisi mesru olarak tam 0.0
 sigma verir - `ewma_sigma` de `EwmaVolModel` de bunu belgeler. Ama
 `prob_up` sifir varyansta `var <= 0` dalina duser ve KESIN 1.0 ya da 0.0
@@ -135,73 +140,94 @@ DEFAULT_VOL_LOOKBACK_S = 1800.0
 # etmis olurdu ve niyetinden cok daha fazla marketi atardi.
 DEFAULT_MAX_OBSERVED_GAP_RATIO = 0.25
 
-# --- sigma'nin DIS REFERANSI -------------------------------------------
+# --- sigma'nin MUTLAK ALT SINIRI ---------------------------------------
 #
 # C1 guard'i yalnizca `sigma <= 0`i kesiyordu. Ama tarif ettigi ariza
 # ("en az bilginin oldugu yerde en kendinden emin cikti") SUREKLIDIR:
-# sigma yeterince kucukse `prob_up` zaten tam 0.0/1.0 doner ve hicbir sey
-# hata firlatmaz. Sigma'nin ne alt siniri ne dis referansi vardi; canli
-# olcumde 12 bitmis 15dk marketin karar aninda sigma 7.74e-6 ile 1.07e-4
-# arasinda, yani 14 KAT degisiyordu (BTC icin 7.74e-6 ~ yillik %4.3).
+# sigma yeterince kucukse `prob_up` tam 0.0/1.0 doner ve hicbir sey hata
+# firlatmaz. Sigma'nin bir alt siniri OLMALI.
 #
-# BURADAKI SINIR MUTLAK DEGIL GORELIDIR: ayni penceredeki GERCEKLESMIS
-# sigma'ya (bkz. `vol.realized_sigma`) oran. Mutlak bir tavan varlik ve
-# rejim basina ayri kalibrasyon isterdi; oran ise tahmincinin kendi
-# girdisine ne kadar sadik oldugunu sorar ve varliktan bagimsizdir.
+# ONCEKI COZUM YANLIS EKSENDEYDI VE OLCULDU. Sinir goreliydi: ayni
+# penceredeki GERIYE donuk gerceklesmis sigma'ya oran, bant [0.25, 4.0].
+# O referans, vol KUMELENMESI varken fiyatlamanin ihtiyaci olan ILERIYE
+# donuk sigma'yi 1.13 - 1.78 kat SISIRIYOR
+# (docs/ARASTIRMA_SECIM_YANLILIGI.md, D4) - yani guard tam da SICRAMA
+# SONRASI SAKINLESMIS marketleri, modelin DOGRU davrandigi marketleri
+# dusurmeye egilimliydi. Canli arsivde 5 market bu sebeple dusmustu.
 #
-# BANDIN GEREKCESI - OLCUMDEN:
-#   EwmaVolModel(hl=30) / gerceklesmis, medyan 0.604   (BTC, 5011 s)
-#   EwmaVolModel(hl=60) / gerceklesmis, medyan 0.803
-# Yani aday izgarasinin NORMAL calisma noktasi 0.60-0.80 arasindadir ve
-# bir sinir onu kesemez - keserse kapi modelin dogru calismasini "veri
-# eksigi" diye sayardi. 0.25, o noktanin 2.4 kat altinda; incelemenin
-# adlandirdigi sekil ("sigma gerceklesmisin 1/10'u") disarida kalir.
+# ILERIYE DONUK REFERANSA BAGLANAMAZ: o referans karar anindan SONRAKI
+# tick'leri okur, yani bir FIYATLAMA girdisi olamaz. Bakis-ilerisi
+# olurdu. (Rapor onu KAPANMIS marketler icin ayrica olcer; bkz.
+# `twap_digital.forward_effective_sigma`.)
 #
-# BANT LOGARITMIK OLARAK SIMETRIK (0.25 = 1/4, 4.0 = 4) ve bilerek:
-# korkulan ariza dusuk sigma ama tek yanli bir sinir, ters yondeki
-# arizayi (mikroyapi gurultusuyle sisirilmis sigma) raporda gorunmez
-# kilardi.
+# GERIYE KALAN TEK DOGRU EKSEN SIGMA'NIN KENDISIDIR - mutlak, dis
+# referanssiz, varliktan bagimsiz olarak savunulabilir bir taban.
 #
-# BU GUARD IKI AYRI GERCEGI YAKALAR VE IKISINI AYIRAMAZ. Bu cumle
-# yorumun en onemli kismi, cunku ilk yazim yalnizca birini anlatiyordu
-# ("sigma gerceklesmisin 1/10'u cunku VERI BOZUK"):
+# TABANIN OLCULMUS GEREKCESI. Canli arsivden (API uzerinden; arsiv
+# toplayicinin yazma kilidi altinda) 244 tamamlanmis 15dk marketin karar
+# anindaki sigma'si okundu, 212'sinde olculebildi:
 #
-#   (1) VERI BOZUKLUGU - tahminciye giren tick'ler gercegi anlatmiyor.
-#   (2) REJIM DEGISIMI - veri KUSURSUZ, tahminci DOGRU calisiyor. Oran,
-#       EWMA ile AYNI PENCEREDEKI AGIRLIKSIZ tahminciyi karsilastiriyor;
-#       farkin kaynagi AGIRLIKLANDIRMADIR. Lookback'in basinda bir
-#       sicrama olup sonra sakinlesen bir markette agirliksiz referans
-#       yuksek kalir, EWMA duser ve oran bandin ALTINA iner - hicbir sey
-#       bozuk olmadan.
+#     varlik  medyan               en dusuk
+#     btc     1.35e-05 (%7.6/yil)  3.84e-07 (%0.22/yil)
+#     eth     2.45e-05 (%13.7)     3.77e-06 (%2.1)
+#     sol     5.55e-05 (%31.2)     2.95e-05 (%16.6)
+#     xrp     4.53e-05 (%25.5)     2.46e-05 (%13.8)
+#     TUMU    3.74e-05 (%21.0)  p1 3.47e-06  p5 5.12e-06
 #
-# OLCULEN KANIT: 392 tamamlanmis marketin 2'sinde atesledi, ikisi de BTC
-# ve ikisinde de besleme KUSURSUZ (601 tick, 1,0 sn bosluk). Bu, (2)'nin
-# imzasidir. Guard KALDIRILMIYOR ve esik GEVSETILMIYOR - iki durumda da
-# fiyat uretmemek dogru karardir - ama rapor okuyani "veri bozuk" diye
-# YANLIS ISE gondermemeli.
+# Bir tabanin KAC MARKETI dusurecegi ayni olcumden:
 #
-# SEBEP ADI BILEREK "sigma_far_from_realized": OLCUMU adlandiriyor,
-# SEBEBI degil. Guard iki nedeni ayirt edemiyorken sebebi adlandiran bir
-# etiket (`corrupt_feed` gibi) olmayan bir teshisi varmis gibi
-# gosterirdi.
-MIN_SIGMA_REALIZED_RATIO = 0.25
-MAX_SIGMA_REALIZED_RATIO = 4.0
+#     yillik %0.5 -> 1/212   %1.0 -> 1/212   %2.0 -> 3/212 (%1.4)
+#     yillik %3.0 -> 11/212  %4.3 -> 19/212 (%9.0)  %10 -> 51/212 (%24)
+#
+# BU OLCUM BRIEF'IN VARSAYIMINI CURUTUYOR: "yillik %4,3 savunulamazdi"
+# denmisti, ama %4,3'luk bir taban canli marketlerin %9'unu dusururdu -
+# yani dagilimda BOSLUK YOK ve baglayan her taban, sakin ama SAGLIKLI
+# marketleri de keser.
+#
+# SECILEN TABAN %1,0/YIL. Gerekce iki tarafli:
+#   - BAGLAMASI GEREKEN YERI BAGLIYOR: BTC'nin gerceklesmis yillik volu
+#     hicbir ufukta %20'nin altina inmedi; 60 saniyelik bir EWMA'nin
+#     yillik %1 okumasi piyasanin degil AKISIN duz oldugunu soyler.
+#   - BAGLAMAMASI GEREKEN YERI BAGLAMIYOR: olculen 212 marketin
+#     1'ini (%0.5) dusurur - eski goreli guard'in dusurdugu 5/328
+#     (%1.5) marketten DAHA AZ.
+#
+# SEBEP ADI "sigma_below_floor": guard artik TEK bir seyi yakaliyor ve
+# adi onu soyluyor. Eski ad ("sigma_far_from_realized") bir OLCUMU
+# adlandiriyordu cunku guard iki ayri gercegi (veri bozuklugu / rejim
+# degisimi) ayirt edemiyordu; bu taban oyle bir ikilik tasimiyor.
+#
+# BU TABAN SATURASYONU ENGELLEMEZ VE ENGELLEDIGINI IDDIA ETMEZ. Tabanin
+# tam ustundeki bir sigma ile bile `prob_up` TAM 1.0 donebilir (canli
+# olcumde 212 gozlemin 11'inde donuyor). O AYRI bir olcumdur ve kapi
+# raporunda AYRI bir satirda, GURULTULU olarak sayilir - bir dusurme
+# sebebi DEGILDIR, cunku "sonucu gercekten belirlenmis market" ile
+# "donmus akis" ayni z'yi uretir ve sigma tabanindan farkli olarak burada
+# ikisini ayiran bir olcu YOK.
+SECONDS_PER_YEAR = 365.25 * 24 * 3600.0
+MIN_SIGMA_ANNUAL = 0.01
+MIN_SIGMA_PER_SQRT_S = MIN_SIGMA_ANNUAL / math.sqrt(SECONDS_PER_YEAR)
 
-# Referansin KENDISININ olculebilir sayilmasi icin gereken en az getiri.
+# --- sigma'nin GERIYE donuk referansi: ARTIK BIR GUARD DEGIL, BIR OLCU -
 #
-# Gerceklesmis varyansin goreli standart hatasi ~sqrt(2/n)'dir; n=30'da
-# %26, yani bandin 4 katlik marjinin cok altinda. Daha az getiriyle
-# hesaplanan bir "gerceklesmis sigma" kendisi gurultudur ve onunla
-# kiyaslamak marketi SIGMA yuzunden degil REFERANS yuzunden dusururdu -
-# yani bu guard, olcemedigi yerde HUKUM VERMEZ ve `realized_sigma`
-# alanini `None` birakir. "Olculemedi" ile "olculdu, bantta" ayni
-# gorunmez.
+# Bu bant bir donem marketi DUSURUYORDU; yukarida anlatilan eksen hatasi
+# yuzunden dusurmuyor. Sayilar KALDI cunku bandin disina dusen gozlem
+# sayisi hala raporlanan bir OLCUMDUR - ve artik IKI TARAF AYRI AYRI
+# sayiliyor (bkz. `proof_gate`). Tek sayacta toplandiklarinda "sigma
+# gerceklesmisin dortte birinden kucuk" ile "dort katindan buyuk" ayni
+# satirda duruyordu ve canli kosumdaki 5 dusen marketin hangi taraftan
+# geldigi SONRADAN OGRENILEMEDI.
 #
-# BUNUN BEDELI SAYILIR: guard'in HIC BAKAMADIGI market, dusmeden gecer.
-# Kac tanesi oldugu `proof_gate` raporunda AYRI bir satirda durur
-# ("sigma dis referansi: ..."), cunku "guard bakti ve temiz buldu" ile
-# "guard hic bakamadi" aksi halde ayni sessiz goruntuyu uretirdi. Ayni
-# sayi `CandidateScore.sigma_realized_n`in de dayanagi.
+# Bant logaritmik olarak simetrik (0.25 = 1/4, 4.0 = 4) ve bilerek: tek
+# yanli bir olcu, ters yondeki arizayi (mikroyapi gurultusuyle sisirilmis
+# sigma) raporda gorunmez kilardi.
+#
+# Bandin normal calisma noktasi OLCULDU: EwmaVolModel(hl=30)/gerceklesmis
+# medyan 0.604, hl=60 icin 0.803 (BTC, 5011 s). Yani 0.25'in disina
+# dusmek olagan calismanin 2.4 kat otesidir.
+SIGMA_REALIZED_BAND_LOW = 0.25
+SIGMA_REALIZED_BAND_HIGH = 4.0
+
 MIN_REALIZED_REFERENCE_RETURNS = 30
 
 
@@ -575,11 +601,26 @@ def fair_value_from_inputs(
         _skip(market, at, "zero_sigma", f"sigma={sigma} ({len(vol_ticks)} tick)")
         return None
 
-    # --- sigma'nin DIS REFERANSI: ayni penceredeki gerceklesmis sigma.
-    # Bkz. MIN_SIGMA_REALIZED_RATIO. AYRI BIR SEBEP ADI: "sigma <= 0" ile
-    # "sigma gerceklesmisin 1/10'u" iki farkli gercekliktir ve ikisi
-    # `bad_sigma` kovasinda toplansaydi en tehlikeli ariza bir NaN ile
-    # ayni satirda dururdu.
+    # --- sigma'nin MUTLAK ALT SINIRI. Bkz. MIN_SIGMA_PER_SQRT_S.
+    # AYRI BIR SEBEP ADI: "sigma <= 0" ile "sigma yillik %1'in altinda"
+    # iki farkli gercekliktir ve ikisi `bad_sigma`/`zero_sigma`
+    # kovasinda toplansaydi en tehlikeli ariza bir NaN ile ayni satirda
+    # dururdu.
+    #
+    # DIS REFERANSA IHTIYAC YOK VE BU BILINCLI: eski goreli guard,
+    # referansi olculemeyen her markette sigma'yi TAMAMEN sinirsiz
+    # birakiyordu.
+    if sigma < MIN_SIGMA_PER_SQRT_S:
+        _skip(market, at, "sigma_below_floor",
+              f"sigma={sigma:.6g} < taban {MIN_SIGMA_PER_SQRT_S:.6g} "
+              f"(yillik %{MIN_SIGMA_ANNUAL * 100:.1f}; olculen sigma "
+              f"~yillik %{sigma * math.sqrt(SECONDS_PER_YEAR) * 100:.2f}) "
+              f"({len(vol_ticks)} tick)")
+        return None
+
+    # --- GERIYE donuk gerceklesmis sigma: OLCULUR, DUSURMEZ.
+    # Oran `FairValue.realized_sigma` ile disari verilir ve kapi raporu
+    # bandin disina dusen gozlemleri IKI TARAF ICIN AYRI AYRI sayar.
     realized: float | None = None
     if len(vol_ticks) - 1 >= MIN_REALIZED_REFERENCE_RETURNS:
         try:
@@ -591,17 +632,6 @@ def fair_value_from_inputs(
             log.warning("gerceklesmis sigma referansi uretilemedi "
                         "market=%s at=%s: %s", market.slug, at.isoformat(), exc)
             realized = None
-    if realized is not None and realized > 0.0:
-        ratio = sigma / realized
-        if not (MIN_SIGMA_REALIZED_RATIO <= ratio <= MAX_SIGMA_REALIZED_RATIO):
-            _skip(market, at, "sigma_far_from_realized",
-                  f"sigma={sigma:.6g} gerceklesmis={realized:.6g} "
-                  f"oran={ratio:.4g} bant "
-                  f"[{MIN_SIGMA_REALIZED_RATIO:g}, "
-                  f"{MAX_SIGMA_REALIZED_RATIO:g}] "
-                  f"({len(vol_ticks)} tick)")
-            return None
-
     # --- gozlenen TWAP penceresi (yalnizca pencere acildiysa)
     window_start = market.range_end - timedelta(seconds=window_s)
     observed_mean_log = None

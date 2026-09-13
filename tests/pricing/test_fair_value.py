@@ -960,45 +960,67 @@ def _dense_case(sigma: float):
     return _pure(market, at, ticks, vol=FakeVol(sigma))
 
 
-def test_a_sigma_far_below_realized_is_refused_with_its_OWN_reason(caplog):
-    """"sigma <= 0" ile "sigma gerceklesmisin 1/50'si" IKI AYRI GERCEKLIK.
+def test_a_sigma_below_the_absolute_floor_is_refused_with_its_OWN_reason(
+        caplog):
+    """"sigma <= 0" ile "sigma mutlak taban sinirinin altinda" IKI AYRI
+    GERCEKLIK ve ayni kovaya cokemezler.
 
-    Ikincisi `bad_sigma` kovasina cokertilseydi, en tehlikeli ariza
-    (en az bilginin oldugu yerde en kendinden emin cikti) bir NaN ile
-    ayni satirda toplanirdi.
+    TABAN MUTLAKTIR, BIR ORAN DEGIL: hicbir dis referansa bagli
+    degildir, yani bir referansin KENDI arizasi bu marketi dusuremez.
     """
+    from polybot.pricing.fair_value import MIN_SIGMA_PER_SQRT_S
+
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        fv = _dense_case(1e-4 / 50.0)
+        fv = _dense_case(MIN_SIGMA_PER_SQRT_S / 2.0)
     assert fv is None
-    assert "reason=sigma_far_from_realized" in caplog.text
+    assert "reason=sigma_below_floor" in caplog.text
     assert "reason=bad_sigma" not in caplog.text
     assert "reason=zero_sigma" not in caplog.text
 
 
-def test_a_sigma_far_above_realized_is_refused_too(caplog):
-    """Bant logaritmik olarak SIMETRIK: yalnizca dusuk tarafi kesen bir
-    sinir, ters yondeki arizayi raporda gorunmez kilardi."""
+def test_the_floor_does_not_cut_the_measured_live_operating_point():
+    """OLCULEN CANLI DAGILIM (244 tamamlanmis 15dk market, API uzerinden,
+    karar aninda): BTC medyani 1.35e-5 (yillik %7.6), tum varliklarin
+    p1'i 3.47e-6, en dusuk degeri 3.84e-7 (yillik %0.22).
+
+    Taban yalnizca o EN UC degeri keser; p1 dahil calisma noktasinin
+    tamami gecer. Kesseydi kapi, modelin normal calismasini "veri
+    eksigi" diye sayardi - eski goreli bandin tam olarak yaptigi sey.
+    """
+    for sigma in (3.47e-6, 5.12e-6, 1.35e-5, 3.74e-5):
+        assert _dense_case(sigma) is not None, sigma
+
+
+def test_the_backward_realized_band_no_longer_drops_a_market(caplog):
+    """OLCULEN EKSEN HATASI: eski guard sigma'yi GERIYE donuk
+    gerceklesmis sigma ile kiyasliyordu ve o referans, kumelenme varken
+    fiyatlamanin ihtiyaci olani 1.13-1.78 kat SISIRIYOR
+    (docs/ARASTIRMA_SECIM_YANLILIGI.md, D4). Yani guard tam da SICRAMA
+    SONRASI SAKINLESMIS marketleri - modelin DOGRU davrandigi
+    marketleri - dusurmeye egilimliydi.
+
+    Oran SILINMEDI: `realized_sigma` disari verilmeye devam ediyor ve
+    rapor bandi asan gozlemleri IKI TARAF ICIN AYRI AYRI sayiyor. Giden
+    tek sey, yanlis eksende verilen DUSURME kararidir.
+    """
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        fv = _dense_case(1e-4 * 50.0)
-    assert fv is None
-    assert "reason=sigma_far_from_realized" in caplog.text
+        low = _dense_case(1e-4 / 50.0)
+        high = _dense_case(1e-4 * 50.0)
+    assert low is not None and high is not None
+    assert "reason=sigma_far_from_realized" not in caplog.text
+    # OLCUM YERINDE: oran hala hesaplanabilir.
+    assert low.realized_sigma == pytest.approx(1e-4, rel=1e-3)
+    assert low.sigma / low.realized_sigma == pytest.approx(0.02, rel=1e-2)
+    assert high.sigma / high.realized_sigma == pytest.approx(50.0, rel=1e-2)
 
 
 def test_a_sigma_inside_the_band_is_priced_and_carries_the_reference():
-    """Esigin gectigi yerde de referans DISARI VERILIR: bir esigin
-    gectigine guvenmek, olcumu gormekle ayni sey degil."""
+    """Referans DISARI VERILIR: bir esigin gectigine guvenmek, olcumu
+    gormekle ayni sey degil."""
     fv = _dense_case(1e-4)
     assert fv is not None
     assert fv.realized_sigma == pytest.approx(1e-4, rel=1e-3)
     assert fv.sigma / fv.realized_sigma == pytest.approx(1.0, rel=1e-3)
-
-
-def test_the_band_does_not_reject_the_estimator_s_own_operating_point():
-    """Canli olcum: EwmaVolModel(hl=30)/gerceklesmis medyan 0.604,
-    hl=60 icin 0.803. Bant bu noktalari KESMEMELI - keserse kapi
-    modelin normal calismasini veri eksigi diye sayardi."""
-    for ratio in (0.604, 0.803):
-        assert _dense_case(1e-4 * ratio) is not None
 
 
 def test_a_reference_too_thin_to_measure_does_not_reject_anything(caplog):
@@ -1010,11 +1032,34 @@ def test_a_reference_too_thin_to_measure_does_not_reject_anything(caplog):
     ticks = _ticks([(-10, 100.0), (850, 200.0), (860, 204.0), (870, 208.0)])
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         fv = _pure(market, at, ticks, vol=FakeVol(0.002))
-    # Oran ~0.09, yani bandin cok disinda - ama referansin kendisi
-    # olculebilir degil.
     assert fv is not None
     assert fv.realized_sigma is None
-    assert "reason=sigma_far_from_realized" not in caplog.text
+
+
+def test_the_floor_binds_even_where_no_reference_can_be_measured(caplog):
+    """TABANIN REFERANSA IHTIYACI YOK - eski guard'in olamadigi sey tam
+    olarak buydu: referans olculemeyen her markette sigma'nin HICBIR alt
+    siniri kalmiyordu."""
+    from polybot.pricing.fair_value import MIN_SIGMA_PER_SQRT_S
+
+    market = _market()
+    at = T0 + timedelta(seconds=870)
+    ticks = _ticks([(-10, 100.0), (850, 100.0), (860, 100.0), (870, 100.0)])
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        fv = _pure(market, at, ticks, vol=FakeVol(MIN_SIGMA_PER_SQRT_S / 10.0))
+    assert fv is None
+    assert "reason=sigma_below_floor" in caplog.text
+
+
+def test_the_floor_is_stated_as_an_annualised_volatility():
+    """Sayi savunulabilir olmali, yani INSANIN OKUYABILECEGI bir birimde
+    turetilmis olmali: saniye^-0.5'lik ham bir esik hicbir okuyucunun
+    "bu makul mu" diye soramayacagi bir sayidir."""
+    from polybot.pricing.fair_value import (
+        MIN_SIGMA_ANNUAL, MIN_SIGMA_PER_SQRT_S, SECONDS_PER_YEAR)
+
+    assert MIN_SIGMA_PER_SQRT_S == pytest.approx(
+        MIN_SIGMA_ANNUAL / math.sqrt(SECONDS_PER_YEAR), rel=1e-3)
 
 
 def test_a_subclass_that_REVOKES_the_declaration_is_refused(caplog):

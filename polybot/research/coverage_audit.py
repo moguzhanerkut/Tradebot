@@ -193,6 +193,15 @@ REASON_WINDOWS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "zero_sigma": (FAMILY_PRICE, WINDOW_VOL),
     "bad_sigma": (FAMILY_PRICE, WINDOW_VOL),
     "vol_unavailable": (FAMILY_PRICE, WINDOW_VOL),
+    # Sigma MUTLAK tabanin altinda (bkz.
+    # `fair_value.MIN_SIGMA_PER_SQRT_S`). Ailesi ve araligi eskisiyle
+    # AYNI - sigma yine yalnizca vol penceresinden cikiyor - degisen tek
+    # sey, sinirin bir ORAN degil MUTLAK bir taban olmasi.
+    "sigma_below_floor": (FAMILY_PRICE, WINDOW_VOL),
+    # ARTIK URETILMEYEN SEBEP, ESLEMESI BILEREK DURUYOR: canli arsivde
+    # bu adla dusmus 5 market var ve eski bir kosumun ciktisi bu araca
+    # verildiginde sebep "eslenmemis" diye gurultu cikarmamali. Yeni
+    # sebep (`sigma_below_floor`) ustte, KENDI satirinda duruyor.
     "sigma_far_from_realized": (FAMILY_PRICE, WINDOW_VOL),
     # Gozlenen TWAP penceresi: `range_end` ONCESI, karar aninda genelde
     # HENUZ ACILMAMISTIR - o zaman aralik olculemez ve bu ayri bir
