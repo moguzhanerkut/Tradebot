@@ -27,6 +27,7 @@ from polybot.core.types import Market, PriceTick
 from polybot.feed.rtds import symbols_for
 from polybot.pricing.conventions import StrikeConvention
 from polybot.pricing.fair_value import FairValueInputs, fair_value_from_inputs
+from polybot.pricing.twap_digital import forward_effective_sigma
 from polybot.pricing.vol import EwmaVolModel
 from polybot.store.schema import MARKET_SELECT, market_from_row
 from polybot.store.writer import Archive
@@ -149,6 +150,34 @@ DEFAULT_MAX_BOOK_STALENESS_S = 30.0
 DEFAULT_FOLDS = 4
 DEFAULT_MIN_TRAIN = 100
 DEFAULT_MIN_TEST = 50
+
+# --- ILERIYE donuk sigma referansinin OLCULEBILIR sayilma sartlari ------
+#
+# Referans, karar ani ile `range_end` arasindaki (15dk marketlerde 90 s)
+# kuadratik varyasyondan cikar. O aralik SEYREK orneklendiginde tahmin
+# sistematik olarak KUCUK cikar - gorulmeyen hareket varyansa girmez -
+# ve boyle bir sayi "model fazla emin" gibi okunurdu. Yani eksik
+# ornekleme, bu referansi HER ZAMAN modelin aleyhine degil, okuyani
+# YANILTACAK yonde bozar.
+#
+# NEDEN 30 GETIRI: gerceklesmis varyansin goreli standart hatasi
+# ~sqrt(2/n); n=30'da %26. `fair_value.MIN_REALIZED_REFERENCE_RETURNS`
+# ile AYNI sayi ve AYNI gerekce, ama AYRI SABIT: biri geriye donuk
+# 600 s'lik pencereyi, oteki ileriye donuk 90 s'lik pencereyi baglar ve
+# tek sabit olsalardi birini degistiren otekini sessizce degistirirdi.
+FORWARD_SIGMA_MIN_RETURNS = 30
+
+# Karar ani ile `range_end` arasinda kabul edilen EN BUYUK KESINTISIZ
+# bosluk, o araligin orani olarak. Uclar DAHIL (karar anindan ilk
+# tick'e ve son tick'ten `range_end`e olan bosluklar da orneklenmemis
+# suredir).
+#
+# `fair_value.DEFAULT_MAX_OBSERVED_GAP_RATIO` ile ayni sayi ve ayni
+# gerekce ("ortalamanin hicbir kesintisiz ceyregi orneklenmemis
+# olamaz"), yine AYRI SABIT: o esik FIYAT URETIMINI baglar, bu esik bir
+# OLCUMUN yayinlanmasini. Tek sabit olsalardi bir kapsama karari sessizce
+# bir fiyatlama karari olurdu.
+FORWARD_SIGMA_MAX_GAP_RATIO = 0.25
 
 # Polymarket CLOB'un fiyat izgarasi. Gecerli emir fiyatlari 0.001 ile
 # 0.999 arasindadir; 1.0 (ve 0.0) izgara DISIDIR.
@@ -284,6 +313,28 @@ class Observation:
     # Referans olculemediyse `None` - 1.0 DEGIL, cunku 1.0 "olculdu ve
     # tam uyuyor" demektir.
     sigma_realized_ratio: float | None = None
+    # sigma / ILERIYE donuk ETKIN sigma (bkz.
+    # `twap_digital.forward_effective_sigma`). "SIGMA FAZLA KUCUK MU"
+    # SORUSUNUN CEVAPLANABILECEGI TEK EKSEN BUDUR:
+    #
+    #     > 1  model piyasayi oldugundan OYNAK gordu (sigma fazla BUYUK)
+    #     < 1  model oldugundan SAKIN gordu (sigma fazla KUCUK)
+    #
+    # `sigma_realized_ratio` ILE AYNI SORUYU CEVAPLAMAZ ve ondan
+    # sistematik olarak FARKLIDIR: sentetik olcumde ayni tahminci geriye
+    # gore 0.917, ileriye gore 1.038 uretti (D4). Iki alanin tek sayiya
+    # cokmesi ya da hangisinin hangi soruyu cevapladiginin
+    # belirsizlesmesi bu olcum hattinin imza kusurudur.
+    #
+    # BAKIS-ILERISI DEGIL, CUNKU FIYATA GIRMEZ: karar anindan SONRAKI
+    # tick'lerden hesaplanir ve yalnizca KAPANMIS marketlerin sonradan
+    # olculmesinde kullanilir. Fiyatlama yoluna hicbir sekilde baglanmaz.
+    #
+    # TEK MARKET ICIN COK GURULTULU (90 s'lik bir kuadratik varyasyon):
+    # yalnizca MEDYANI raporlanir, market basina hukum verilmez.
+    #
+    # Olculemediyse `None` - ve market DUSMEZ.
+    sigma_forward_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -500,6 +551,15 @@ class ResearchData:
     filtered: Mapping[str, int]
     markets_seen: int
     book_queries: int = 0
+    # market_id -> ILERIYE donuk ETKIN sigma (saniye^-0.5). Olculemeyen
+    # market ANAHTAR TASIMAZ.
+    #
+    # BURADA TICK DEGIL SKALER DURUYOR VE BU BILINCLI: karar anindan
+    # SONRAKI tick'ler `ticks` icine konsaydi `observations_for`in
+    # dilimleme korumasi tek bir hatayla delinebilir ve backtest
+    # sessizce iyilesirdi. Skaler bir sayi fiyatlama yoluna girecek bir
+    # sekle sahip DEGILDIR.
+    forward_sigma: Mapping[str, float] = MappingProxyType({})
 
 
 def _count(counter: dict[str, int], reason: str) -> None:
@@ -715,6 +775,7 @@ def load_research_data(
         decisions[market.market_id] = decided_at
 
     ticks = _load_ticks(archive, markets, decisions, config)
+    forward_sigma = _load_forward_sigma(archive, markets, decisions)
 
     book_top: dict[str, BookQuote] = {}
     book_queries = 0
@@ -740,6 +801,7 @@ def load_research_data(
         filtered=MappingProxyType(dict(filtered)),
         markets_seen=markets_seen,
         book_queries=book_queries,
+        forward_sigma=MappingProxyType(dict(forward_sigma)),
     )
 
 
@@ -775,6 +837,81 @@ def _load_ticks(
         )
         out[symbol] = tuple(PriceTick(ts, src, sym, price)
                             for ts, src, sym, price in rows)
+    return out
+
+
+def _load_forward_sigma(
+    archive: Archive,
+    markets: Sequence[Market],
+    decisions: Mapping[str, datetime],
+) -> dict[str, float]:
+    """Her market icin ILERIYE donuk ETKIN sigma - karar aniyla kapanis arasi.
+
+    AYRI SORGU, AYRI HARITA, BILEREK. `_load_ticks`in ust siniri
+    `max(karar ani)`dir ve bu bir BAKIS-ILERISI korumasidir. Buradaki
+    tick'ler o sinirin OTESINDEDIR; ayni haritaya konsalardi fiyatlama
+    yolunun tek dilimleme hatasi backtest'i sessizce iyilestirirdi. Bu
+    fonksiyon disariya yalnizca market basina TEK SKALER verir.
+
+    OLCULEMEYEN MARKET ANAHTAR TASIMAZ. Seyrek orneklenmis bir ileriye
+    donuk pencere sistematik olarak KUCUK sigma uretir (gorulmeyen
+    hareket varyansa girmez) ve o sayi raporda "model fazla emin" diye
+    okunurdu - yani eksik ornekleme burada sessiz degil YANILTICI olurdu.
+    Bu yuzden iki sart aranir ve ikisi de ADIYLA sabit:
+    `FORWARD_SIGMA_MIN_RETURNS` ve `FORWARD_SIGMA_MAX_GAP_RATIO`.
+    """
+    if not markets:
+        return {}
+    symbols: set[str] = set()
+    for market in markets:
+        symbols.update(symbols_for([market.asset]))
+    if not symbols:
+        return {}
+    lo = min(decisions[m.market_id] for m in markets)
+    hi = max(m.range_end for m in markets)
+    by_symbol: dict[str, tuple[PriceTick, ...]] = {}
+    for symbol in sorted(symbols):
+        rows = archive.query_params(
+            "SELECT ts, source, symbol, price FROM prices "
+            "WHERE symbol = ? AND ts >= ? AND ts <= ? ORDER BY ts",
+            [symbol, lo, hi],
+        )
+        by_symbol[symbol] = tuple(PriceTick(ts, src, sym, price)
+                                  for ts, src, sym, price in rows)
+    out: dict[str, float] = {}
+    for market in markets:
+        window_s = float(market.twap_window_s or 0)
+        if window_s <= 0.0:
+            continue
+        at = decisions[market.market_id]
+        span_s = (market.range_end - at).total_seconds()
+        if span_s <= window_s:
+            # Karar ani penceredeyse bolen baska bir formuldendir; bu
+            # referans yalnizca pencere ACILMADAN once tanimlidir.
+            continue
+        names = symbols_for([market.asset])
+        if not names:
+            continue
+        inside = ticks_between(by_symbol.get(names[0], ()), at, market.range_end)
+        if len(inside) - 1 < FORWARD_SIGMA_MIN_RETURNS:
+            continue
+        # KAPSAMA: uclar DAHIL en buyuk kesintisiz bosluk.
+        edges = [at, *(t.ts for t in inside), market.range_end]
+        max_gap_s = max((b - a).total_seconds()
+                        for a, b in zip(edges, edges[1:]))
+        if max_gap_s > span_s * FORWARD_SIGMA_MAX_GAP_RATIO:
+            continue
+        try:
+            sigma_eff = forward_effective_sigma(
+                inside, at, market.range_end, window_s)
+        except ValueError as exc:
+            # Referansin KENDI arizasi sigma hakkinda bir sey soylemez -
+            # market DUSMEZ, anahtar YAZILMAZ, sebep loglanir.
+            log.warning("ileriye donuk sigma referansi uretilemedi "
+                        "market=%s: %s", market.slug, exc)
+            continue
+        if sigma_eff > 0.0:
+            out[market.market_id] = sigma_eff
     return out
 
 
@@ -838,6 +975,7 @@ def observations_for(
                 _count(excluded, reason)
                 continue
             quote = data.book_top[market.market_id]
+            forward_eff = data.forward_sigma.get(market.market_id)
             vol_floor = at - timedelta(seconds=config.vol_lookback_s)
             vol_ticks = ticks_between(slice_, vol_floor, at)
             span = ((vol_ticks[-1].ts - vol_ticks[0].ts).total_seconds()
@@ -866,6 +1004,10 @@ def observations_for(
                 sigma_realized_ratio=(
                     None if not fair.realized_sigma
                     else fair.sigma / fair.realized_sigma),
+                # AYRI EKSEN, AYRI ALAN. Bkz. `Observation`.
+                sigma_forward_ratio=(
+                    None if forward_eff is None or forward_eff <= 0.0
+                    else fair.sigma / forward_eff),
             ))
     finally:
         fv_log.removeHandler(capture)
@@ -1050,17 +1192,34 @@ class CandidateScore:
     # Bu dosyanin kendi kurali (`BucketBrier`: "`n` HER ZAMAN yaninda
     # durur") tam burada ihlal ediliyordu.
     sigma_realized_n: int
-    # sigma / gerceklesmis sigma oraninin MEDYANI; olculemezse None.
-    # `sigma_realized_n == 0` ile birebir ayni kosul - biri varken
-    # otekinin olmadigi bir hal YOKTUR.
+    # sigma / GERIYE donuk gerceklesmis sigma oraninin MEDYANI;
+    # olculemezse None. `sigma_realized_n == 0` ile birebir ayni kosul -
+    # biri varken otekinin olmadigi bir hal YOKTUR.
     sigma_realized_ratio: float | None
+    # --- IKINCI REFERANS, IKINCI SORU -----------------------------------
+    # sigma / ILERIYE donuk ETKIN sigma oraninin MEDYANI ve o oranin
+    # KENDI `n`i. Ustteki ciftle AYNI SEYI OLCMEZLER:
+    #   sigma_realized_ratio -> tahminci kumelenmenin ne kadarini yakaladi
+    #   sigma_forward_ratio  -> sigma, fiyatlamanin ihtiyaci olana gore
+    #                           fazla kucuk mu (1'in ALTI = fazla kucuk)
+    # Dort alan da ayri durur; ucu basilip biri gizlenseydi okuyan kalan
+    # sayiyi iki sorunun da cevabi sanardi.
+    sigma_forward_n: int = 0
+    sigma_forward_ratio: float | None = None
 
     @property
     def reference_share(self) -> float | None:
-        """Egitim penceresinin kacinda referans olculebildi (0-1)."""
+        """Egitim penceresinin kacinda GERIYE donuk referans olculebildi."""
         if self.observations <= 0:
             return None
         return self.sigma_realized_n / self.observations
+
+    @property
+    def forward_reference_share(self) -> float | None:
+        """Egitim penceresinin kacinda ILERIYE donuk referans olculebildi."""
+        if self.observations <= 0:
+            return None
+        return self.sigma_forward_n / self.observations
 
 
 def _median_or_none(values: Sequence[float]) -> float | None:
@@ -1250,12 +1409,16 @@ def _candidate_score(
     """
     ratios = [o.sigma_realized_ratio for o in train
               if o.sigma_realized_ratio is not None]
+    forward = [o.sigma_forward_ratio for o in train
+               if o.sigma_forward_ratio is not None]
     return CandidateScore(
         candidate=candidate,
         train_model_brier=_brier_of(train, "model"),
         observations=len(train),
         sigma_realized_n=len(ratios),
         sigma_realized_ratio=_median_or_none(ratios),
+        sigma_forward_n=len(forward),
+        sigma_forward_ratio=_median_or_none(forward),
     )
 
 

@@ -1,8 +1,10 @@
+import math
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
 
+from polybot.core.types import PriceTick
 from polybot.pricing.twap_digital import settlement_moments, prob_up
 
 T1 = datetime(2026, 9, 11, 12, 0, 0, tzinfo=timezone.utc)
@@ -287,3 +289,163 @@ def test_naive_datetime_raises_value_error_not_type_error():
         settlement_moments(_at(300), naive_end, W, 11.0, None, SIG)
     with pytest.raises(ValueError):
         prob_up(naive_now, naive_end, W, 11.0, None, SIG, 11.0)
+
+
+# --- ILERIYE donuk etkin sigma'nin AGIRLIK FONKSIYONU --------------------
+#
+# Agirlik bu modulun varyans yapisinin TA KENDISIDIR. Ayri bir dosyada
+# elle yeniden yazilsaydi iki yer birbirinden sessizce ayrilabilir ve
+# "ileriye donuk referans" kapali formun olcmedigi bir seyi olcerdi.
+
+def test_the_settlement_weight_is_one_before_the_window_and_ramps_inside():
+    from polybot.pricing.twap_digital import settlement_weight
+    assert settlement_weight(W + 1.0, W) == 1.0     # pencere acilmamis
+    assert settlement_weight(W, W) == 1.0           # tam acilis
+    assert settlement_weight(W / 2.0, W) == pytest.approx(0.5)
+    assert settlement_weight(0.0, W) == 0.0         # kapanis ani
+    assert settlement_weight(-5.0, W) == 0.0        # kapanistan sonra
+
+
+def test_the_settlement_weight_integrates_to_the_closed_form_variance():
+    """int_t^b g(u)^2 du == c + W/3.
+
+    BU BAG SINANMAK ZORUNDA. Ileriye donuk etkin sigma, gerceklesmis
+    kareler toplamini bu integrale BOLEREK sigma'ya donuyor; agirlik
+    fonksiyonu ile kapali form ayrisirsa oran, "sigma fazla kucuk mu"
+    sorusunun cevabi gibi gorunen ama BASKA bir seyi olcen bir sayi
+    olurdu.
+    """
+    from polybot.pricing.twap_digital import settlement_weight
+    for c in (0.0, 30.0, 120.0, 840.0):
+        steps = 400_000
+        total_s = c + W
+        acc = 0.0
+        for i in range(steps):
+            # Orta nokta kurali: ayni yaklasim `forward_effective_sigma`
+            # icinde de kullaniliyor.
+            u_left = total_s * (1.0 - (i + 0.5) / steps)
+            acc += settlement_weight(u_left, W) ** 2 * (total_s / steps)
+        assert acc == pytest.approx(c + W / 3.0, rel=1e-6)
+
+
+def test_the_settlement_weight_rejects_a_nonpositive_window():
+    from polybot.pricing.twap_digital import settlement_weight
+    with pytest.raises(ValueError):
+        settlement_weight(10.0, 0.0)
+    with pytest.raises(ValueError):
+        settlement_weight(float("nan"), W)
+
+
+# =====================================================================
+#  ILERIYE donuk ETKIN sigma - "sigma fazla kucuk mu"nun DOGRU REFERANSI
+# =====================================================================
+#
+# `realized_sigma` GERIYE bakar ve AGIRLIKSIZDIR. Fiyatlamanin ihtiyaci
+# olan sigma ise karar aniyla kapanis arasindaki, TWAP agirligiyla
+# olculmus sigma'dir. Vol KUMELENMESI varken ikisi ayrisir: olculen
+# sentetik kosumda geriye donuk referans, ihtiyac duyulani 1.13 - 1.78
+# kat SISIRIYOR (docs/ARASTIRMA_SECIM_YANLILIGI.md, D4). Iki fonksiyon
+# AYRI SORULARI cevaplar ve tek sayiya cokturulemezler.
+
+_FWD_T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def _walk_ticks(start, count, step_s, sigma, seed=7):
+    """Sabit sigma'li (saniye^-0.5) driftsiz log-yuruyus tick'leri."""
+    rng = np.random.default_rng(seed)
+    price = 65536.0
+    out = [PriceTick(start, "s", "btcusdt", price)]
+    for i in range(1, count):
+        price *= math.exp(sigma * math.sqrt(step_s) * rng.standard_normal())
+        out.append(PriceTick(start + timedelta(seconds=i * step_s),
+                             "s", "btcusdt", price))
+    return out
+
+
+def test_forward_effective_sigma_recovers_a_constant_sigma():
+    """SABIT volda ileriye donuk etkin sigma, gercek sigma'yi verir.
+
+    MUTLAK BUYUKLUK TESTI: sekil testi bir olcek hatasini yakalamaz.
+    Tek pencere gurultulu oldugu icin cok sayida bagimsiz pencerenin
+    ORTALAMASI aliniyor - tek market icin bu tahmin ZATEN gurultuludur
+    ve bu, referansin market basina degil MEDYAN olarak raporlanma
+    sebebidir.
+    """
+    from polybot.pricing.twap_digital import forward_effective_sigma
+    sigma = 1e-4
+    window_s, lead_s, c_s = 60.0, 30.0, 30.0
+    acc = []
+    for seed in range(400):
+        at = _FWD_T0
+        range_end = at + timedelta(seconds=c_s + window_s)
+        ticks = _walk_ticks(at, int(c_s + window_s) + 1, 1.0, sigma, seed)
+        acc.append(forward_effective_sigma(ticks, at, range_end, window_s))
+    # sigma_eff^2 tarafsiz; sigma_eff'in KARESININ ortalamasi sinanir.
+    mean_var = sum(v * v for v in acc) / len(acc)
+    assert math.sqrt(mean_var) == pytest.approx(sigma, rel=0.05)
+    assert lead_s == 30.0   # karar ani pencereden 30 s once (belge)
+
+
+def test_forward_effective_sigma_discounts_moves_inside_the_twap_window():
+    """Pencere ICINDEKI bir hareket, pencere ONCESINDEKI ayni hareketten
+    DAHA AZ sayar - agirlik (b-u)/W ile sifira iner.
+
+    Bu, `realized_sigma` ile arasindaki TEK yapisal farktir ve olcumun
+    tamami buna dayanir.
+    """
+    from polybot.pricing.twap_digital import forward_effective_sigma
+    window_s = 60.0
+    at = _FWD_T0
+    range_end = at + timedelta(seconds=90)
+
+    def series(jump_at_s):
+        out = []
+        for i in range(91):
+            price = 65536.0 * (1.01 if i >= jump_at_s else 1.0)
+            out.append(PriceTick(at + timedelta(seconds=i), "s", "btcusdt",
+                                 price))
+        return out
+
+    early = forward_effective_sigma(series(10), at, range_end, window_s)
+    late = forward_effective_sigma(series(85), at, range_end, window_s)
+    assert early > late > 0.0
+
+
+def test_forward_effective_sigma_refuses_a_window_that_already_opened():
+    """Bu referans KARAR ANI icindir: pencere acildiktan sonra varyans
+    yapisi degisir (d^3/(3W^2)) ve ayni bolen YANLIS olur. Sessizce
+    yanlis bolmektense ValueError."""
+    from polybot.pricing.twap_digital import forward_effective_sigma
+    at = _FWD_T0
+    range_end = at + timedelta(seconds=30)     # pencere (60 s) coktan acik
+    ticks = _walk_ticks(at, 31, 1.0, 1e-4)
+    with pytest.raises(ValueError):
+        forward_effective_sigma(ticks, at, range_end, 60.0)
+
+
+def test_forward_effective_sigma_refuses_degenerate_input():
+    from polybot.pricing.twap_digital import forward_effective_sigma
+    at = _FWD_T0
+    range_end = at + timedelta(seconds=90)
+    with pytest.raises(ValueError):
+        forward_effective_sigma([], at, range_end, 60.0)
+    one = [PriceTick(at, "s", "btcusdt", 65536.0)]
+    with pytest.raises(ValueError):
+        forward_effective_sigma(one, at, range_end, 60.0)
+    naive = [PriceTick(datetime(2026, 1, 1), "s", "btcusdt", 65536.0),
+             PriceTick(datetime(2026, 1, 1, 0, 0, 1), "s", "btcusdt", 65537.0)]
+    with pytest.raises(ValueError):
+        forward_effective_sigma(naive, at, range_end, 60.0)
+
+
+def test_forward_effective_sigma_is_not_the_backward_realized_sigma():
+    """IKI FONKSIYON, IKI SORU. Ayni tick'ler uzerinde bile ayni sayiyi
+    VERMEZLER: biri agirliksiz ve toplam sureye boler, oteki TWAP
+    agirligiyla `c + W/3`e boler."""
+    from polybot.pricing.twap_digital import forward_effective_sigma
+    from polybot.pricing.vol import realized_sigma
+    at = _FWD_T0
+    range_end = at + timedelta(seconds=90)
+    ticks = _walk_ticks(at, 91, 1.0, 1e-4, seed=3)
+    assert forward_effective_sigma(ticks, at, range_end, 60.0) \
+        != realized_sigma(ticks)

@@ -1022,7 +1022,7 @@ def test_the_report_prints_each_candidate_sigma_ratio_next_to_its_brier(tmp_path
     report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
                         shadow_pnl=15.0)
     text = report.describe()
-    assert any("sigma orani=" in x for x in text.splitlines())
+    assert any("sigma orani geri=" in x for x in text.splitlines())
     assert any("SECILEN" in x for x in text.splitlines())
     assert any("sigma olcek yayilimi:" in x for x in text.splitlines())
 
@@ -1053,7 +1053,8 @@ def test_the_sigma_ratio_line_carries_the_ratios_own_n(tmp_path):
     medyan, 400 marketin ozelligi gibi okunamaz."""
     report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
                         shadow_pnl=15.0)
-    lines = [x for x in report.describe().splitlines() if "sigma orani=" in x]
+    lines = [x for x in report.describe().splitlines()
+             if "sigma orani geri=" in x]
     assert lines
     for line, score in zip(lines, report.walk_forward.selection_scores):
         assert f"n={score.observations}" in line
@@ -1552,3 +1553,59 @@ def test_every_TAIL_name_is_in_the_canonical_tuple():
         f"yalnizca sabitte {sorted(values - set(pg.TAIL_METHODS))}, "
         f"yalnizca tuple'da {sorted(set(pg.TAIL_METHODS) - values)}")
     assert len(set(pg.TAIL_METHODS)) == len(pg.TAIL_METHODS)
+
+
+# --- ILERIYE donuk sigma referansi: "sigma fazla kucuk mu"nun EKSENI ------
+#
+# Rapor bir donem bu soruyu GERIYE donuk referansla cevapliyormus gibi
+# okunuyordu. Iki eksen AYRI SATIRLARDA durmali ve HER BIRI hangi
+# soruyu cevapladigini KENDISI soylemeli; aksi halde okuyan birini
+# otekinin cevabi sanar (bkz. docs/ARASTIRMA_SECIM_YANLILIGI.md).
+
+def test_the_forward_sigma_line_is_always_printed(tmp_path):
+    """Satirin YOKLUGU ile "olculdu ve temiz" ayni goruntuyu uretirdi."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "sigma ILERIYE donuk referans" in x)
+    assert "olculemedi" in line or "medyan" in line
+
+
+def test_the_forward_sigma_line_carries_its_own_n(tmp_path):
+    """Medyan yalnizca referansi OLCULEBILEN alt kumeden gelir; o alt
+    kumenin boyu satirin KENDISINDE durmali."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "sigma ILERIYE donuk referans" in x)
+    measured = sum(1 for o in report.observations
+                   if o.sigma_forward_ratio is not None)
+    assert f"{measured}/{len(report.observations)}" in line
+
+
+def test_the_two_sigma_reference_lines_say_which_question_they_answer(
+        tmp_path):
+    """BIR SAYI IKI SORUYA CEVAP VERMEZ. Geriye donuk satir
+    "kumelenmenin ne kadari yakalandi", ileriye donuk satir "sigma fazla
+    kucuk mu" sorusunu cevaplar - ve ikisi de bunu YAZILI soyler."""
+    text = _gate_with_n_markets(tmp_path, n=24).describe().splitlines()
+    backward = next(x for x in text if x.startswith("sigma dis referansi")
+                    or "sigma dis referansi" in x)
+    forward = next(x for x in text if "sigma ILERIYE donuk referans" in x)
+    assert backward is not forward
+    assert "GERIYE" in backward
+    assert "fazla kucuk" in forward
+    # Ileriye donuk satir, okuyani geriye donuk satira YANLISLIKLA
+    # gondermez: iki satir birbirinin yerine gecmez.
+    assert "GERIYE donuk referans bu soruyu CEVAPLAMAZ" in forward
+
+
+def test_each_candidate_row_carries_both_sigma_references(tmp_path):
+    """Adaylar iki eksende de karsilastirilabilmeli; biri basilip oteki
+    gizlenseydi okuyan tek orani iki sorunun da cevabi sanardi."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    lines = [x for x in report.describe().splitlines()
+             if "sigma orani geri=" in x]
+    assert lines
+    for line, score in zip(lines, report.walk_forward.selection_scores):
+        assert "geri=" in line and "ileri=" in line
+        assert f"ileri n={score.sigma_forward_n}/{score.observations}" in line

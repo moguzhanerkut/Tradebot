@@ -107,6 +107,19 @@ class MarketPlan:
     # pencerede hic tick olmaz - `log_price_approximation` bunu
     # "olculemedi" diye raporlar, sifir fark diye DEGIL.
     settlement_prices: tuple[float, ...] = ()
+    # KARAR ANINDAN `range_end`E kadar tick adimi (saniye). None ise o
+    # aralikta hic tick yazilmaz ve ILERIYE donuk sigma referansi
+    # OLCULEMEZ - "olculemedi" ile "olculdu" ayni gorunmesin diye
+    # varsayilan bilerek None.
+    #
+    # BU TICK'LER FIYATI DEGISTIREMEZ: karar aninda TWAP penceresi
+    # acilmamistir, yani `fair_value` yalnizca `ts <= at` tick'lerini
+    # okur. Degistirebilseydi fixture, olcmek istedigi bakis-ilerisi
+    # korumasini kendisi delerdi (bkz.
+    # `test_the_forward_reference_never_reaches_the_model_price`).
+    forward_tick_step_s: float | None = None
+    # Ileriye donuk pencerede uygulanan salinim genligi.
+    forward_wiggle: float = WIGGLE
 
 
 def market_for(index: int) -> Market:
@@ -161,6 +174,29 @@ def _price_ticks(market: Market, plan: MarketPlan) -> list[PriceTick]:
         # ile strike'in BIREBIR esit olmasi buna dayanir.
         price = level * (1.0 + wiggle) if i % 2 else level
         ticks.append(PriceTick(ts, SOURCE, SYMBOL, price))
+    if plan.forward_tick_step_s:
+        # Karar anindan `range_end`e: ileriye donuk etkin sigma'nin
+        # kuadratik varyasyonu buradan cikar.
+        step = float(plan.forward_tick_step_s)
+        start = decision_at(market)
+        span_s = (market.range_end - start).total_seconds()
+        count = int(span_s / step)
+        # BIR SONRAKI MARKETIN ACILIS TICK'LERI AYNI SEMBOLDE VE AYNI
+        # SANIYELERDE. Fixture'in marketleri ardisik, yani bu marketin
+        # `range_end`ine 45/30/15/0 saniye kalan anlar bir sonrakinin
+        # acilis penceresidir. Ayni damgayi ikinci kez yazmak (a) o
+        # marketin TWAP strike'ini degistirir - yani fixture, olcmek
+        # istedigi seyi bozar - ve (b) tekrarli zaman damgasi uretir.
+        clash = {market.range_end - timedelta(seconds=abs(o))
+                 for o in OPEN_TICK_OFFSETS_S}
+        # i=0 ATLANIR: vol penceresinin SON tick'i zaten tam karar
+        # anindadir.
+        for i in range(1, count + 1):
+            ts = start + timedelta(seconds=i * step)
+            if ts in clash:
+                continue
+            price = level * (1.0 + plan.forward_wiggle) if i % 2 else level
+            ticks.append(PriceTick(ts, SOURCE, SYMBOL, price))
     if plan.settlement_prices:
         window_s = float(market.twap_window_s)
         count = len(plan.settlement_prices)

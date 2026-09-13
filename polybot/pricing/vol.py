@@ -298,6 +298,13 @@ def realized_sigma(ticks: Sequence[PriceTick]) -> float:
     donmek, olculmemis bir pencereyi "hareket yok" diye gosterirdi.
 
     Sabit fiyat serisi tam 0.0 dondurur - bu gecerli bir cevaptir.
+
+    BU FONKSIYON "SIGMA FAZLA KUCUK MU" SORUSUNU CEVAPLAMAZ. Fiyatlamanin
+    ihtiyaci olan sigma ILERIYE donuktur ve TWAP agirligiyla olculur;
+    kumelenme varken bu geriye donuk referans onu 1.13-1.78 kat SISIRIR
+    (docs/ARASTIRMA_SECIM_YANLILIGI.md, D4). O soru icin bkz.
+    `twap_digital.forward_effective_sigma`. Iki sayi AYRI SORULARIN
+    cevabidir ve tek alana cokturulemezler.
     """
     if len(ticks) < 2:
         raise ValueError(

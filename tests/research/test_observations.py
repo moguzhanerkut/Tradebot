@@ -25,6 +25,7 @@ from polybot.research.calibration import (
     walk_forward_from_data,
 )
 from tests.research.synthetic import (
+    VOL_TICK_STEP_S,
     MarketPlan,
     build_archive,
     decision_at,
@@ -771,3 +772,114 @@ def test_walk_forward_scores_never_claim_more_reference_than_they_have(
         # referansi olculebilen gozlem VARSA vardir.
         assert (score.sigma_realized_ratio is None) == (
             score.sigma_realized_n == 0)
+
+
+# ---- ILERIYE donuk sigma referansi - "sigma fazla kucuk mu"nun EKSENI ---
+#
+# `sigma_realized_ratio` GERIYE donuk referanstir ve olctugu sey
+# AGIRLIKLANDIRMA SECIMIDIR. Fiyatlamanin ihtiyaci olan sigma ILERIYE
+# donuktur; kumelenme varken geriye donuk referans onu 1.13 - 1.78 kat
+# SISIRIR (docs/ARASTIRMA_SECIM_YANLILIGI.md, D4). IKI ALAN, IKI SORU -
+# ve bu isin en tehlikeli sessizligi ikisinin tek sayiya cokmesidir.
+
+def _forward_plans(n, step_s=1.0, vol_step_s=VOL_TICK_STEP_S):
+    return [MarketPlan("coin", "Up" if i % 2 == 0 else "Down", 0.5,
+                       vol_tick_step_s=vol_step_s,
+                       forward_tick_step_s=step_s)
+            for i in range(n)]
+
+
+def test_the_forward_sigma_reference_is_measured_when_the_window_is_sampled(
+        tmp_path):
+    config = _config(6)
+    archive = build_archive(tmp_path, _forward_plans(6))
+    try:
+        result = _observe(archive, config)
+    finally:
+        archive.close()
+    assert result.observations
+    for obs in result.observations:
+        assert obs.sigma_forward_ratio is not None
+        assert obs.sigma_forward_ratio > 0.0
+
+
+def test_the_forward_reference_is_measured_but_never_drops_a_market(tmp_path):
+    """Referans bir GUARD DEGIL, bir OLCUMDUR. Olculemedigi markette
+    "olculemedi" (None) durur ve market DUSMEZ - guard'in hic
+    bakamadigi yer, guard'in temiz buldugu yerle ayni gorunmesin."""
+    config = _config(6)
+    archive = build_archive(tmp_path, _plans(6))     # ileriye donuk tick YOK
+    try:
+        result = _observe(archive, config)
+    finally:
+        archive.close()
+    assert len(result.observations) == 6
+    assert all(o.sigma_forward_ratio is None for o in result.observations)
+
+
+def test_a_markets_own_post_decision_ticks_never_change_its_own_price(
+        tmp_path):
+    """BAKIS-ILERISI YOK. Bir marketin KENDI karar anindan SONRAKI
+    tick'leri referansi uretir ama o marketin fiyatina DOKUNAMAZ.
+
+    KARSILASTIRMA ILK MARKETLE SINIRLI VE BU BILINCLI: fixture'in
+    marketleri ardisik ve ayni sembolu paylasiyor, yani 0. marketin
+    ileriye donuk tick'leri 1. marketin GECMISINDEDIR. Onlarin 1.
+    marketin fiyatini degistirmesi bakis-ilerisi DEGIL, tarihtir; asil
+    sinanmasi gereken, bir marketin kendi gelecegini gormemesidir.
+    """
+    config = _config(6)
+    bare = build_archive(tmp_path / "bare", _plans(6))
+    try:
+        without = _observe(bare, config).observations
+    finally:
+        bare.close()
+    fwd = build_archive(tmp_path / "fwd", _forward_plans(6))
+    try:
+        with_fwd = _observe(fwd, config).observations
+    finally:
+        fwd.close()
+    a, b = without[0], with_fwd[0]
+    assert a.market_id == b.market_id
+    assert a.model_prob == b.model_prob
+    assert a.sigma == b.sigma
+    assert a.spot == b.spot and a.strike == b.strike
+    # OLCUM YENI, FIYAT AYNI.
+    assert a.sigma_forward_ratio is None
+    assert b.sigma_forward_ratio is not None
+
+
+def test_the_two_sigma_references_are_separate_numbers(tmp_path):
+    """IKI REFERANS TEK SAYIYA COKEMEZ. Ayni gozlemde ikisi de duruyor
+    ve BIRBIRINDEN FARKLI: biri GERIYE donuk agirliksiz, oteki ILERIYE
+    donuk TWAP agirlikli."""
+    config = _config(6)
+    archive = build_archive(tmp_path, _forward_plans(6, vol_step_s=2))
+    try:
+        result = _observe(archive, config)
+    finally:
+        archive.close()
+    pairs = [(o.sigma_realized_ratio, o.sigma_forward_ratio)
+             for o in result.observations]
+    assert pairs
+    assert all(a is not None and b is not None for a, b in pairs)
+    assert all(a != b for a, b in pairs)
+
+
+def test_a_candidate_score_carries_both_references_with_their_own_n(tmp_path):
+    """Her oran KENDI `n`ini tasir. Tek bir `n` iki oranin da dayanagi
+    gibi okunsaydi, biri 400 gozlemin 20'sinde olculurken oteki
+    400'unde olculmus olabilir ve satir bunu SOYLEMEZDI."""
+    config = _config(30, folds=2, min_train=5, min_test=5)
+    archive = build_archive(tmp_path, _forward_plans(30, vol_step_s=2))
+    try:
+        result = walk_forward_from_data(
+            load_research_data(archive, config), config)
+    finally:
+        archive.close()
+    assert result.selection_scores
+    for score in result.selection_scores:
+        assert 0 <= score.sigma_forward_n <= score.observations
+        assert (score.sigma_forward_ratio is None) == (
+            score.sigma_forward_n == 0)
+        assert score.sigma_forward_ratio is not None

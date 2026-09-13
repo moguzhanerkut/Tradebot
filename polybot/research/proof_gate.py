@@ -823,12 +823,63 @@ class ProofGateReport:
         tail = (f"referans en az "
                 f"{fair_value.MIN_REALIZED_REFERENCE_RETURNS} getiri ister; "
                 f"guard olcemedigi yerde HUKUM VERMEZ ve market DUSMEZ")
-        head = (f"sigma dis referansi: {measured}/{total} gozlemde "
-                f"OLCULEBILDI, {unjudged} gozlem GUARD'SIZ gecti ({tail})")
+        head = (f"sigma dis referansi (GERIYE donuk, agirliksiz): "
+                f"{measured}/{total} gozlemde OLCULEBILDI, {unjudged} gozlem "
+                f"GUARD'SIZ gecti ({tail}). BU SATIR 'sigma fazla kucuk mu' "
+                f"SORUSUNU CEVAPLAMAZ - olctugu sey agirliklandirma secimi, "
+                f"yani tahmincinin vol kumelenmesinin ne kadarini "
+                f"yakaladigidir; o soru icin asagidaki ILERIYE donuk satira "
+                f"bakin")
         if total and unjudged > measured:
             return ("DIKKAT - " + head
                     + ". Gozlemlerin COGUNLUGUNU bu guard hic sinamadi.")
         return head
+
+    def _forward_sigma_line(self) -> str:
+        """sigma / ILERIYE donuk ETKIN sigma - "sigma fazla kucuk mu"nun EKSENI.
+
+        HER ZAMAN BASILIR. Satirin YOKLUGU ile "olculdu ve temiz cikti"
+        ayni goruntuyu uretirdi; bu dosyadaki her sayacin kurali ayni.
+
+        USTTEKI GERIYE DONUK SATIRLA AYNI SORUYU CEVAPLAMAZ ve iki
+        satirin tek sayiya cokmesi bu olcum hattinin imza kusurudur:
+
+            GERIYE (agirliksiz, 600 s, karar aninin GECMISI)
+                "tahminci kumelenmenin ne kadarini yakaladi"
+            ILERIYE (TWAP agirlikli, karar ani -> kapanis)
+                "sigma, fiyatlamanin ihtiyaci olana gore fazla kucuk mu"
+
+        Olculen sentetik kosumda ayni tahminci geriye gore 0.917,
+        ileriye gore 1.038 uretti (docs/ARASTIRMA_SECIM_YANLILIGI.md,
+        D4) - yani iki eksen isareti bile ters cevirebiliyor.
+
+        MEDYAN, MARKET BASINA HUKUM DEGIL. Tek market icin bu tahmin 90
+        saniyelik bir kuadratik varyasyondur ve cok gurultuludur.
+        """
+        total = len(self.observations)
+        ratios = sorted(o.sigma_forward_ratio for o in self.observations
+                        if o.sigma_forward_ratio is not None)
+        head = ("sigma ILERIYE donuk referans (sigma / etkin sigma, "
+                "TWAP agirlikli): ")
+        tail = ("Bu, 'sigma fazla kucuk mu' sorusunun DOGRU EKSENIDIR; "
+                "1'in ALTI model fazla EMIN (sigma fazla kucuk), USTU "
+                "fazla CEKINGEN demektir. GERIYE donuk referans bu soruyu "
+                "CEVAPLAMAZ. Tek market icin cok gurultulu (90 s'lik "
+                "kuadratik varyasyon): yalnizca MEDYAN raporlanir, market "
+                "basina hukum verilmez.")
+        if not ratios:
+            return (head + f"olculemedi - {len(ratios)}/{total} gozlemde "
+                    f"olculebildi (karar ani ile kapanis arasi en az "
+                    f"{calibration.FORWARD_SIGMA_MIN_RETURNS} getiri ve en "
+                    f"buyuk bosluk araligin "
+                    f"{calibration.FORWARD_SIGMA_MAX_GAP_RATIO:.0%}'ini "
+                    f"asmamali). " + tail)
+        mid = len(ratios) // 2
+        median = (ratios[mid] if len(ratios) % 2
+                  else (ratios[mid - 1] + ratios[mid]) / 2.0)
+        return (head + f"medyan {median:.3f} "
+                f"(oran n={len(ratios)}/{total}, en dusuk {ratios[0]:.3f}, "
+                f"en yuksek {ratios[-1]:.3f}). " + tail)
 
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
@@ -924,7 +975,11 @@ class ProofGateReport:
                 + ("yok" if k_brier is None else f"{k_brier:.5f}")
             )
         lines.append(self._confidence_line())
+        # IKI SIGMA REFERANSI, IKI AYRI SATIR, PES PESE VE ADLARIYLA.
+        # Yan yana durmalari bilincli: okuyan hangisinin hangi soruyu
+        # cevapladigini karsilastirarak gorsun.
         lines.append(self._sigma_reference_line())
+        lines.append(self._forward_sigma_line())
 
         pnl = "yok (islem olmadi)" if self.shadow_pnl is None else f"{self.shadow_pnl:+.4f}"
         lines += [
@@ -1007,21 +1062,26 @@ class ProofGateReport:
             # medyani, 400 marketin ozelligi gibi okunuyordu (referansi
             # olculemeyen gozlem DUSMEZ, sessizce oranin disinda kalir -
             # bkz. `fair_value.MIN_REALIZED_REFERENCE_RETURNS`).
-            lines.append("    secim penceresinde adaylar "
-                         "(egitim Brier | sigma/gerceklesmis GERIYE medyan; "
-                         "`n` Brier'in, `sigma n` oranin dayanagi):")
+            lines.append("    secim penceresinde adaylar (egitim Brier | "
+                         "sigma orani IKI EKSENDE: geri=kumelenme yakalama, "
+                         "ileri='sigma fazla kucuk mu'; her oran KENDI `n`i "
+                         "ile):")
             for score in wf.selection_scores:
                 ratio = ("olculemedi" if score.sigma_realized_ratio is None
                          else f"{score.sigma_realized_ratio:.3f}")
+                forward = ("olculemedi" if score.sigma_forward_ratio is None
+                           else f"{score.sigma_forward_ratio:.3f}")
                 share = score.reference_share
                 share_text = ("" if share is None else f" ({share:.0%})")
                 mark = " <- SECILEN" if score.candidate == wf.selected else ""
                 lines.append(
                     f"        {score.candidate.label():<28} "
                     f"n={score.observations:<6} Brier="
-                    f"{score.train_model_brier:.5f}  sigma orani={ratio}"
+                    f"{score.train_model_brier:.5f}  sigma orani "
+                    f"geri={ratio} ileri={forward}"
                     f"  sigma n={score.sigma_realized_n}/"
                     f"{score.observations}{share_text}"
+                    f"  ileri n={score.sigma_forward_n}/{score.observations}"
                     f"{mark}")
         # ADI BIR IDDIA TASIMAZ. Bir donem "secim yanliligi" yaziyordu ve
         # olculen veride o hukum DOGRU CEVABI isaretliyordu; bkz.
@@ -1291,6 +1351,10 @@ def _live_module_thresholds() -> dict[str, object]:
         "calibration.DEFAULT_FOLDS": calibration.DEFAULT_FOLDS,
         "calibration.DEFAULT_MIN_TRAIN": calibration.DEFAULT_MIN_TRAIN,
         "calibration.DEFAULT_MIN_TEST": calibration.DEFAULT_MIN_TEST,
+        "calibration.FORWARD_SIGMA_MIN_RETURNS":
+            calibration.FORWARD_SIGMA_MIN_RETURNS,
+        "calibration.FORWARD_SIGMA_MAX_GAP_RATIO":
+            calibration.FORWARD_SIGMA_MAX_GAP_RATIO,
         "calibration.SIGMA_SCALE_SPREAD_TOL":
             calibration.SIGMA_SCALE_SPREAD_TOL,
         "calibration.SIGMA_SCALE_MIN_REFERENCE_SHARE":
@@ -1354,6 +1418,12 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     "calibration.DEFAULT_FOLDS": 4,
     "calibration.DEFAULT_MIN_TRAIN": 100,
     "calibration.DEFAULT_MIN_TEST": 50,
+    # ILERIYE donuk referansin OLCULEBILIR sayilma sartlari. Gevsetilirse
+    # seyrek orneklenmis bir pencere sistematik olarak KUCUK bir sigma_eff
+    # uretir ve oran "model fazla emin" diye okunur - yani bu iki sabit
+    # raporun en dogrudan hukum cumlesini sessizce cevirebilir.
+    "calibration.FORWARD_SIGMA_MIN_RETURNS": 30,
+    "calibration.FORWARD_SIGMA_MAX_GAP_RATIO": 0.25,
     "calibration.SIGMA_SCALE_SPREAD_TOL": 0.05,
     # Sigma olcek yayilimi satirina "DAYANAK ZAYIF" notunun eklenip
     # eklenmedigini belirler. Buyutulurse not HER kosumda basilir,
