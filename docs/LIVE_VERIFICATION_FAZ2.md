@@ -10,6 +10,12 @@ Koşum: **2026-09-11 22:50 – 2026-09-12 00:52 (+03)** = 2026-09-11 19:50 –
 21:52 UTC. Dal `feat/polybot-veri-omurgasi`, HEAD `99dbed9`.
 GoodbyeDPI koşum boyunca ayakta (PID 19908).
 
+> **BU BELGE TARİHLİDİR — §9'u okumadan §1-§8'e güvenmeyin.**
+> §1-§8 `99dbed9` ve sonrasındaki ölçümleri anlatır. Bulgu A ve Bulgu B o zamandan
+> beri **düzeltildi**, Bulgu A'nın gerçek boyutu benim ölçtüğümün
+> **neredeyse dört katı** çıktı ve `resolve`'un elle koşturulma zorunluluğu
+> kalktı. Düzeltilmiş hâl §9'da; eski bölümler kanıt olarak duruyor.
+
 ---
 
 # 1. Şu anki durum
@@ -29,8 +35,8 @@ gösterdi (§4 Bulgu A ve Bulgu B).**
 | Pano (tarayıcıda) | **çizildi** — grafik, kapsama şeridi, kalibrasyon paneli | §3 |
 | Konsol hatası / hata sınırı | **0 istisna, hata sınırı tetiklenmedi** | §3.2 |
 | Test | **698 geçti** (3 dk 40 sn) | — |
-| **Bulgu A** | Spot beslemesi **29 dakika** sustu, pano **yeşil kaldı** | §4 |
-| **Bulgu B** | Açılmamış market listede **"bitti"** yazıyor | §4 |
+| **Bulgu A** | Spot beslemesi sustu, pano **yeşil kaldı** — ölçtüğüm 29 dk, gerçeği **1 sa 56 dk / koşumun %30,4'ü**. **DÜZELTİLDİ** (`5cc74a2`) | §4, §9 |
+| **Bulgu B** | Açılmamış market listede **"bitti"** yazıyor. **DÜZELTİLDİ** (`16dd228`) | §4, §9 |
 
 ## 1.1 Kanıt kapısının şu anki cevabı
 
@@ -505,15 +511,15 @@ yol açmıyor (30 s geri çekilme + yeniden abonelik), ama her olayı
 
 | # | Madde | Durum |
 |---|---|---|
-| A | Spot beslemesi sessizce ölüyor (29 dk ölçüldü); alarm yok, pano yeşil | **AÇIK — en öncelikli.** Besleme kendi kendine döndü ama arşivde kalıcı iz bıraktı: §8 |
-| B | Açılmamış market "bitti" görünüyor; varsayılan seçim boş grafik | **AÇIK** |
-| C | Toplayıcının Windows'ta nazik durdurma yolu yok | **AÇIK** |
-| D | Panoyu açmanın tek komutu yok; `--api` `/` için 404 | **AÇIK** |
+| A | Spot beslemesi sessizce ölüyor; alarm yok, pano yeşil | **DÜZELTİLDİ** `5cc74a2` — §9.1 |
+| B | Açılmamış market "bitti" görünüyor; varsayılan seçim boş grafik | **DÜZELTİLDİ** `16dd228` — §9.2 |
+| C | Toplayıcının Windows'ta nazik durdurma yolu yok | **AÇIK** (ama artık `resolve` için durdurmak gerekmiyor — §9.4) |
+| D | Panoyu açmanın tek komutu yok; `--api` `/` için 404 | **AÇIK** — §9.4 |
 | E | `1013 slow consumer` (6 olay), her biri ~10 s örnekleme boşluğu | **AÇIK** |
 | F | **Güvenilirlik eğrisinin kendisi hiç çizilmedi** — veri yok (§8'de 331/500) | **HÂLÂ DOĞRULANMADI** |
 | G | Shadow PnL yolu hiç emir doldurmadı (`status=no_orders`) | **DOĞRULANMADI** |
 | H | Walk-forward hiç kurulmadı (3 gözlem / 150 gerek) | **DOĞRULANMADI** |
-| I | Kapsamanın %80'e çıkması | **KISMEN CEVAPLANDI — §8; ilk okumam fazla kötümserdi** |
+| I | Kapsamanın %80'e çıkması | **CEVAPLANDI — §9.3: darboğazın tamamı Bulgu A'ydı** |
 | J | Model karar anında doymuş olasılık üretiyor (σ ~1e-5); n=3 ile hüküm yok | **AÇIK SORU** |
 | K | Bayat düşüşün tam sayısı bilinmiyor (günlük kısıtı: 1-99 arası görünmez) | **KABUL EDİLMİŞ** |
 
@@ -625,3 +631,92 @@ kapı koşturulmadı. Bu satırlar "geçti" diye yazılamaz.
 Kalan yol: 500 gözlem için ~%68 kapsamada kabaca 731 tamamlanmış market
 gerekiyor; 484'teyiz ve saatte ~16 market geliyor. Yani **~15 saat daha**
 kesintisiz koşum — kapsama düşmezse.
+
+---
+
+# 9. Düzeltme turu — 2026-09-12/13 (bu raporun sonrası)
+
+§1-§8 `99dbed9` anındaki durumu anlatır. Aşağıdakiler o raporun
+**üzerine** yapılan işin sonucudur; bu belgenin kendisi bir gün boyunca
+bayat kaldı ve şimdi düzeltiliyor.
+
+## 9.1 Bulgu A düzeltildi — ve boyutu ölçtüğümden çok daha büyüktü
+
+`5cc74a2`. Benim raporladığım **29 dakika 23 saniye** bir **alt sınırdı**:
+iki nokta örneğinden çıkarılmıştı. Arşivin tamamı taranınca gerçek boyut:
+
+| | Benim ölçtüğüm | Arşivden ölçülen |
+|---|---|---|
+| En uzun suskunluk | 29 dk 23 sn | **6.990 s = 1 sa 56 dk** |
+| Etkilenen sembol | (bakılmadı) | **dördü birden** |
+| Koşumun ne kadarı | (hesaplanmadı) | **%30,4** (71.392 s'nin 21.690'ı) |
+
+Kök neden de benim tahminimden keskin çıktı: sunucu ping'lere **cevap
+veriyordu**, bu yüzden `ping_interval` hiç ateşlenemedi; akış ancak
+sunucu bağlantıyı **iki saatte bir** kapatınca geri geldi (loglardaki
+`RTDS baglandi` damgaları tam iki saat arayla).
+
+Üç yerde düzeltildi — üçü de aynı şeklin ("iki durum tek duruma çöküyor,
+görünen sakin olanı") ayrı bir kopyasıydı:
+
+1. `rtds.stream`: `recv` artık `SILENCE_TIMEOUT_S` (60 sn) zaman aşımıyla
+   bekleniyor. **Sessizlik de bir kopuştur** ve KENDİ log satırını yazar
+   ("soket AÇIK ama akış ÖLÜ") — `RTDS koptu` ile aynı cümleye düşseydi
+   log ağı suçlar, gerçek arıza hiç adlandırılmazdı.
+2. `feed_status()`: fiyat tarafının hiçbir ölçüsü yoktu. Artık
+   `price_symbols_silent`, `silent_price_symbols`, `price_silent_s` ve
+   eşiği ayrı alanlar. `price_silent_s = None` "hiç tick gelmedi"
+   demektir, "az önce geldi" (`0.0`) değil.
+3. Pano başlığı: `last_book_ts ?? last_price_ts` — benim işaret ettiğim
+   satır. Karar `lib/feed.js`e taşındı (JSX'i `node --test` koşmuyordu,
+   yani orada sınanamıyordu) ve iki besleme **ayrı** soruluyor: "spot
+   beslemesi sustu" / "defter akışı durdu" / ikisi birden için "veri
+   durdu". FeedStrip'e spot hücresi eklendi.
+
+**Kapsamayı geriye dönük kurtarmaz:** ölü bir beslemenin yazmadığı tick
+yoktur. §8.2'deki `stale_spot: 20` o kaybın kalıcı izidir.
+
+## 9.2 Bulgu B düzeltildi
+
+`16dd228`. Üç hal (açılmadı / sürüyor / bitti) vardı, kod ikisini
+tanıyordu. Varsayılan seçim de düzeltildi — liste `range_end`e göre
+sıralı olduğu için "bitişi gelecekte olan ilk market" tam da açılmamış
+olana düşüyordu.
+
+## 9.3 Açık madde I cevaplandı: darboğazın TAMAMI Bulgu A'ydı
+
+§8.3'te "yeni darboğaz `no_ticks` (66) + `stale_spot` (20), kök nedeni
+bu turda ölçülmedi" demiştim. Ölçüldü:
+
+> 316 marketin 113'ü (66 `no_ticks`, 27 `no_strike`, 20 `stale_spot`)
+> düşüyor ve **113'ünün 113'ü** kendi karar penceresinde 60 saniyeden
+> uzun bir besleme boşluğuyla açıklanıyor — **açıklanmayan SIFIR.**
+
+Yani ayrı sebepler sandığım üç kalem tek bir arızaydı: susan spot
+beslemesi. §8.3'te "yeni darboğaz başka" yazmıştım; **değildi.**
+
+## 9.4 `resolve` artık toplayıcıyı durdurmayı gerektirmiyor
+
+`b3b7856` + `9720460`. `resolutions` tablosunu artık **toplayıcının
+kendisi** periyodik dolduruyor (varsayılan periyot marketlerin en uzun
+ufkundan türüyor: 900 sn, `--resolve-interval`). Elle koşturma yolu
+kapanmadı, yalnızca **zorunlu olmaktan çıktı** — ve elle yol hâlâ
+toplayıcı dururken koşar, çünkü DuckDB yazma kolu tekelci.
+
+Bu, §1.2'deki "arşiv kilidi için toplayıcı 170 saniye durduruldu"
+adımını ve §7'deki koşum talimatını **geçersiz kılar**. Doğrusu
+`README.md`de.
+
+Ölçülen gerekçe: elle koşumdan önce **1548 markete karşılık 76 sonuç**
+vardı — yani kapsama `no_resolution` yüzünden sessizce düşüyordu.
+
+## 9.5 Bu belgenin kendi kusuru
+
+Bu rapor `99dbed9`'da doğruydu ve bir gün boyunca öyle kaldı yazdığı
+için değil, kimse ona bakmadığı için. §8'i düzeltmelerin **üzerine**
+ekledim ve "Bulgu A AÇIK — en öncelikli" satırını, o bulgu çoktan
+kapanmışken tazeledim.
+
+Projenin kuralının belgelere de işlediği yer burası: **düzeltilmiş bir
+arıza ile açık bir arıza aynı cümleye düşerse, okuyan kişi sakin olanı
+değil YANLIŞ olanı alır.** Başa konan uyarı bunun içindir.
