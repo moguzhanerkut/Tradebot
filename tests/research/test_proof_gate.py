@@ -1761,8 +1761,9 @@ def test_the_confidence_gap_is_not_a_gate_condition(tmp_path):
                         shadow_pnl=15.0)
     assert report.passed is True
     loud = replace(report,
-                   confidence_gap=ConfidenceGap(600, 0.99, 0.50),
-                   out_of_sample_confidence_gap=ConfidenceGap(120, 0.99, 0.50))
+                   confidence_gap=ConfidenceGap(600, 0.99, 0.50, 0.01),
+                   out_of_sample_confidence_gap=ConfidenceGap(
+                       120, 0.99, 0.50, 0.02))
     line = next(x for x in loud.describe().splitlines()
                 if "guven - dogruluk" in x)
     assert line.startswith("DIKKAT")
@@ -1771,3 +1772,109 @@ def test_the_confidence_gap_is_not_a_gate_condition(tmp_path):
     assert loud.passed is True
     assert loud.failures == ()
     assert not any("guven" in r for r in loud.reasons)
+
+
+# --------------------------------- brief 3: bosluk KENDI s.h.'si ile basilsin
+
+def test_the_confidence_gap_carries_its_own_standard_error():
+    """Bosluk TEK BASINA okunamaz: yaninda KENDI sacilimi durmali.
+
+    OLCULEN KUSUR: bir kosumda tek bir DILIMIN boslugu (+0.0000) "model
+    kusursuz kalibre" diye okundu; ayni kosumun TUM ornegindeki bosluk
+    +0.0206 (t=+1.92) ve kesif dilimindeki +0.0296 (t=+2.17) idi. Sayi
+    dogruydu, TASIDIGI IDDIA yanlisti - cunku yaninda ne `n`ini asan bir
+    sacilim ne de bir `t` duruyordu.
+
+    ELLE TURETILDI, ciktidan OKUNMADI. Gozlem basina fark
+    `d_i = max(p, 1-p) - 1{dogru}`:
+
+        p=0.9 sonuc 1 -> 0.9 - 1 = -0.1
+        p=0.9 sonuc 0 -> 0.9 - 0 = +0.9
+        p=0.8 sonuc 1 -> 0.8 - 1 = -0.2
+        p=0.6 sonuc 1 -> 0.6 - 1 = -0.4
+
+    ortalama = +0.05; sapmalar -0.15/+0.85/-0.25/-0.45, kareler toplami
+    1.01; ornek varyansi 1.01/3, s.h. = sqrt(1.01/3)/2.
+    """
+    from polybot.research.proof_gate import confidence_gap
+
+    rows = [_observation(model_prob=0.9, outcome=1),
+            _observation(model_prob=0.9, outcome=0),
+            _observation(model_prob=0.8, outcome=1),
+            _observation(model_prob=0.6, outcome=1)]
+    gap = confidence_gap(rows)
+    expected_se = math.sqrt(1.01 / 3.0) / 2.0
+    assert gap.se == pytest.approx(expected_se)
+    assert gap.t == pytest.approx(0.05 / expected_se)
+
+
+def test_a_single_observation_has_no_spread_and_says_so():
+    """`n=1`de ornek sacilimi YOKTUR - 0.0 yazmak "olctuk ve sifir cikti"
+    demek olurdu ve tek gozlemlik bir bosluk sonsuz `t` uretirdi."""
+    from polybot.research.proof_gate import confidence_gap
+
+    gap = confidence_gap([_observation(model_prob=0.9, outcome=1)])
+    assert gap.n == 1
+    assert gap.se is None
+    assert gap.t is None
+
+
+def test_a_zero_spread_gap_is_not_the_same_as_an_unmeasurable_one():
+    """IKI AYRI GERCEKLIK: "tek gozlem, sacilim YOK" ile "cok gozlem,
+    hepsinde AYNI fark". Ikisi de `t` uretmez ama ayni sey degildir."""
+    from polybot.research.proof_gate import confidence_gap
+
+    rows = [_observation(model_prob=0.6, outcome=1) for _ in range(10)]
+    gap = confidence_gap(rows)
+    assert gap.gap == pytest.approx(-0.4)
+    assert gap.se == 0.0          # olculdu ve TAM sifir
+    assert gap.t is None          # ama `t` yine de tanimsiz
+
+
+def test_each_confidence_gap_scope_prints_its_own_n_and_spread(tmp_path):
+    """IKI KAPSAM, IKI TAM SATIR. Birinin sayisi otekinin yerine
+    okunamamali: her kapsam KENDI `n`i, KENDI s.h.'si ve KENDI `t`si ile
+    basilir."""
+    from polybot.research.proof_gate import ConfidenceGap
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    gap = report.confidence_gap
+    assert gap is not None and gap.se is not None
+    line = next(x for x in report.describe().splitlines()
+                if "guven - dogruluk" in x)
+    whole, _ = line.split("TEST dilimi")
+    assert f"n={gap.n}" in whole
+    assert f"s.h.={gap.se:.4f}" in whole
+    assert "t=" in whole
+
+    # IKI KAPSAM DOLUYKEN: her satir KENDI ucluSunu tasir ve birinin
+    # sayilari otekinde GORUNMEZ.
+    both = replace(report,
+                   confidence_gap=ConfidenceGap(700, 0.90, 0.80, 0.0100),
+                   out_of_sample_confidence_gap=ConfidenceGap(
+                       200, 0.70, 0.65, 0.0250))
+    line = next(x for x in both.describe().splitlines()
+                if "guven - dogruluk" in x)
+    whole, test_slice = line.split("TEST dilimi")
+    assert "n=700" in whole and "s.h.=0.0100" in whole and "t=+10.00" in whole
+    assert "n=200" not in whole and "s.h.=0.0250" not in whole
+    assert "n=200" in test_slice and "s.h.=0.0250" in test_slice
+    assert "t=+2.00" in test_slice
+    assert "n=700" not in test_slice
+
+
+def test_an_unmeasurable_t_says_WHICH_kind_of_unmeasurable(tmp_path):
+    """`t` yoksa SEBEBI yazilir: `n<2` mi, yoksa sacilim TAM SIFIR mi."""
+    from polybot.research.proof_gate import ConfidenceGap
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    single = replace(report,
+                     confidence_gap=ConfidenceGap(1, 0.9, 1.0, None),
+                     out_of_sample_confidence_gap=ConfidenceGap(
+                         40, 0.9, 1.0, 0.0))
+    line = next(x for x in single.describe().splitlines()
+                if "guven - dogruluk" in x)
+    whole, test_slice = line.split("TEST dilimi")
+    assert "n<2" in whole
+    assert "TAM SIFIR" in test_slice
+

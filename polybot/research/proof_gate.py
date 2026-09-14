@@ -447,14 +447,48 @@ class ConfidenceGap:
     UC SAYI DA TASINIR, tek bir "bosluk" degil: ayni bosluk (0.05) hem
     "guven 0.95 / dogruluk 0.90" hem "guven 0.55 / dogruluk 0.50"
     olabilir ve ikisi bambaska modellerdir.
+
+    `se` BOSLUGUN KENDI SACILIMIDIR VE TASINMASI ZORUNLUDUR. OLCULEN
+    KUSUR: bir kosumda TEK BIR DILIMIN boslugu (+0.0000) "model kusursuz
+    kalibre" diye okundu; ayni kosumun TUM ornegindeki bosluk +0.0206
+    (t=+1.92), kesif dilimindekiyse +0.0296 (t=+2.17) idi. Uc sayinin
+    ucu de dogruydu; yanlis olan, BIRININ otekilerin yerine
+    okunabilmesiydi. `n` tek basina bunu engellemiyor - bir bosluk ancak
+    KENDI gurultusune gore buyukse bir sey soyler.
+
+    Bosluk gozlem basina bir farkin ORTALAMASIDIR:
+
+        d_i = max(p_i, 1-p_i) - 1{tahmin dogru}
+        bosluk = ortalama(d_i),  se = sd(d_i) / sqrt(n)
+
+    `se` IKI AYRI SEBEPLE SAYI OLMAYABILIR ve ikisi AYNI DEGILDIR:
+      - `n < 2`: ornek sacilimi TANIMSIZ            -> `se is None`
+      - her `d_i` ayni: sacilim OLCULDU ve TAM SIFIR -> `se == 0.0`
+    Ikisi de `t` uretmez; `_confidence_gap_line` hangisi oldugunu YAZAR.
     """
     n: int
     confidence: float
     accuracy: float
+    # `None` = olculemedi (n<2). `0.0` = olculdu ve tam sifir. Varsayilan
+    # YOK: bu alani vermeyen bir cagiran, sacilimi olcmedigini SOYLEMEK
+    # zorunda - sessizce "olculemedi"ye dusmemeli.
+    se: float | None
 
     @property
     def gap(self) -> float:
         return self.confidence - self.accuracy
+
+    @property
+    def t(self) -> float | None:
+        """`bosluk / se`. Sacilim yoksa ya da TAM SIFIRSA `None`.
+
+        Sifir sacilimda oran sonsuzdur; sonlu bir sayi dondurmek ya da
+        buyuk bir sayi uydurmak, olculmemis bir anlamlilik iddiasi
+        olurdu.
+        """
+        if self.se is None or self.se <= 0.0:
+            return None
+        return self.gap / self.se
 
 
 def confidence_gap(
@@ -472,11 +506,23 @@ def confidence_gap(
     if not observations:
         return None
     n = len(observations)
+    # GOZLEM BASINA FARK. Bosluk bunun ORTALAMASI, `se` de bunun
+    # sacilimidir - yani ikisi AYNI diziden cikar ve ayrisamaz.
+    diffs = [max(o.model_prob, 1.0 - o.model_prob)
+             - (1.0 if (o.model_prob > 0.5) == (o.outcome == 1) else 0.0)
+             for o in observations]
     confidence = sum(max(o.model_prob, 1.0 - o.model_prob)
                      for o in observations) / n
     accuracy = sum(1 for o in observations
                    if (o.model_prob > 0.5) == (o.outcome == 1)) / n
-    return ConfidenceGap(n=n, confidence=confidence, accuracy=accuracy)
+    mean = sum(diffs) / n
+    # n<2'de ORNEK sacilimi tanimsiz -> None. 0.0 donseydi "olculdu ve
+    # sifir" ile ayni gorunur ve tek gozlemlik bir bosluk sonsuz bir `t`
+    # uretirdi.
+    se = (None if n < 2 else
+          math.sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1) / n))
+    return ConfidenceGap(n=n, confidence=confidence, accuracy=accuracy,
+                         se=se)
 
 
 class GateFailure(StrEnum):
@@ -935,8 +981,20 @@ class ProofGateReport:
         def part(gap: "ConfidenceGap | None", scope: str) -> str:
             if gap is None:
                 return f"{scope}: olculemedi (gozlem yok)"
+            # SACILIM VE `t` BOSLUGUN YANINDA. Bosluk tek basina
+            # alintilanabilir bir sayidir ve tam bu yuzden bir kez TEK
+            # DILIMIN boslugu tum ornegin sayisi gibi okundu; `n` bunu
+            # engellemedi. `t` yoksa NEDEN olmadigi yazilir - "n<2" ile
+            # "sacilim TAM SIFIR" ayni cumleye cokemez.
+            if gap.se is None:
+                spread = "s.h.=olculemedi (n<2), t=olculemedi (n<2)"
+            elif gap.t is None:
+                spread = (f"s.h.={gap.se:.4f}, t=olculemedi "
+                          f"(sacilim TAM SIFIR: her gozlemde ayni fark)")
+            else:
+                spread = f"s.h.={gap.se:.4f}, t={gap.t:+.2f}"
             return (f"{scope}: {gap.gap:+.4f} "
-                    f"(guven {gap.confidence:.4f} - dogruluk "
+                    f"({spread}; guven {gap.confidence:.4f} - dogruluk "
                     f"{gap.accuracy:.4f}, n={gap.n})")
 
         head = ("guven - dogruluk (asiri-eminlik, vol referansi "
