@@ -2229,3 +2229,44 @@ def test_the_horizon_diagnostic_is_not_a_gate_condition(tmp_path):
     assert report.passed is True
     assert report.failures == ()
     assert not any("ufuk" in r for r in report.reasons)
+
+
+def test_a_diagnostic_horizon_says_WHY_its_markets_fell(tmp_path):
+    """KENDI DIFFIMDE BULUNAN SESSIZLIK: teshis satiri yalnizca KAPSAMA
+    oranini tasiyordu. Kapinin kendi ufku icin "dusen marketler (sebep ->
+    adet)" blogu var; teshis ufkunda ayni bilgi tek bir orana cokuyordu ve
+    okuyan "%85,5" ile "neden %85,5" arasindaki farki soramiyordu."""
+    from types import MappingProxyType
+
+    from polybot.research.proof_gate import HorizonDiagnostic, PairedBrier
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    row = HorizonDiagnostic(
+        horizon_s=300, counted_by_gate=False, markets_seen=100, n=80,
+        coverage=0.80, model_brier=0.11, market_brier=0.10,
+        paired=PairedBrier(80, 0.01, 0.002),
+        excluded=MappingProxyType({"no_resolution": 15, "stale_book": 5}),
+    )
+    loud = replace(report, horizon_diagnostics=(
+        report.horizon_diagnostics[0], row))
+    text = loud.describe()
+    line = next(x for x in text.splitlines()
+                if "300 s" in x and "dusenler" in x)
+    assert "no_resolution=15" in line
+    assert "stale_book=5" in line
+
+
+def test_the_counted_horizon_does_not_repeat_the_drop_table(tmp_path):
+    """Sayilan ufkun dusenleri raporda ZATEN var ("dusen marketler").
+    Ikinci kez basilsaydi ayni sayi iki yerden okunur ve ayrisabilirdi;
+    satir bunun yerine NEREYE bakilacagini soyluyor."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    line = next(x for x in report.describe().splitlines()
+                if "900 s" in x and "KAPI SARTI" in x)
+    assert "dusenler:" not in line
+    assert "dusen marketler" in line          # NEREYE bakilacagini soyler
+    # Sayilan ufkun dusen marketleri raporun KENDI blogunda: dusen yoksa
+    # o blok "dusen market yok" der - satirin YOKLUGU ile karismaz.
+    text = report.describe()
+    assert ("dusen marketler (sebep -> adet):" in text
+            or "dusen market yok" in text)

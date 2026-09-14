@@ -492,6 +492,11 @@ class HorizonDiagnostic:
     model_brier: float | None
     market_brier: float | None
     paired: PairedBrier | None
+    # DUSEN MARKETLER SEBEBIYLE. Kapinin kendi ufkunun dusenleri raporda
+    # ZATEN ayri bir blokta duruyor; teshis ufuklarinda ayni bilgi tek
+    # bir KAPSAMA oranina cokerdi ve okuyan "%85 neden %85" diye
+    # soramazdi.
+    excluded: Mapping[str, int] = MappingProxyType({})
 
 
 def horizon_diagnostic(
@@ -508,6 +513,7 @@ def horizon_diagnostic(
         model_brier=obs_set.model_brier(),
         market_brier=obs_set.market_brier(),
         paired=paired_brier(rows),
+        excluded=obs_set.excluded,
     )
 
 
@@ -1467,10 +1473,21 @@ class ProofGateReport:
                 paired = (f"eslesmis fark={row.paired.edge:+.5f} "
                           f"s.h.={row.paired.se:.5f} "
                           f"t={row.paired.t:+.2f}")
+            # DUSENLER YALNIZCA TESHIS SATIRLARINDA. Sayilan ufkun
+            # dusenleri raporun kendi "dusen marketler" blogunda duruyor;
+            # burada ikinci kez basilsaydi ayni sayi iki yerden okunur ve
+            # ayrisabilirdi. Satir bunun yerine NEREYE bakilacagini
+            # soyler.
+            drops = ("  (dusenleri yukaridaki 'dusen marketler' blogunda)"
+                     if row.counted_by_gate else
+                     "  dusenler: " + (", ".join(
+                         f"{k}={v}" for k, v in sorted(
+                             row.excluded.items(),
+                             key=lambda kv: (-kv[1], kv[0]))) or "yok"))
             lines.append(
                 f"    {row.horizon_s} s {tag}: tamamlanmis "
                 f"{row.markets_seen}, n={row.n}, kapsama {coverage}, "
-                f"model={model} piyasa={market}, {paired}")
+                f"model={model} piyasa={market}, {paired}{drops}")
         lines.append(
             "    POZITIF eslesmis fark = model piyasaya KAYBEDIYOR. "
             "Satirlar AYRI SORULARDIR ve TEK bir Brier'de TOPLANMAZ: "
