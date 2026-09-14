@@ -399,6 +399,182 @@ def confidence_ratio(obs: Observation) -> float:
     return market_tail / model_tail
 
 
+# --- KAPININ VARSAYDIGI EKSENLER ----------------------------------------
+#
+# BIR SARTIN "OLCULDUGUNU" SOYLEMEK, OLCUMUN DAYANDIGI EKSENIN VERIDE
+# GERCEKTEN DEGISTIGINI SOYLEMEZ.
+#
+# OLCULEN KUSUR: arsivdeki 3956 marketin 3956'sinda `twap_window_s = 60`
+# ve karar ani HER ZAMAN `range_end - 90 s` idi. Bu kapinin fiyatlama
+# tezinin TAMAMI uzlasma varyansinin kubik cokmesidir:
+#
+#     pencere ONCESI   Var = sigma^2 (c + W/3)
+#     pencere ICINDE   Var = sigma^2 d^3 / (3 W^2)
+#
+# yani kenarin gelmesi beklenen yer `c`nin (karar aninin pencere
+# ACILISINA uzakligi) degistigi yerdir. O eksen orneklemde HIC VARYE
+# ETMEDI - ve rapor bunu SOYLEMEDEN "dort sart olculdu" yaziyordu. Dort
+# sart gercekten olculmustu; yaniltici olan, olculmeyen seyin
+# olculmusler gibi SESSIZ durmasiydi.
+#
+# BU BIR KAPI SARTI DEGIL ve olmamali: tek degerli bir eksen bir ARIZA
+# degil, arsivin sekli. Kapi bundan dolayi GECMEZLIK etmez; yalnizca
+# sinamadigi seyi ADIYLA soyler.
+#
+# HANGI EKSENLER KAPSAMDA - `THESIS_AXES`. Kapsam disinda kalanlar
+# `AXES_OUT_OF_SCOPE`ta ADIYLA ve GEREKCESIYLE duruyor: neyi kapsadigini
+# soyleyip neyi kapsamadigini susan bir blok, kapsamadigi sey hakkinda
+# yine yanlis guvence verirdi.
+
+# Raporda tek tek yazilan EN FAZLA ayri deger. Ustunde kalanlar "... (+N
+# deger daha)" diye ozetlenir; aralik (`lo`, `hi`) HER ZAMAN yazilir,
+# yani kisaltma bir bilgiyi yok etmez.
+AXIS_VALUE_SAMPLE = 8
+
+
+@dataclass(frozen=True)
+class AxisSpec:
+    """Kapinin bir varsayim tasidigi TEK bir eksen.
+
+    `source` EKSENIN KIMIN ELINDE OLDUGUNU soyler ve bu ayrim raporun
+    anlamini degistirir: arsivden gelen bir eksenin tek degerli olmasi
+    VERININ sekli, kapinin kendi knob'undan gelen bir eksenin tek
+    degerli olmasi ise KAPININ KOSUM SEKLIDIR - ikincisi ancak kapi
+    birden cok degerle kosulursa sinanabilir.
+    """
+    name: str
+    unit: str
+    source: str
+    assumption: str
+
+
+AXIS_TWAP_WINDOW = AxisSpec(
+    name="W = TWAP uzlasma penceresi",
+    unit="s",
+    source="ARSIV (markets.twap_window_s)",
+    assumption=(
+        "pencere ICINDE varyans sigma^2 d^3/(3 W^2) ile coker; W tek "
+        "degerliyse bu cokusun W bagimliligi hic sinanmamistir"),
+)
+AXIS_DECISION_GAP = AxisSpec(
+    name="c = karar aninin pencere ACILISINA uzakligi",
+    unit="s",
+    source=("KAPININ KENDI KNOB'U (ResearchConfig.decision_lead_s) - arsiv "
+            "bu ekseni varye ETTIREMEZ"),
+    assumption=(
+        "pencere ONCESI varyans sigma^2 (c + W/3); tezin TASIYICI "
+        "OZELLIGI budur, yani kenarin gelmesi beklenen eksen. Tek "
+        "degerliyse tezin kalbi hic sinanmamistir"),
+)
+AXIS_HORIZON = AxisSpec(
+    name="ufuk = range_end - range_start",
+    unit="s",
+    source=("KAPININ FILTRESI (ResearchConfig.horizon_s) - disindaki her "
+            "market `wrong_horizon` ile DUSER"),
+    assumption=(
+        "dort sart TEK bir ufkun uzerinde duruyor; sayilmayan ufuk icin "
+        "ayri bir TESHIS satiri var ve o satir KAPI SARTINA GIRMEZ"),
+)
+
+# KAPSAMDAKI EKSENLERIN TAM KUMESI. Yeni bir varsayim ekseni eklendiginde
+# buraya yazilmazsa rapor onun hakkinda hicbir sey soylemez - yani tam
+# olarak bu blogun onlemek icin var oldugu sessizlik geri gelir.
+THESIS_AXES = (AXIS_TWAP_WINDOW, AXIS_DECISION_GAP, AXIS_HORIZON)
+
+# KAPSAM DISI EKSENLER - ADIYLA VE GEREKCESIYLE.
+#
+# Liste CURUMESIN diye bir test her adin `THESIS_AXES` icinde OLMADIGINI
+# zorluyor: kapsama alinmis bir eksen hala "kapsam disi" diye yazilirsa
+# okuyan olculen bir seyi olculmemis sanar.
+AXES_OUT_OF_SCOPE = (
+    ("strike konvansiyonu",
+     "KENDI satiri var: 'konvansiyonlarin GERCEKTEN ayristigi market' "
+     "sayisi ve konvansiyon basina Brier tablosu. Buraya da yazilsaydi "
+     "ayni soru raporda iki yerden cevaplanirdi."),
+    ("vol yari omru (candidate.vol_halflife_s)",
+     "kosum basina TEK aday secilir, yani gozlemler arasinda zaten "
+     "sabittir. Izgaranin varye edip etmedigi 'secim penceresinde "
+     "adaylar' satirlarinda aday aday duruyor."),
+    ("varlik / sembol",
+     "fiyatlama formulu varliga gore DEGISMEZ; varligin etkisi sigma'ya "
+     "girer ve sigma zaten market basina olculur. Varlik kirilimi bir "
+     "ARASTIRMA sorusudur, kapinin bir varsayimi degil."),
+)
+
+
+@dataclass(frozen=True)
+class AxisCoverage:
+    """Bir eksenin ORNEKTE gercekten varye edip etmedigi.
+
+    UC AYRI HAL, UC AYRI CEVAP - ve hicbiri otekinin yerine okunamaz:
+      - `distinct == 0`: eksen HIC OKUNAMADI (veri eksigi)
+      - `distinct == 1`: eksen okundu ve TEK DEGERLI (sinama eksigi)
+      - `distinct >= 2`: eksen varye etti
+    """
+    spec: AxisSpec
+    n: int                       # ekseni okunabilen gozlem
+    unmeasured: int              # okunamayan gozlem
+    distinct: int
+    values: tuple[float, ...]    # en fazla `AXIS_VALUE_SAMPLE` ayri deger
+    lo: float | None
+    hi: float | None
+
+    @property
+    def varied(self) -> bool:
+        return self.distinct > 1
+
+
+def _axis_value(
+    spec: AxisSpec, obs: Observation, window_s: float | None
+) -> float | None:
+    """Tek bir gozlemin eksen degeri; okunamazsa None."""
+    if spec is AXIS_HORIZON:
+        return (obs.range_end - obs.range_start).total_seconds()
+    if window_s is None:
+        # W bilinmeden ne W ne de c okunabilir. 0 varsaymak, olculmemis
+        # bir degeri olculmus gibi gosterirdi.
+        return None
+    if spec is AXIS_TWAP_WINDOW:
+        return window_s
+    if spec is AXIS_DECISION_GAP:
+        return (obs.range_end - obs.decided_at).total_seconds() - window_s
+    raise ValueError(f"eksen icin deger cikarilamiyor: {spec.name!r}")
+
+
+def axis_coverage(
+    observations: Sequence[Observation],
+    twap_windows: Mapping[str, float],
+) -> tuple[AxisCoverage, ...]:
+    """`THESIS_AXES`in her biri icin: bu eksen ornekte varye etti mi.
+
+    `twap_windows` market_id -> TWAP penceresi (saniye). Gozlemin
+    kendisi bu alani tasimiyor; kapi onu ayni okumadaki `markets`
+    satirlarindan verir. Eksik bir market "olculemedi" sayilir, sifir
+    DEGIL.
+    """
+    out: list[AxisCoverage] = []
+    for spec in THESIS_AXES:
+        values: list[float] = []
+        unmeasured = 0
+        for obs in observations:
+            value = _axis_value(spec, obs, twap_windows.get(obs.market_id))
+            if value is None:
+                unmeasured += 1
+            else:
+                values.append(value)
+        distinct = sorted(set(values))
+        out.append(AxisCoverage(
+            spec=spec,
+            n=len(values),
+            unmeasured=unmeasured,
+            distinct=len(distinct),
+            values=tuple(distinct[:AXIS_VALUE_SAMPLE]),
+            lo=distinct[0] if distinct else None,
+            hi=distinct[-1] if distinct else None,
+        ))
+    return tuple(out)
+
+
 def overconfident_count(
     observations: Sequence[Observation],
     threshold: float = MODEL_CONFIDENCE_RATIO_ALARM,
@@ -793,6 +969,10 @@ class ProofGateReport:
     # Olculemezse None - 0.0 DEGIL.
     confidence_gap: "ConfidenceGap | None" = None
     out_of_sample_confidence_gap: "ConfidenceGap | None" = None
+    # KAPININ VARSAYDIGI HER EKSEN: ornekte gercekten varye etti mi.
+    # KAPI SARTINA GIRMEZ (bkz. `THESIS_AXES`). Bos demet "hic eksen
+    # tanimlanmadi" demektir ve `describe` bunu da ADIYLA yazar.
+    axis_coverage: tuple[AxisCoverage, ...] = ()
 
     @property
     def excluded_total(self) -> int:
@@ -1122,6 +1302,58 @@ class ProofGateReport:
                 f"(oran n={len(ratios)}/{total}, en dusuk {ratios[0]:.3f}, "
                 f"en yuksek {ratios[-1]:.3f}). " + tail)
 
+    def _axis_lines(self) -> list[str]:
+        """Kapinin VARSAYDIGI eksenler ornekte varye etti mi.
+
+        HER ZAMAN BASILIR - blogun YOKLUGU ile "her eksen varye etti"
+        ayni goruntuyu uretirdi ve bu dosyadaki her sayacin kurali ayni.
+
+        KAPI SARTI DEGIL: tek degerli bir eksen bir ARIZA degil,
+        arsivin (ya da kosumun) sekli. Rapor yalnizca SINAMADIGI seyi
+        adiyla soyler.
+        """
+        lines = ["kapinin VARSAYDIGI eksenler - veride GERCEKTEN varye "
+                 "etti mi (KAPI SARTI DEGIL):"]
+        if not self.axis_coverage:
+            lines.append("    eksen kumesi BOS - hicbir eksen olculmedi "
+                         "(bkz. proof_gate.THESIS_AXES)")
+        for axis in self.axis_coverage:
+            total = axis.n + axis.unmeasured
+            if axis.distinct == 0:
+                verdict = ("OLCULEMEDI (eksen hicbir gozlemde okunamadi) "
+                           "- bu bir VERI eksigi, sinama eksigi DEGIL")
+                shown = "deger yok"
+            else:
+                sample = ", ".join(f"{v:g}" for v in axis.values)
+                more = axis.distinct - len(axis.values)
+                shown = ("{" + sample + "}"
+                         + (f" (+{more} deger daha)" if more > 0 else "")
+                         + f", aralik [{axis.lo:g}, {axis.hi:g}]")
+                verdict = ("BU EKSEN SINANMADI" if not axis.varied
+                           else "varye etti")
+            lines.append(
+                f"    {axis.spec.name} [{axis.spec.unit}]: "
+                f"n={axis.n}/{total}, AYRI DEGER={axis.distinct}, "
+                f"{shown} -> {verdict}")
+            lines.append(
+                f"        kaynak: {axis.spec.source}; "
+                f"varsayim: {axis.spec.assumption}")
+        lines.append(
+            "    KAPSAM DISI EKSENLER (bu satirlar onlari SAYMAZ): "
+            + "; ".join(f"{name} ({reason})"
+                        for name, reason in AXES_OUT_OF_SCOPE))
+        return lines
+
+    @property
+    def untested_axes(self) -> tuple[AxisCoverage, ...]:
+        """Okundugu halde TEK DEGERLI kalan eksenler.
+
+        Okunamayanlar (distinct == 0) BURAYA GIRMEZ: "sinanmadi" ile
+        "olculemedi" ayni kovaya dusseydi bir veri eksigi bir sinama
+        eksigi gibi okunurdu.
+        """
+        return tuple(a for a in self.axis_coverage if a.distinct == 1)
+
     def describe(self) -> str:
         """Insanin okuyacagi rapor. Gecmeyen bir kapi SEBEBINI yazar."""
         head = "GECTI" if self.passed else "GECMEDI"
@@ -1151,6 +1383,11 @@ class ProofGateReport:
             # dursaydi "GECTI" basligini okuyup birakmis biri onu hic
             # gormezdi - ve gormesi gereken tam olarak o kisi.
             lines.append(handicap)
+        # EKSEN BLOGU EN USTE, ornek buyuklugunden de ONCE. Asagida,
+        # olcum satirlarinin arasinda dursaydi "GECTI"yi okuyup birakmis
+        # biri kapinin NEYI SINAMADIGINI hic gormezdi - ve gormesi
+        # gereken tam olarak o kisi.
+        lines += self._axis_lines()
         lines += [
             f"ornek buyuklugu : {self.sample_size} / {self.required_markets} market",
             f"tamamlanmis     : {self.markets_completed} market"
@@ -1357,7 +1594,21 @@ class ProofGateReport:
             lines.append("SEBEPLER:")
             lines.extend(f"  - {r}" for r in self.reasons)
         else:
-            lines.append("dort sartin dordu de saglandi.")
+            # "Dort sartin dordu de saglandi" TEK BASINA yaniltir: tek
+            # degerli bir eksen uzerinde saglanmis bir sart, o eksen
+            # hakkinda HICBIR SEY soylemez. Cumle SINANMAMIS eksenleri
+            # yanina ALMAK zorunda.
+            untested = self.untested_axes
+            if untested:
+                lines.append(
+                    "dort sartin dordu de saglandi - AMA "
+                    f"{len(untested)}/{len(self.axis_coverage)} EKSEN "
+                    "SINANMAMIS DURUMDA ("
+                    + ", ".join(a.spec.name for a in untested)
+                    + "): saglanan sartlar o eksenler hakkinda hicbir sey "
+                    "SOYLEMIYOR (bkz. eksen satirlari).")
+            else:
+                lines.append("dort sartin dordu de saglandi.")
         lines.append(
             f"(sure {self.elapsed_s:.2f}s, defter sorgusu {self.book_queries})")
         return "\n".join(lines)
@@ -1585,6 +1836,7 @@ def _live_module_thresholds() -> dict[str, object]:
         "proof_gate.MODEL_CONFIDENCE_RATIO_ALARM":
             MODEL_CONFIDENCE_RATIO_ALARM,
         "proof_gate.CONFIDENCE_GAP_ALARM": CONFIDENCE_GAP_ALARM,
+    "proof_gate.AXIS_VALUE_SAMPLE": AXIS_VALUE_SAMPLE,
         "calibration.CLOB_PRICE_TICK": calibration.CLOB_PRICE_TICK,
         "calibration.DEFAULT_HORIZON_S": calibration.DEFAULT_HORIZON_S,
         "calibration.DEFAULT_DECISION_LEAD_S":
@@ -1660,6 +1912,10 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     # `guven - dogruluk` satirinin "DIKKAT" esigi. Buyutulurse gercek bir
     # kalibrasyon sapmasi sakin bir satirda gecer.
     "proof_gate.CONFIDENCE_GAP_ALARM": 0.05,
+    # Eksen satirinda tek tek yazilan en fazla ayri deger. Kucultulurse
+    # gercekten varye etmis bir eksenin degerleri raporda gorunmez olur;
+    # aralik yine yazilir ama dagilim kaybolur.
+    "proof_gate.AXIS_VALUE_SAMPLE": 8,
     "calibration.CLOB_PRICE_TICK": 0.001,
     "calibration.DEFAULT_HORIZON_S": 900,
     "calibration.DEFAULT_DECISION_LEAD_S": 30.0,
@@ -1901,6 +2157,9 @@ def run_proof_gate(
                                [o.outcome for o in observations], bins=10)
              if observations else ())
 
+    twap_windows = {m.market_id: float(m.twap_window_s or 0)
+                    for m in data.markets}
+
     orders = build_orders(observations, config)
     engine = ShadowEngine(archive, category=config.category)
     shadow: ShadowResult = engine.replay(
@@ -2066,6 +2325,10 @@ def run_proof_gate(
         out_of_sample_market_brier=oos_market,
         confidence_gap=confidence_gap(observations),
         out_of_sample_confidence_gap=confidence_gap(oos),
+        # EKSEN KAPSAMASI. `twap_window_s` gozlemin uzerinde DURMUYOR
+        # (bkz. `calibration.Observation`); ayni okumadaki `markets`
+        # satirlarindan verilir - ikinci bir arsiv okumasi DEGIL.
+        axis_coverage=axis_coverage(observations, twap_windows),
         per_convention=MappingProxyType({
             name: (s.model_brier(), s.market_brier())
             for name, s in by_convention.items()

@@ -1878,3 +1878,129 @@ def test_an_unmeasurable_t_says_WHICH_kind_of_unmeasurable(tmp_path):
     assert "n<2" in whole
     assert "TAM SIFIR" in test_slice
 
+
+# ------------------- brief 1: kapinin VARSAYDIGI eksen veride varye etti mi
+
+def _obs_at(index: int, *, window_s: float, lead_s: float,
+            horizon_s: float = 900.0):
+    """Ufku, TWAP penceresini ve karar gecikmesini ACIKCA secen bir gozlem."""
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(
+        seconds=index * 10_000)
+    end = start + timedelta(seconds=horizon_s)
+    return _observation(
+        market_id=f"mx{index}", range_start=start, range_end=end,
+        decided_at=end - timedelta(seconds=window_s + lead_s))
+
+
+def test_a_single_valued_axis_is_named_as_UNTESTED_not_as_measured():
+    """OLCULEN KUSUR: arsivdeki 3956/3956 markette `twap_window_s = 60`
+    ve karar ani HER ZAMAN `range_end - 90 s` idi. Tezin tamami varyansin
+    kubik cokmesiydi - yani kenarin gelmesi beklenen yer `c`nin degistigi
+    yerdi - ve o eksen veride HIC VARYE ETMEDI. Kapi bunu SOYLEMEDI."""
+    from polybot.research.proof_gate import (
+        AXIS_DECISION_GAP, AXIS_TWAP_WINDOW, axis_coverage,
+    )
+
+    rows = [_obs_at(i, window_s=60.0, lead_s=30.0) for i in range(5)]
+    windows = {o.market_id: 60.0 for o in rows}
+    found = {a.spec: a for a in axis_coverage(rows, windows)}
+
+    w = found[AXIS_TWAP_WINDOW]
+    assert w.n == 5 and w.unmeasured == 0
+    assert w.distinct == 1 and w.values == (60.0,)
+    assert w.varied is False
+
+    c = found[AXIS_DECISION_GAP]
+    assert c.distinct == 1 and c.values == (30.0,)
+    assert c.varied is False
+
+
+def test_an_axis_that_really_varies_is_not_called_untested():
+    from polybot.research.proof_gate import AXIS_TWAP_WINDOW, axis_coverage
+
+    rows = [_obs_at(0, window_s=60.0, lead_s=30.0),
+            _obs_at(1, window_s=120.0, lead_s=30.0)]
+    windows = {"mx0": 60.0, "mx1": 120.0}
+    found = {a.spec: a for a in axis_coverage(rows, windows)}
+    w = found[AXIS_TWAP_WINDOW]
+    assert w.distinct == 2 and w.varied is True
+    assert w.lo == 60.0 and w.hi == 120.0
+
+
+def test_an_unreadable_axis_is_not_the_same_as_an_untested_one():
+    """"Eksen okunamadi" ile "eksen tek degerli" AYNI SATIRI uretmemeli:
+    birincisi bir veri eksigi, ikincisi bir SINAMA eksigi."""
+    from polybot.research.proof_gate import AXIS_TWAP_WINDOW, axis_coverage
+
+    rows = [_obs_at(i, window_s=60.0, lead_s=30.0) for i in range(3)]
+    found = {a.spec: a for a in axis_coverage(rows, {})}
+    w = found[AXIS_TWAP_WINDOW]
+    assert w.n == 0 and w.unmeasured == 3
+    assert w.distinct == 0 and w.varied is False
+    assert w.lo is None and w.hi is None
+
+
+def test_the_report_prints_every_thesis_axis_and_says_which_were_untested(
+        tmp_path):
+    """HER ZAMAN BASILIR ve tek degerli eksen ADIYLA "SINANMADI" der."""
+    from polybot.research.proof_gate import THESIS_AXES
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    text = report.describe()
+    assert "veride GERCEKTEN varye etti mi" in text
+    for spec in THESIS_AXES:
+        assert spec.name in text, spec.name
+    # Sentetik arsivin tamami W=60, c=30, ufuk=900 - yani UC eksen de
+    # tek degerli ve UCU DE bunu SOYLEMEK zorunda.
+    untested = [line for line in text.splitlines()
+                if "BU EKSEN SINANMADI" in line]
+    assert len(untested) == len(THESIS_AXES), text
+    assert any("60" in line for line in untested)
+    assert any("30" in line for line in untested)
+    assert any("900" in line for line in untested)
+
+
+def test_untested_axes_are_named_next_to_the_four_conditions(tmp_path):
+    """"dort sartin dordu de saglandi" cumlesi, HIC SINANMAMIS eksenlerin
+    yaninda tek basina durursa yaniltir."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.passed is True
+    text = report.describe()
+    line = next(x for x in text.splitlines() if "dort sartin dordu" in x)
+    assert "SINANMAMIS" in line, line
+
+
+def test_the_axis_block_is_not_a_gate_condition(tmp_path):
+    """GORUNURLUK ALETI. Uc eksenin ucu de sinanmamisken kapi yine de
+    GECEBILIR - bu satirlar hicbir sarta girmez."""
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.passed is True
+    assert report.failures == ()
+    assert all(not a.varied for a in report.axis_coverage)
+
+
+def test_the_out_of_scope_axis_list_cannot_rot():
+    """Kapsam disi eksen listesi de CURUR: kapsama alinmis bir eksen
+    hala "kapsam disi" diye yazilirsa okuyan olculen bir seyi
+    olculmemis sanar - damganin kapsam cumlesiyle ayni gerekce."""
+    import polybot.research.proof_gate as pg
+
+    assert pg.AXES_OUT_OF_SCOPE
+    names = {spec.name for spec in pg.THESIS_AXES}
+    for name, reason in pg.AXES_OUT_OF_SCOPE:
+        assert name not in names, name
+        assert len(reason) > 30, name
+
+
+def test_the_report_names_the_axes_it_does_NOT_cover(tmp_path):
+    """Neyi kapsadigini soyleyip neyi kapsamadigini susan bir blok,
+    kapsamadigi sey hakkinda YANLIS GUVENCE verir."""
+    import polybot.research.proof_gate as pg
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    text = report.describe()
+    assert "KAPSAM DISI EKSENLER" in text
+    for name, _ in pg.AXES_OUT_OF_SCOPE:
+        assert name in text, name
