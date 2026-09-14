@@ -1504,33 +1504,41 @@ class ProofGateReport:
         lines = [f"    dolum sansi - SIFIRIN HANGI SIFIR OLDUGU "
                  f"(emir={total}; KAPI SARTI DEGIL, dolum modelini "
                  f"DEGISTIRMEZ):"]
-        crossed = sum(c.crossed_shares for c in self.shadow_fill_chances
-                      if c.chance == FillChance.LEVEL_CROSSED)
-        gaps = sorted(c.nearest_gap for c in self.shadow_fill_chances
-                      if c.chance == FillChance.NOT_COMPETITIVE
-                      and c.nearest_gap is not None)
+        # KOVA TABLOSU YALNIZCA SAYAR. Buyuklukler asagida, kovadan
+        # BAGIMSIZ olculer olarak duruyor: kova onceligi (`AT_LEVEL`
+        # once) bir emri baska kovaya koyabilir ve buyuklugu kovaya
+        # baglamak, olculmus bir hacmi sessizce dusururdu.
         for name in FILL_CHANCES:
-            count = counts.get(str(name), 0)
-            # BUYUKLUK YALNIZCA KENDI KOVASINDA. Bos bir kovaya "0
-            # hisse asildi" yazmak, asilmanin OLCULDUGUNU ve sifir
-            # ciktigini iddia ederdi.
-            extra = ""
-            if name is FillChance.LEVEL_CROSSED and count:
-                extra = (f"  (gercekte DOLARDIK: {crossed:g} hisse "
-                         f"seviyemizin ICINDEN gecti; motor TAM "
-                         f"seviyede basilmayan baskiyi bilerek saymaz)")
-            elif name is FillChance.NOT_COMPETITIVE and gaps:
-                mid = len(gaps) // 2
-                median = (gaps[mid] if len(gaps) % 2
-                          else (gaps[mid - 1] + gaps[mid]) / 2.0)
-                extra = (f"  (en yakin karsi baski medyan {median:.4f} $ "
-                         f"uzakta, en yakini {gaps[0]:.4f} $, "
-                         f"n={len(gaps)})")
-            lines.append(f"        {str(name):<24} n={count}{extra}")
+            lines.append(f"        {str(name):<24} n={counts.get(str(name), 0)}")
         if total == 0:
             lines.append("        emir siniflanmadi: simule edilen "
                          "markette hic emir yok (bu bir KARAR, veri "
                          "eksigi DEGIL - bkz. emirsiz market)")
+            return lines
+        swept = [c for c in self.shadow_fill_chances
+                 if c.crossed_shares > 0.0]
+        shares = sum(c.crossed_shares for c in swept)
+        lines.append(
+            f"        seviyemizin ICINDEN gecen baski [kovadan BAGIMSIZ "
+            f"olcum]: {len(swept)}/{total} emir, toplam {shares:g} hisse"
+            + ("  - bu emirlerde GERCEKTE DOLARDIK; motor TAM seviyede "
+               "basilmayan baskiyi BILEREK saymaz (kotumser yon)"
+               if swept else ""))
+        gaps = sorted(c.nearest_gap for c in self.shadow_fill_chances
+                      if c.nearest_gap is not None)
+        if not gaps:
+            lines.append("        en yakin YANLIS TARAF baskisi [kovadan "
+                         "BAGIMSIZ olcum]: hicbir emirde olculemedi "
+                         "(o yonde hic baski yok)")
+            return lines
+        mid = len(gaps) // 2
+        median = (gaps[mid] if len(gaps) % 2
+                  else (gaps[mid - 1] + gaps[mid]) / 2.0)
+        lines.append(
+            f"        en yakin YANLIS TARAF baskisi [kovadan BAGIMSIZ "
+            f"olcum]: {len(gaps)}/{total} emirde olculdu, medyan "
+            f"{median:.4f} $, en yakini {gaps[0]:.4f} $, en uzagi "
+            f"{gaps[-1]:.4f} $")
         return lines
 
     def _axis_lines(self) -> list[str]:

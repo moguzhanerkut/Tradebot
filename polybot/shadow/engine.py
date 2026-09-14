@@ -265,13 +265,18 @@ FILL_CHANCES = (
 class OrderFillChance:
     """Tek bir emrin dolum SANSI - siniflama ve onu ureten iki olcu.
 
-    `crossed_shares` yalnizca `LEVEL_CROSSED`ta anlamlidir: seviyemizin
-    ICINDEN gecen toplam hisse, yani gercekte doldurulabilecegimiz
-    buyukluk. `nearest_gap` yalnizca `NOT_COMPETITIVE`te: bizi
-    doldurabilecek yondeki EN YAKIN baskinin fiyat uzakligi (dolar).
-    Ikisi de olculemedigi kovalarda sifir/None durur ve rapor hangi
-    kovadan geldigini yazar - "0 hisse asildi" ile "bu kova asilma
-    olcmez" ayni sayiyla gosterilemez.
+    IKI OLCU KOVADAN BAGIMSIZ VE HER ZAMAN HAM:
+      `crossed_shares` seviyemizin ICINDEN gecen toplam hisse, yani
+      gercekte doldurulabilecegimiz buyukluk; `nearest_gap` bizi
+      doldurabilecek yondeki EN YAKIN baskinin YANLIS taraftaki fiyat
+      uzakligi (dolar), boyle bir baski yoksa None.
+
+    KENDI DIFFIMDE BULUNAN SESSIZLIK: ilk yazimda bu iki alan "kendi
+    kovalarinin disinda" sifirlaniyordu. Kova `AT_LEVEL` oncelikli
+    oldugu icin, hem tam seviyede baski goren HEM DE seviyesi asilan bir
+    emrin asilan hacmi SESSIZCE DUSUYORDU ve alan `0.0` yaziyordu -
+    yani olculmus bir buyukluk, olculmus bir SIFIR gibi gorunuyordu.
+    Kova artik yalnizca BOLER; olculer ham durur.
     """
     market_id: str
     token_id: str
@@ -881,10 +886,8 @@ class ShadowEngine:
     def _classify(order: MakerOrder, flow: _Flow) -> OrderFillChance:
         """Emrin dolum sansi kovasi. Oncelik sirasi `FillChance`ta yazili.
 
-        `crossed_shares` ve `nearest_gap` YALNIZCA kendi kovalarinda
-        tasinir: bir `NOT_COMPETITIVE` emri icin "0 hisse asildi"
-        yazmak, asilmanin OLCULDUGUNU ve sifir ciktigini soylerdi - oysa
-        o kovada asilma hic olmadi.
+        KOVA SECIMI OLCULERI ETKILEMEZ: `crossed_shares` ve
+        `nearest_gap` ham olarak tasinir (bkz. `OrderFillChance`).
         """
         if flow.at_level:
             chance = FillChance.AT_LEVEL
@@ -902,10 +905,9 @@ class ShadowEngine:
             side=order.side,
             price=float(order.price),
             chance=str(chance),
-            crossed_shares=(flow.crossed_shares
-                            if chance is FillChance.LEVEL_CROSSED else 0.0),
-            nearest_gap=(flow.nearest_gap
-                         if chance is FillChance.NOT_COMPETITIVE else None),
+            # KOVA BOLER, OLCUYU KIRPMAZ: bkz. `OrderFillChance`.
+            crossed_shares=flow.crossed_shares,
+            nearest_gap=flow.nearest_gap,
         )
 
     def _queue_ahead(self, order: MakerOrder) -> float:

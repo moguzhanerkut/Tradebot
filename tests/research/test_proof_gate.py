@@ -2046,19 +2046,23 @@ def test_the_fill_chance_block_carries_its_own_magnitudes(tmp_path):
                         str(FillChance.NO_FLOW), 0.0, None),
     ))
     text = loud.describe()
+    # KOVA SATIRLARI YALNIZCA SAYAR - buyukluk tasimazlar.
+    for name in (FillChance.LEVEL_CROSSED, FillChance.NOT_COMPETITIVE,
+                 FillChance.NO_FLOW):
+        row = next(x for x in text.splitlines() if str(name) in x)
+        assert "hisse" not in row and "$" not in row, row
+
     crossed = next(x for x in text.splitlines()
-                   if str(FillChance.LEVEL_CROSSED) in x)
+                   if "seviyemizin ICINDEN gecen baski" in x)
+    assert "1/4 emir" in crossed
     assert "1234" in crossed
-    assert "gercekte DOLARDIK" in crossed
+    assert "GERCEKTE DOLARDIK" in crossed
+
     weak = next(x for x in text.splitlines()
-                if str(FillChance.NOT_COMPETITIVE) in x)
+                if "en yakin YANLIS TARAF baskisi" in x)
     # Iki emrin medyani: (0.021 + 0.061) / 2 = 0.041
+    assert "2/4 emirde olculdu" in weak
     assert "0.0410" in weak
-    # BUYUKLUK TASIMAYAN KOVA SIFIR YAZMAZ: "0 hisse asildi" cumlesi,
-    # asilmanin OLCULDUGUNU ve sifir ciktigini iddia ederdi.
-    empty = next(x for x in text.splitlines()
-                 if str(FillChance.NO_FLOW) in x)
-    assert "hisse" not in empty
 
 
 def test_the_fill_chance_block_is_not_a_gate_condition(tmp_path):

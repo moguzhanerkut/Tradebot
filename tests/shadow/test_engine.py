@@ -1166,3 +1166,43 @@ def test_every_fill_chance_name_is_in_the_canonical_tuple():
 
     assert set(FILL_CHANCES) == set(FillChance)
     assert len(FILL_CHANCES) == len(set(FILL_CHANCES))
+
+
+def test_the_bucket_divides_orders_but_never_clips_a_measurement(tmp_path):
+    """KENDI DIFFIMDE BULUNAN SESSIZLIK: olculer once "kendi kovalarinin
+    disinda" sifirlaniyordu. `AT_LEVEL` oncelikli oldugu icin, hem tam
+    seviyede baski goren HEM DE seviyesi asilan bir emrin asilan hacmi
+    sessizce dusuyor ve alan `0.0` yaziyordu - olculmus bir buyukluk,
+    olculmus bir SIFIR gibi gorunuyordu."""
+    from polybot.shadow.engine import FillChance
+
+    markets, archive = _multi(tmp_path, 1)
+    _trade(archive, "up1", 5.0, 0.40, 10.0, "SELL")    # TAM seviyede
+    _trade(archive, "up1", 6.0, 0.39, 300.0, "SELL")   # seviyemizin ICINDEN
+    _trade(archive, "up1", 7.0, 0.47, 5.0, "SELL")     # YANLIS tarafta
+    archive.flush()
+
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((_order(token="up1"),)), [m.market_id for m in markets])
+
+    chance = result.fill_chances[0]
+    assert chance.chance == FillChance.AT_LEVEL        # kova onceligi
+    assert chance.crossed_shares == pytest.approx(300.0)   # KIRPILMADI
+    assert chance.nearest_gap == pytest.approx(0.07)       # KIRPILMADI
+
+
+def test_the_classifier_and_the_fill_rule_agree_on_direction(tmp_path):
+    """`_note_flow` yon kuralini `_consumes`tan AYRI yaziyor ve ikisi
+    ayrisirsa siniflama, olcmek icin var oldugu dolum modelinden sessizce
+    kopar. Bag testle zorlaniyor: TAM seviyede basilan bir islem icin
+    "motor doldurur mu" ile "siniflayici AT_LEVEL der mi" ayni cevabi
+    vermek zorunda."""
+    from polybot.shadow.engine import ShadowEngine as Engine, _Flow
+
+    for side in ("buy", "sell"):
+        for taker in ("buy", "sell"):
+            order = _order(side=side, price=0.40)
+            flow = _Flow()
+            Engine._note_flow(order, taker, 0.40, 10.0, flow)
+            assert flow.at_level is Engine._consumes(order, taker, 0.40), (
+                f"{side=} {taker=}")
