@@ -1535,25 +1535,40 @@ class ProofGateReport:
         swept = [c for c in self.shadow_fill_chances
                  if c.crossed_shares > 0.0]
         shares = sum(c.crossed_shares for c in swept)
+        # ASILMA TUM EMIRLER UZERINDEN: kova onceligi `AT_LEVEL`i once
+        # aldigi icin, tam seviyede de baski goren bir emir
+        # `seviyemiz_asildi` kovasina DUSMEZ ama seviyesi yine de
+        # asilmistir. Bu satirin sorusu "kac emirde gercekte dolardik" ve
+        # cevabi kovadan bagimsiz; `n`i ustteki kova sayisindan BUYUK
+        # cikabilir ve etiket bunun neden oldugunu soyler.
         lines.append(
-            f"        seviyemizin ICINDEN gecen baski [kovadan BAGIMSIZ "
-            f"olcum]: {len(swept)}/{total} emir, toplam {shares:g} hisse"
+            f"        seviyemizin ICINDEN gecen baski [TUM emirler, kova "
+            f"onceliginden BAGIMSIZ]: {len(swept)}/{total} emir, toplam "
+            f"{shares:g} hisse"
             + ("  - bu emirlerde GERCEKTE DOLARDIK; motor TAM seviyede "
                "basilmayan baskiyi BILEREK saymaz (kotumser yon)"
                if swept else ""))
+        # MESAFE `rekabetci_degildik` KOVASININ KENDI SORUSU: "gercekten
+        # rekabetci degildik" tek basina bir buyukluk tasimiyor - bir
+        # tick mi, altmis tick mi? Olcu TUM emirlerde ham tasiniyor (bkz.
+        # `OrderFillChance`) ama bu satirin cevapladigi soru o KOVAYA
+        # ait; tum emirler uzerinden alinan bir medyan baska bir soruya
+        # cevap verirdi ve iki soru tek sayiya cokerdi.
         gaps = sorted(c.nearest_gap for c in self.shadow_fill_chances
-                      if c.nearest_gap is not None)
+                      if c.chance == FillChance.NOT_COMPETITIVE
+                      and c.nearest_gap is not None)
         if not gaps:
-            lines.append("        en yakin YANLIS TARAF baskisi [kovadan "
-                         "BAGIMSIZ olcum]: hicbir emirde olculemedi "
-                         "(o yonde hic baski yok)")
+            lines.append(
+                "        en yakin YANLIS TARAF baskisi "
+                "[rekabetci_degildik kovasi]: o kovada emir yok - mesafe "
+                "OLCULEMEDI (sifir DEGIL)")
             return lines
         mid = len(gaps) // 2
         median = (gaps[mid] if len(gaps) % 2
                   else (gaps[mid - 1] + gaps[mid]) / 2.0)
         lines.append(
-            f"        en yakin YANLIS TARAF baskisi [kovadan BAGIMSIZ "
-            f"olcum]: {len(gaps)}/{total} emirde olculdu, medyan "
+            f"        en yakin YANLIS TARAF baskisi "
+            f"[rekabetci_degildik kovasi]: n={len(gaps)}, medyan "
             f"{median:.4f} $, en yakini {gaps[0]:.4f} $, en uzagi "
             f"{gaps[-1]:.4f} $")
         return lines

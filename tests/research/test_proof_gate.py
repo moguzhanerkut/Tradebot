@@ -2060,8 +2060,10 @@ def test_the_fill_chance_block_carries_its_own_magnitudes(tmp_path):
 
     weak = next(x for x in text.splitlines()
                 if "en yakin YANLIS TARAF baskisi" in x)
-    # Iki emrin medyani: (0.021 + 0.061) / 2 = 0.041
-    assert "2/4 emirde olculdu" in weak
+    # `rekabetci_degildik` kovasindaki IKI emrin medyani:
+    # (0.021 + 0.061) / 2 = 0.041
+    assert "rekabetci_degildik kovasi" in weak
+    assert "n=2" in weak
     assert "0.0410" in weak
 
 
@@ -2270,3 +2272,58 @@ def test_the_counted_horizon_does_not_repeat_the_drop_table(tmp_path):
     text = report.describe()
     assert ("dusen marketler (sebep -> adet):" in text
             or "dusen market yok" in text)
+
+
+def test_the_two_magnitudes_say_WHICH_population_they_stand_on(tmp_path):
+    """IKI BUYUKLUK, IKI AYRI POPULASYON - ve her biri hangisinin
+    uzerinde durdugunu YAZAR.
+
+      - ASILMA tum emirler uzerinden: kova onceligi `AT_LEVEL`i once
+        aldigi icin tam seviyede de baski goren bir emir
+        `seviyemiz_asildi` kovasina DUSMEZ ama seviyesi yine de
+        asilmistir; `n` kova sayisindan BUYUK cikabilir.
+      - MESAFE `rekabetci_degildik` kovasinin KENDI sorusudur: "gercekten
+        rekabetci degildik" ancak yaninda bir uzaklik varsa bir sey
+        soyler.
+    """
+    from polybot.shadow.engine import FillChance, OrderFillChance
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    loud = replace(report, shadow_fill_chances=(
+        # TAM seviyede baski VAR - ama seviyesi de asilmis ve yanlis
+        # tarafta baski da var. Kova `AT_LEVEL`, olculer YINE DE ham.
+        OrderFillChance("m0", "up0", "buy", 0.40,
+                        str(FillChance.AT_LEVEL), 500.0, 0.100),
+        OrderFillChance("m1", "up1", "buy", 0.40,
+                        str(FillChance.LEVEL_CROSSED), 300.0, None),
+        OrderFillChance("m2", "up2", "buy", 0.40,
+                        str(FillChance.NOT_COMPETITIVE), 0.0, 0.020),
+    ))
+    text = loud.describe()
+    crossed = next(x for x in text.splitlines()
+                   if "seviyemizin ICINDEN gecen baski" in x)
+    assert "TUM emirler" in crossed
+    assert "2/3 emir" in crossed          # kova sayisi 1, populasyon 2
+    assert "800" in crossed               # 500 + 300, KIRPILMADAN
+
+    weak = next(x for x in text.splitlines()
+                if "en yakin YANLIS TARAF baskisi" in x)
+    assert "rekabetci_degildik kovasi" in weak
+    assert "n=1" in weak                  # 0.100 O KOVAYA ait DEGIL
+    assert "0.0200" in weak
+
+
+def test_an_empty_uncompetitive_bucket_is_not_reported_as_zero_distance(
+        tmp_path):
+    """O kovada emir yoksa mesafe OLCULEMEDI - 0.0000 $ yazmak "olctuk ve
+    sifir cikti", yani "tam seviyedeydik" demek olurdu."""
+    from polybot.shadow.engine import FillChance, OrderFillChance
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    loud = replace(report, shadow_fill_chances=(
+        OrderFillChance("m0", "up0", "buy", 0.40,
+                        str(FillChance.NO_FLOW), 0.0, None),
+    ))
+    weak = next(x for x in loud.describe().splitlines()
+                if "en yakin YANLIS TARAF baskisi" in x)
+    assert "OLCULEMEDI (sifir DEGIL)" in weak
