@@ -965,3 +965,204 @@ def test_unknown_category_is_rejected_at_construction(tmp_path):
     archive.flush()
     with pytest.raises(KeyError):
         ShadowEngine(archive, category="sports")
+
+
+# ---------------- "dolum orani=0.000" HANGI SIFIR? - emir basina siniflama
+
+def _multi(tmp_path, count: int, *, queue: float = 100.0):
+    """`count` ayri market, her biri kendi token'lariyla, 1 Hz defter.
+
+    Ayri token'lar ZORUNLU: ayni token'i paylasan marketlerde bir
+    marketin islemi otekinin emrini de ilgilendirirdi ve siniflama,
+    testin kurdugu gercekligi degil o karismayi olcerdi.
+    """
+    markets = [_market(market_id=f"m{i}", slug=f"btc-updown-15m-{i}",
+                       token_up=f"up{i}", token_dn=f"dn{i}")
+               for i in range(1, count + 1)]
+    archive = _archive(tmp_path)
+    for market in markets:
+        archive.write_market(market)
+        archive.write_resolution(Resolution(
+            market.market_id, market.slug, "Up",
+            market.range_end + timedelta(seconds=5), "gamma"))
+    tokens = [t for m in markets for t in (m.token_up, m.token_down)]
+    _stream(archive, tokens, -5, RANGE_S,
+            bids=[(0.40, queue), (0.39, 500.0)], asks=[(0.42, 300.0)])
+    return markets, archive
+
+
+def test_a_sweep_THROUGH_our_level_is_counted_even_though_it_never_fills(
+        tmp_path):
+    """OLCULEN KUSUR: 455 emrin 229'unda (%50,3) piyasa bizim
+    seviyemizin ICINDEN gecti - yani gercekte DOLARDIK - ve motor
+    `dolum orani=0.000` yazdi. O sifir, "kimse gelmedi" ile "herkes
+    ustumuzden gecti"yi ayni gosteriyordu.
+
+    DOLUM MODELI DEGISMIYOR: motor hala yalnizca TAM seviyede basilan
+    islemle doldurur (bilincli ve kotumser). Degisen tek sey, sifirin
+    HANGI sifir oldugunun GORUNMESI.
+    """
+    from polybot.shadow.engine import FillChance
+
+    markets, archive = _multi(tmp_path, 1)
+    _trade(archive, "up1", 5.0, 0.39, 250.0, "SELL")   # bizim 0.40'in ICINDEN
+    archive.flush()
+
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((_order(token="up1"),)), [m.market_id for m in markets])
+
+    assert result.shares_filled == 0.0        # DOLUM MODELI AYNI
+    assert result.fill_rate == 0.0
+    chance = result.fill_chances[0]
+    assert chance.chance == FillChance.LEVEL_CROSSED
+    assert chance.crossed_shares == pytest.approx(250.0)
+
+
+def test_the_three_zeros_behind_a_zero_fill_rate_are_counted_separately(
+        tmp_path):
+    """"Seviyemiz asildi", "gercekten rekabetci degildik" ve "hic akis
+    yoktu" UC AYRI GERCEKLIK. Tek bir `dolum orani=0.000` ucunu birden
+    anlatamaz."""
+    from polybot.shadow.engine import FillChance, fill_chance_counts
+
+    markets, archive = _multi(tmp_path, 4)
+    _trade(archive, "up1", 5.0, 0.39, 250.0, "SELL")   # D: seviyemiz asildi
+    _trade(archive, "up2", 5.0, 0.45, 10.0, "SELL")    # C: rekabetci degil
+    _trade(archive, "up3", 5.0, 0.42, 10.0, "BUY")     # B: yonu yanlis akis
+    # m4: hic islem yok                                # A: akis yok
+    archive.flush()
+
+    orders = tuple(_order(token=f"up{i}", market_id=f"m{i}")
+                   for i in range(1, 5))
+    result = ShadowEngine(archive).replay(
+        FixedStrategy(orders), [m.market_id for m in markets])
+
+    counts = fill_chance_counts(result.fill_chances)
+    assert counts[FillChance.LEVEL_CROSSED] == 1
+    assert counts[FillChance.NOT_COMPETITIVE] == 1
+    assert counts[FillChance.WRONG_SIDE_FLOW] == 1
+    assert counts[FillChance.NO_FLOW] == 1
+    assert counts[FillChance.AT_LEVEL] == 0     # BOS KOVA DA SAYILIR
+
+
+def test_pressure_exactly_at_our_level_is_its_own_bucket(tmp_path):
+    """Motorun dolum icin aradigi TEK durum. Olculen arsivde bu 455
+    emrin SIFIRINDA olusmustu - yani motorun kurali fiilen baglayiciydi
+    ve bunun gorunmesi icin kendi kovasi gerekiyor."""
+    from polybot.shadow.engine import FillChance
+
+    markets, archive = _multi(tmp_path, 1, queue=100.0)
+    _trade(archive, "up1", 5.0, 0.40, 10.0, "SELL")   # tam seviyede, kuyruk yer
+    archive.flush()
+
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((_order(token="up1"),)), [m.market_id for m in markets])
+
+    assert result.shares_filled == 0.0     # kuyruk tukenmedi
+    assert result.fill_chances[0].chance == FillChance.AT_LEVEL
+
+
+def test_an_uncompetitive_order_records_HOW_FAR_the_flow_was(tmp_path):
+    """"Rekabetci degildik" tek basina bir buyukluk tasimiyor: bir tick
+    mi, altmis tick mi? Olculen arsivde en yakin karsi baski MEDYAN 61
+    tick (0,061 $) uzaktaydi - yani mesafe hukmun kendisi."""
+    from polybot.shadow.engine import FillChance
+
+    markets, archive = _multi(tmp_path, 1)
+    _trade(archive, "up1", 5.0, 0.50, 10.0, "SELL")
+    _trade(archive, "up1", 6.0, 0.45, 10.0, "SELL")    # daha YAKIN olan
+    archive.flush()
+
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((_order(token="up1"),)), [m.market_id for m in markets])
+
+    chance = result.fill_chances[0]
+    assert chance.chance == FillChance.NOT_COMPETITIVE
+    assert chance.nearest_gap == pytest.approx(0.05)
+
+
+def test_a_sell_order_is_crossed_from_the_other_direction(tmp_path):
+    """Siniflama IKI TARAFTA DA calismali: bir satis emri ancak taker
+    ALISIYLA dolar ve ancak DAHA YUKSEK fiyatta basilan bir alisla
+    ASILIR. Tek yonlu bir sayac ters yondeki gercegi gizlerdi."""
+    from polybot.shadow.engine import FillChance
+
+    markets, archive = _multi(tmp_path, 1)
+    _trade(archive, "up1", 5.0, 0.43, 80.0, "BUY")    # 0.41 satisimizin USTUNDE
+    archive.flush()
+
+    order = _order(token="up1", side="sell", price=0.41)   # defteri iyilestirir
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((order,)), [m.market_id for m in markets])
+
+    chance = result.fill_chances[0]
+    assert chance.chance == FillChance.LEVEL_CROSSED
+    assert chance.crossed_shares == pytest.approx(80.0)
+
+
+def test_every_placed_order_lands_in_exactly_one_bucket(tmp_path):
+    """Kovalar emirleri BOLER, secmez: `n`lerin toplami `orders_placed`
+    olmak zorunda. Aksi halde bir emir iki kovaya girer ya da hicbirine
+    girmez ve sayim sessizce yalan soyler."""
+    from polybot.shadow.engine import fill_chance_counts
+
+    markets, archive = _multi(tmp_path, 4)
+    _trade(archive, "up1", 5.0, 0.39, 250.0, "SELL")
+    _trade(archive, "up2", 5.0, 0.45, 10.0, "SELL")
+    _trade(archive, "up3", 5.0, 0.42, 10.0, "BUY")
+    archive.flush()
+
+    orders = tuple(_order(token=f"up{i}", market_id=f"m{i}")
+                   for i in range(1, 5))
+    result = ShadowEngine(archive).replay(
+        FixedStrategy(orders), [m.market_id for m in markets])
+
+    counts = fill_chance_counts(result.fill_chances)
+    assert sum(counts.values()) == result.orders_placed == 4
+    assert len(result.fill_chances) == 4
+
+
+def test_the_classification_does_not_move_a_single_fill(tmp_path):
+    """GORUNURLUK EKLENDI, DOLUM MODELI DEGISMEDI. Ayni kurgu ayni
+    dolumu, ayni hisseyi ve ayni PnL'i vermeli."""
+    from polybot.shadow.engine import FillChance
+
+    queue, traded, our_size = 100.0, 130.0, 50.0
+    market, archive = _standard(tmp_path, queue=queue)
+    _trade(archive, TOKEN_UP, 5.0, 0.40, traded, "SELL")
+    archive.flush()
+
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((_order(size=our_size),)), [market.market_id])
+
+    assert result.shares_filled == pytest.approx(min(traded - queue, our_size))
+    assert result.fill_chances[0].chance == FillChance.AT_LEVEL
+
+
+def test_a_skipped_market_contributes_no_classification(tmp_path):
+    """Simule EDILMEYEN bir marketin emri siniflanmaz: siniflansaydi
+    "rekabetci degildik" sayaci, aslinda hic bakilmamis bir markete de
+    hukum verirdi."""
+    from polybot.shadow.engine import fill_chance_counts
+
+    market = _market()
+    archive = _archive(tmp_path, market=market, outcome=None)   # sonuc YOK
+    _stream(archive, [TOKEN_UP, TOKEN_DN], -5, RANGE_S,
+            bids=[(0.40, 100.0)], asks=[(0.42, 300.0)])
+    archive.flush()
+
+    result = ShadowEngine(archive).replay(
+        FixedStrategy((_order(),)), [market.market_id])
+
+    assert result.skipped_total == 1
+    assert result.fill_chances == ()
+    assert sum(fill_chance_counts(result.fill_chances).values()) == 0
+
+
+def test_every_fill_chance_name_is_in_the_canonical_tuple():
+    """Prosaya bir SAYI degil bu demet yazilir: yeni bir kova eklenip
+    demete girmezse rapor onu hic saymaz."""
+    from polybot.shadow.engine import FILL_CHANCES, FillChance
+
+    assert set(FILL_CHANCES) == set(FillChance)
+    assert len(FILL_CHANCES) == len(set(FILL_CHANCES))

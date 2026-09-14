@@ -68,10 +68,14 @@ from polybot.research.diagnostics import (
 from polybot.shadow import engine as shadow_engine
 from polybot.shadow import fees as shadow_fees
 from polybot.shadow.engine import (
+    FILL_CHANCES,
+    FillChance,
     MakerOrder,
+    OrderFillChance,
     ShadowEngine,
     ShadowFill,
     ShadowResult,
+    fill_chance_counts,
 )
 from polybot.store.writer import Archive
 
@@ -506,10 +510,11 @@ AXES_OUT_OF_SCOPE = (
 class AxisCoverage:
     """Bir eksenin ORNEKTE gercekten varye edip etmedigi.
 
-    UC AYRI HAL, UC AYRI CEVAP - ve hicbiri otekinin yerine okunamaz:
+    HER HALIN KENDI CEVABI VAR ve hicbiri otekinin yerine okunamaz:
       - `distinct == 0`: eksen HIC OKUNAMADI (veri eksigi)
       - `distinct == 1`: eksen okundu ve TEK DEGERLI (sinama eksigi)
       - `distinct >= 2`: eksen varye etti
+    Sayi yazilmaz, kume adlandirilir: `THESIS_AXES`.
     """
     spec: AxisSpec
     n: int                       # ekseni okunabilen gozlem
@@ -973,6 +978,11 @@ class ProofGateReport:
     # KAPI SARTINA GIRMEZ (bkz. `THESIS_AXES`). Bos demet "hic eksen
     # tanimlanmadi" demektir ve `describe` bunu da ADIYLA yazar.
     axis_coverage: tuple[AxisCoverage, ...] = ()
+    # EMIR BASINA DOLUM SANSI (bkz. `shadow.engine.FillChance`).
+    # `dolum orani` tek basina "kimse gelmedi" ile "herkes ustumuzden
+    # gecti"yi ayni gosterir; bu alan sifirin HANGI sifir oldugunu
+    # tasir. KAPI SARTINA GIRMEZ ve dolum modelini DEGISTIRMEZ.
+    shadow_fill_chances: tuple[OrderFillChance, ...] = ()
 
     @property
     def excluded_total(self) -> int:
@@ -1302,6 +1312,54 @@ class ProofGateReport:
                 f"(oran n={len(ratios)}/{total}, en dusuk {ratios[0]:.3f}, "
                 f"en yuksek {ratios[-1]:.3f}). " + tail)
 
+    def _fill_chance_lines(self) -> list[str]:
+        """`dolum orani`nin SIFIRI HANGI SIFIR - kova kova.
+
+        HER ZAMAN BASILIR VE HER KOVA BASILIR, BOS OLANLAR DA. Olculen
+        kosumda motorun dolum icin aradigi TEK durum
+        (`tam_seviyemizde_baski`) 455 emrin SIFIRINDA olustu ve o sifir,
+        kuralin fiilen BAGLAYICI oldugunun kanitiydi; kova atlansaydi
+        kanit gorunmezdi.
+
+        DOLUM MODELI DEGISMIYOR (bkz. `shadow.engine.FillChance`):
+        motorun karamsarligi bilincli. Bu satirlar yalnizca
+        karamsarligin HANGI durumdan geldigini soyler ve kapinin hicbir
+        kosuluna girmez.
+        """
+        counts = fill_chance_counts(self.shadow_fill_chances)
+        total = sum(counts.values())
+        lines = [f"    dolum sansi - SIFIRIN HANGI SIFIR OLDUGU "
+                 f"(emir={total}; KAPI SARTI DEGIL, dolum modelini "
+                 f"DEGISTIRMEZ):"]
+        crossed = sum(c.crossed_shares for c in self.shadow_fill_chances
+                      if c.chance == FillChance.LEVEL_CROSSED)
+        gaps = sorted(c.nearest_gap for c in self.shadow_fill_chances
+                      if c.chance == FillChance.NOT_COMPETITIVE
+                      and c.nearest_gap is not None)
+        for name in FILL_CHANCES:
+            count = counts.get(str(name), 0)
+            # BUYUKLUK YALNIZCA KENDI KOVASINDA. Bos bir kovaya "0
+            # hisse asildi" yazmak, asilmanin OLCULDUGUNU ve sifir
+            # ciktigini iddia ederdi.
+            extra = ""
+            if name is FillChance.LEVEL_CROSSED and count:
+                extra = (f"  (gercekte DOLARDIK: {crossed:g} hisse "
+                         f"seviyemizin ICINDEN gecti; motor TAM "
+                         f"seviyede basilmayan baskiyi bilerek saymaz)")
+            elif name is FillChance.NOT_COMPETITIVE and gaps:
+                mid = len(gaps) // 2
+                median = (gaps[mid] if len(gaps) % 2
+                          else (gaps[mid - 1] + gaps[mid]) / 2.0)
+                extra = (f"  (en yakin karsi baski medyan {median:.4f} $ "
+                         f"uzakta, en yakini {gaps[0]:.4f} $, "
+                         f"n={len(gaps)})")
+            lines.append(f"        {str(name):<24} n={count}{extra}")
+        if total == 0:
+            lines.append("        emir siniflanmadi: simule edilen "
+                         "markette hic emir yok (bu bir KARAR, veri "
+                         "eksigi DEGIL - bkz. emirsiz market)")
+        return lines
+
     def _axis_lines(self) -> list[str]:
         """Kapinin VARSAYDIGI eksenler ornekte varye etti mi.
 
@@ -1488,6 +1546,7 @@ class ProofGateReport:
             + ("olculemedi" if self.shadow_adverse_bps is None
                else f"{self.shadow_adverse_bps:+.1f} bps"),
             f"    emirsiz market={self.shadow_markets_without_orders}",
+            *self._fill_chance_lines(),
             # KUYRUK AYRI SATIRDA VE ADIYLA. `t` "kar sifirdan uzak mi"
             # diye sorar ve bir NORMAL YAKLASIMDIR; bu satir "bu kadar
             # iyisi sansla cikar miydi" diye sorar ve az markette TAM
@@ -2343,6 +2402,7 @@ def run_proof_gate(
         shadow_fees=shadow.fees_paid,
         shadow_rebates=shadow.rebates,
         shadow_fill_rate=shadow.fill_rate,
+        shadow_fill_chances=shadow.fill_chances,
         shadow_adverse_bps=shadow.adverse_selection_bps,
         shadow_skipped=shadow.skipped,
         shadow_markets_without_orders=shadow.markets_without_orders,

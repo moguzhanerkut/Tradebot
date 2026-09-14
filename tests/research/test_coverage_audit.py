@@ -695,7 +695,11 @@ def test_these_modules_never_spell_out_how_many_of_these_there_are():
     `VERDICTS`, `FAMILIES`, `GateFailure`, `TAIL_METHODS`).
 
     KAPSAM VE KAPSAM DISI - ikisi de yazili:
-      - Kapsanan dosyalar: `coverage_audit.py`, `proof_gate.py`.
+      - Kapsanan dosyalar: `coverage_audit.py`, `proof_gate.py`,
+        `shadow/engine.py`. Sonuncusu ayni kusuru tasiyabilecek ucuncu
+        dosyaydi (`SkipReason`, `ShadowStatus`, `FILL_CHANCES` - hepsi
+        prosada sayilabilecek kumeler) ve kapsam disi birakilsaydi bu
+        testin adi onun hakkinda yine yanlis guvence verirdi.
       - KAPSAM DISI: `calibration.py` ve `collector.py`. Ikisinde de bu
         bicimde uc sayim var (`market_prob` "uc ayri yoldan",
         `WalkForwardResult` "UC AYRI SEBEPLE", `feed_status` "uc ayri
@@ -710,6 +714,7 @@ def test_these_modules_never_spell_out_how_many_of_these_there_are():
         enumerasyonun boyu degil.
     """
     import polybot.research.proof_gate as proof_gate
+    import polybot.shadow.engine as shadow_engine
 
     pattern = re.compile(
         r"\b(uc|dort|bes|alti|yedi|sekiz)\b(\s+ayri)?\s+"
@@ -717,7 +722,7 @@ def test_these_modules_never_spell_out_how_many_of_these_there_are():
         r"|aile|sayac|hukum|hukmu|sebep|sebeple)\b",
         re.IGNORECASE)
     hits = {}
-    for module in (coverage_audit, proof_gate):
+    for module in (coverage_audit, proof_gate, shadow_engine):
         text = Path(module.__file__).read_text(encoding="utf-8")
         found = [m.group(0) for m in pattern.finditer(text)]
         if found:

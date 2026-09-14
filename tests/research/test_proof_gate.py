@@ -2004,3 +2004,76 @@ def test_the_report_names_the_axes_it_does_NOT_cover(tmp_path):
     assert "KAPSAM DISI EKSENLER" in text
     for name, _ in pg.AXES_OUT_OF_SCOPE:
         assert name in text, name
+
+
+# ------------- brief 4: "dolum orani=0.000" HANGI sifir - raporda AYRI AYRI
+
+def test_the_report_says_WHICH_zero_a_zero_fill_rate_is(tmp_path):
+    """OLCULEN KUSUR: `dolum orani=0.000` iki bambaska gercekligi ayni
+    gosteriyordu - "kimse gelmedi" ve "herkes ustumuzden gecti". Canli
+    kosumda 455 emrin 229'unda (%50,3) piyasa seviyemizin ICINDEN
+    gecmisti; motorun aradigi "tam seviyede baski" 0 emirde olustu.
+
+    HER KOVA HER ZAMAN BASILIR, BOS OLANLAR DA: `tam_seviyemizde_baski`
+    kovasinin SIFIR olmasi, motorun kuralinin fiilen BAGLAYICI oldugunun
+    kanitidir ve atlanirsa o kanit gorunmez olur.
+    """
+    from polybot.shadow.engine import FILL_CHANCES
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    text = report.describe()
+    assert "dolum sansi" in text
+    for name in FILL_CHANCES:
+        assert str(name) in text, name
+
+
+def test_the_fill_chance_block_carries_its_own_magnitudes(tmp_path):
+    """"Seviyemiz asildi" ile "rekabetci degildik" BIRER SAYI DEGIL birer
+    BUYUKLUK tasir: ilki kac hisse ustumuzden gectigini, ikincisi en
+    yakin karsi baskinin kac dolar uzakta oldugunu. Adet tek basina
+    ikisini de ayirt ettirmez."""
+    from polybot.shadow.engine import FillChance, OrderFillChance
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    loud = replace(report, shadow_fill_chances=(
+        OrderFillChance("m0", "up0", "buy", 0.40,
+                        str(FillChance.LEVEL_CROSSED), 1234.0, None),
+        OrderFillChance("m1", "up1", "buy", 0.40,
+                        str(FillChance.NOT_COMPETITIVE), 0.0, 0.061),
+        OrderFillChance("m2", "up2", "buy", 0.40,
+                        str(FillChance.NOT_COMPETITIVE), 0.0, 0.021),
+        OrderFillChance("m3", "up3", "buy", 0.40,
+                        str(FillChance.NO_FLOW), 0.0, None),
+    ))
+    text = loud.describe()
+    crossed = next(x for x in text.splitlines()
+                   if str(FillChance.LEVEL_CROSSED) in x)
+    assert "1234" in crossed
+    assert "gercekte DOLARDIK" in crossed
+    weak = next(x for x in text.splitlines()
+                if str(FillChance.NOT_COMPETITIVE) in x)
+    # Iki emrin medyani: (0.021 + 0.061) / 2 = 0.041
+    assert "0.0410" in weak
+    # BUYUKLUK TASIMAYAN KOVA SIFIR YAZMAZ: "0 hisse asildi" cumlesi,
+    # asilmanin OLCULDUGUNU ve sifir ciktigini iddia ederdi.
+    empty = next(x for x in text.splitlines()
+                 if str(FillChance.NO_FLOW) in x)
+    assert "hisse" not in empty
+
+
+def test_the_fill_chance_block_is_not_a_gate_condition(tmp_path):
+    """GORUNURLUK ALETI. Emirlerin tamami "seviyemiz asildi" kovasinda
+    olsa bile kapinin karari DEGISMEZ - dolum modeli ayni kaldigi icin
+    PnL de ayni kalir."""
+    from polybot.shadow.engine import FillChance, OrderFillChance
+
+    report = _gate_with(tmp_path, n=600, model_brier=0.18, market_brier=0.20,
+                        shadow_pnl=15.0)
+    assert report.passed is True
+    loud = replace(report, shadow_fill_chances=tuple(
+        OrderFillChance(f"m{i}", f"up{i}", "buy", 0.40,
+                        str(FillChance.LEVEL_CROSSED), 100.0, None)
+        for i in range(400)))
+    assert loud.passed is True
+    assert loud.failures == ()
+    assert loud.shadow_pnl == report.shadow_pnl

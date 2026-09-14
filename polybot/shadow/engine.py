@@ -213,6 +213,102 @@ class ShadowStatus(StrEnum):
     TRADED = "traded"                # gercek dolum var; pnl okunabilir
 
 
+class FillChance(StrEnum):
+    """Bir emrin dolmama SEBEBI - "dolum orani=0.000" HANGI sifir?
+
+    OLCULEN KUSUR: canli bir kosumda 455 emrin 229'unda (%50,3) piyasa
+    bizim seviyemizin ICINDEN gecti - yani gercekte DOLARDIK - ama motor
+    yalnizca TAM seviyede basilan islemle doldurdugu icin `dolum
+    orani=0.000` yazdi. Ayni sifir, birbirinden bagimsiz gerceklikleri
+    tek satira cokuyordu (tam kume: `FILL_CHANCES`):
+
+        "kimse gelmedi"        -> gercekten rekabetci degildik
+        "herkes ustumuzden gecti" -> dolardik, motor saymadi
+        "hic akis yoktu"       -> soru hic sorulmadi
+
+    MOTORUN KARAMSARLIGI BILINCLI VE DEGISMIYOR (bkz. modul
+    docstring'i, "Yalnizca TAM seviyemizde basilan islemler"): fazladan
+    dolum uydurulmus kardir. Degisen tek sey, karamsarligin HANGI
+    durumdan geldiginin GORUNMESI. Bu kovalar dolum modelini hicbir
+    sekilde etkilemez.
+
+    ONCELIK SIRASI - bir emir TAM OLARAK BIR kovaya duser ve kovalar
+    yukaridan asagi denenir:
+      AT_LEVEL        motorun dolum icin aradigi TEK durum olustu
+      LEVEL_CROSSED   olusmadi ama seviyemizin ICINDEN gecen baski var
+      NOT_COMPETITIVE bizi doldurabilecek yonde baski var, ama YANLIS
+                      tarafta (fiyat bize gore kotu)
+      WRONG_SIDE_FLOW o token'da islem var, ama hicbiri bizi
+                      doldurabilecek YONDE degil
+      NO_FLOW         emirden sonra o token'da HIC islem yok
+    """
+    AT_LEVEL = "tam_seviyemizde_baski"
+    LEVEL_CROSSED = "seviyemiz_asildi"
+    NOT_COMPETITIVE = "rekabetci_degildik"
+    WRONG_SIDE_FLOW = "akis_var_yonu_yanlis"
+    NO_FLOW = "hic_akis_yok"
+
+
+# KOVALARIN TAM KUMESI VE RAPOR SIRASI - prosaya bir SAYI yerine bu demet
+# yazilir. Bir `FillChance` uyesi eklenip buraya yazilmazsa test duser ve
+# o kova hicbir raporda gorunmezdi.
+FILL_CHANCES = (
+    FillChance.AT_LEVEL,
+    FillChance.LEVEL_CROSSED,
+    FillChance.NOT_COMPETITIVE,
+    FillChance.WRONG_SIDE_FLOW,
+    FillChance.NO_FLOW,
+)
+
+
+@dataclass(frozen=True)
+class OrderFillChance:
+    """Tek bir emrin dolum SANSI - siniflama ve onu ureten iki olcu.
+
+    `crossed_shares` yalnizca `LEVEL_CROSSED`ta anlamlidir: seviyemizin
+    ICINDEN gecen toplam hisse, yani gercekte doldurulabilecegimiz
+    buyukluk. `nearest_gap` yalnizca `NOT_COMPETITIVE`te: bizi
+    doldurabilecek yondeki EN YAKIN baskinin fiyat uzakligi (dolar).
+    Ikisi de olculemedigi kovalarda sifir/None durur ve rapor hangi
+    kovadan geldigini yazar - "0 hisse asildi" ile "bu kova asilma
+    olcmez" ayni sayiyla gosterilemez.
+    """
+    market_id: str
+    token_id: str
+    side: str
+    price: float
+    chance: str
+    crossed_shares: float
+    nearest_gap: float | None
+
+
+def fill_chance_counts(
+    chances: Sequence[OrderFillChance]
+) -> dict[str, int]:
+    """Kova -> emir sayisi. HER kova doner, BOS OLANLAR DA.
+
+    Bos kovanin atlanmasi, raporu okuyan icin en degerli bilgiyi silerdi:
+    olculen arsivde `AT_LEVEL` (motorun dolum icin aradigi TEK durum)
+    455 emrin SIFIRINDA olusmustu ve o sifir, kuralin fiilen BAGLAYICI
+    oldugunun kanitiydi.
+    """
+    counts = {str(name): 0 for name in FILL_CHANCES}
+    for chance in chances:
+        # Taninmayan bir kova SESSIZCE dusmez; `n`lerin toplami emir
+        # sayisini tutmak zorunda.
+        counts[chance.chance] = counts.get(chance.chance, 0) + 1
+    return counts
+
+
+@dataclass
+class _Flow:
+    """Tek bir emrin onunden gecen akisin biriktirilmis hali."""
+    any_trade: bool = False
+    at_level: bool = False
+    crossed_shares: float = 0.0
+    nearest_gap: float | None = None
+
+
 @dataclass(frozen=True)
 class MakerOrder:
     """Simule edilecek maker emri. GONDERILMEZ, yalnizca yeniden kurulur."""
@@ -272,6 +368,13 @@ class ShadowResult:
     fill_rate: float | None
     adverse_selection_bps: float | None
     adverse_marks_missing: int
+    # EMIR BASINA DOLUM SANSI - `fill_rate`in YANINDA, yerine DEGIL.
+    # `fill_rate=0.000` tek basina "kimse gelmedi" ile "herkes
+    # ustumuzden gecti"yi ayni gosterir; bkz. `FillChance`. Yalnizca
+    # SIMULE EDILEN marketlerin emirleri buraya girer: atlanan bir
+    # marketin emrine hukum vermek, hic bakilmamis bir markete hukum
+    # vermek olurdu.
+    fill_chances: tuple[OrderFillChance, ...] = ()
 
     @property
     def skipped_total(self) -> int:
@@ -302,6 +405,14 @@ class ShadowResult:
             + (f": {skips}" if skips else "")
             + f") emir={self.orders_filled}/{self.orders_placed} dolan "
             f"hisse={self.shares_filled:g}/{self.shares_placed:g}"
+            # SIFIRIN HANGI SIFIR OLDUGU HER ZAMAN YAZILIR, dolum olsa
+            # da olmasa da: bir "kar" kosumunda da emirlerin cogunun
+            # ustunden gecilmis olabilir ve bu, olculen PnL'in hangi alt
+            # kumeden geldigini soyler.
+            + " dolum sansi: "
+            + ", ".join(f"{k}={v}"
+                        for k, v in fill_chance_counts(
+                            self.fill_chances).items())
         )
 
 
@@ -423,6 +534,7 @@ class ShadowEngine:
             seen.add(market_id)
 
         fills: list[ShadowFill] = []
+        chances: list[OrderFillChance] = []
         skipped: dict[str, int] = {}
         markets_simulated = 0
         markets_without_orders = 0
@@ -446,7 +558,7 @@ class ShadowEngine:
                     # sayacina karissaydi "veri yoktu" diye okunurdu.
                     markets_without_orders += 1
                     continue
-                market_fills = self._simulate(market, orders)
+                market_fills, market_chances = self._simulate(market, orders)
             except _SkipMarket as skip:
                 skipped[skip.reason.value] = skipped.get(skip.reason.value, 0) + 1
                 log.warning(
@@ -460,6 +572,7 @@ class ShadowEngine:
             orders_placed += len(orders)
             shares_placed += sum(o.size for o in orders)
             fills.extend(market_fills)
+            chances.extend(market_chances)
             cash, market_fees, market_rebates = self._settle(
                 market, outcome, market_fills)
             gross_pnl += cash
@@ -501,6 +614,7 @@ class ShadowEngine:
             else shares_filled / shares_placed,
             adverse_selection_bps=adverse,
             adverse_marks_missing=marks_missing,
+            fill_chances=tuple(chances),
         )
 
     # ------------------------------------------------------- arsiv okuma
@@ -646,8 +760,15 @@ class ShadowEngine:
 
     def _simulate(
         self, market: Market, orders: Sequence[MakerOrder]
-    ) -> list[ShadowFill]:
-        """Tek bir marketin dolumlari. Yeniden kurulamiyorsa `_SkipMarket`."""
+    ) -> tuple[list[ShadowFill], list[OrderFillChance]]:
+        """Tek marketin dolumlari VE emir basina dolum sansi siniflamasi.
+
+        IKI CIKTI, IKI AYRI SORU: birincisi "ne doldu", ikincisi
+        "dolmadiysa NEDEN dolmadi" (bkz. `FillChance`). Ikinci cikti
+        birincisini hicbir sekilde ETKILEMEZ - siniflama ayri bir
+        biriktiricide toplanir ve dolum dali ona bakmaz. Yeniden
+        kurulamiyorsa `_SkipMarket`.
+        """
         start = min(o.placed_at for o in orders)
         blackout = self._book_blackout_s(start, market.range_end)
         if blackout is not None:
@@ -676,6 +797,10 @@ class ShadowEngine:
         initial_queue = dict(queue)
         remaining = {id(o): float(o.size) for o in orders}
         fills: list[ShadowFill] = []
+        # SINIFLAMA AYRI DEFTERDE. Dolum dali buraya bakmaz ve buradan
+        # hicbir sey okumaz; boylece "gorunurluk ekledik" cumlesi bir
+        # iddia degil, kodun sekli olur.
+        flow = {id(o): _Flow() for o in orders}
 
         rows = self._archive.query_params(
             _TRADES_SQL,
@@ -688,6 +813,11 @@ class ShadowEngine:
                 raise _SkipMarket(
                     SkipReason.BAD_TRADE,
                     f"ts={ts} price={price!r} size={size!r}")
+            for order in orders:
+                if order.token_id != token_id or ts < order.placed_at:
+                    continue
+                self._note_flow(order, taker, trade_price, trade_size,
+                                flow[id(order)])
             for order in orders:
                 if order.token_id != token_id or ts < order.placed_at:
                     continue
@@ -709,7 +839,74 @@ class ShadowEngine:
                     queue_ahead_at_placement=initial_queue[key],
                 ))
                 break
-        return fills
+        return fills, [self._classify(o, flow[id(o)]) for o in orders]
+
+    @staticmethod
+    def _note_flow(
+        order: MakerOrder, taker_side: str, trade_price: float,
+        trade_size: float, flow: _Flow,
+    ) -> None:
+        """Bu islemi emrin dolum sansi defterine isler. DOLUMU ETKILEMEZ.
+
+        `_consumes` ile AYNI YON KURALI (maker alisi taker SATISIYLA,
+        maker satisi taker ALISIYLA dolar) ama fiyat karsilastirmasi
+        GENISTIR: `_consumes` yalnizca TAM seviyeye bakar, burasi
+        seviyenin ICINDEN gecen baskiyi da goruyor. Iki fonksiyonun ayri
+        durmasi bilincli - biri motorun dolum KURALI, oteki o kuralin
+        NEYI ATTIGININ olcusu.
+        """
+        flow.any_trade = True
+        price = float(order.price)
+        if order.side == _SIDE_BUY and taker_side != _SIDE_SELL:
+            return
+        if order.side == _SIDE_SELL and taker_side != _SIDE_BUY:
+            return
+        # Buraya gelen her islem bizi doldurabilecek YONDE.
+        if abs(trade_price - price) <= _PRICE_TOL:
+            flow.at_level = True
+            return
+        # Alis emrinde DAHA DUSUK, satis emrinde DAHA YUKSEK fiyatta
+        # basilan bir islem, fiyat onceligi geregi bizi doldurmus
+        # olmaliydi: seviyemiz ASILDI.
+        crossed = (trade_price < price if order.side == _SIDE_BUY
+                   else trade_price > price)
+        if crossed:
+            flow.crossed_shares += trade_size
+            return
+        gap = abs(trade_price - price)
+        if flow.nearest_gap is None or gap < flow.nearest_gap:
+            flow.nearest_gap = gap
+
+    @staticmethod
+    def _classify(order: MakerOrder, flow: _Flow) -> OrderFillChance:
+        """Emrin dolum sansi kovasi. Oncelik sirasi `FillChance`ta yazili.
+
+        `crossed_shares` ve `nearest_gap` YALNIZCA kendi kovalarinda
+        tasinir: bir `NOT_COMPETITIVE` emri icin "0 hisse asildi"
+        yazmak, asilmanin OLCULDUGUNU ve sifir ciktigini soylerdi - oysa
+        o kovada asilma hic olmadi.
+        """
+        if flow.at_level:
+            chance = FillChance.AT_LEVEL
+        elif flow.crossed_shares > 0.0:
+            chance = FillChance.LEVEL_CROSSED
+        elif flow.nearest_gap is not None:
+            chance = FillChance.NOT_COMPETITIVE
+        elif flow.any_trade:
+            chance = FillChance.WRONG_SIDE_FLOW
+        else:
+            chance = FillChance.NO_FLOW
+        return OrderFillChance(
+            market_id=order.market_id,
+            token_id=order.token_id,
+            side=order.side,
+            price=float(order.price),
+            chance=str(chance),
+            crossed_shares=(flow.crossed_shares
+                            if chance is FillChance.LEVEL_CROSSED else 0.0),
+            nearest_gap=(flow.nearest_gap
+                         if chance is FillChance.NOT_COMPETITIVE else None),
+        )
 
     def _queue_ahead(self, order: MakerOrder) -> float:
         """Emrin onundeki hacim. Okunamiyorsa `_SkipMarket`.
