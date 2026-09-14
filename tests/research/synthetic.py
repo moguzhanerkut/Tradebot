@@ -47,6 +47,10 @@ _RESOLUTION_COLUMNS = ("market_id", "slug", "outcome", "resolved_at", "source")
 T0 = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 
 HORIZON_S = 900
+# Kapinin SAYMADIGI ufuk. Ayni fixture ile kurulabiliyor olmasi onemli:
+# "kapinin bakmadigi ufukta ne oluyor" sorusu ancak iki ufuk AYNI
+# kurulumdan cikarsa karsilastirilabilir.
+SHORT_HORIZON_S = 300
 TWAP_WINDOW_S = 60
 DECISION_LEAD_S = 30.0
 # Karar ani: aralik acilisindan 810 s sonra (= range_end - 60 - 30).
@@ -62,14 +66,18 @@ BASE_PRICE = 65536.0
 WIGGLE = 1e-4          # sigma'yi belirleyen salinim genligi
 LEVEL_MOVE = 0.01      # S = K * (1 +- LEVEL_MOVE)
 
-# Vol penceresi tick'leri: 690..810 s arasi (120 s), varsayilan olarak 10
-# saniyede bir (13 tick). `MarketPlan.vol_tick_step_s` bunu market basina
-# degistirir; salinim genligi adimin KARE KOKUYLE olceklenir, yani
+# Vol penceresi tick'leri: KARAR ANINDAN geriye 120 s, varsayilan olarak
+# 10 saniyede bir (13 tick). `MarketPlan.vol_tick_step_s` bunu market
+# basina degistirir; salinim genligi adimin KARE KOKUYLE olceklenir, yani
 # rastgele yuruyusun kendi olcegiyle. Boylece besleme yogunlugu degisirken
 # GERCEK volatilite sabit kalir - Karar 3'un olcumu tam olarak buna
 # dayanir: sigma yogunlukla degisiyorsa degisen sey piyasa degil AKIS.
+#
+# PENCERE KARAR ANINA BAGLI, `range_start`e DEGIL: sabit bir ofset (690 s)
+# yalnizca 900 s'lik ufukta dogruydu ve kisa ufuklu bir market kurulmaya
+# calisildiginda vol penceresi karar anindan SONRAYA duserdi - yani
+# fixture, olcmek istedigi seyi sessizce kuramazdi.
 VOL_TICK_SPAN_S = 120
-VOL_TICK_START_S = 690
 VOL_TICK_STEP_S = 10
 
 # Acilis penceresi tick'leri: range_start - 45, -30, -15, 0.
@@ -120,17 +128,31 @@ class MarketPlan:
     forward_tick_step_s: float | None = None
     # Ileriye donuk pencerede uygulanan salinim genligi.
     forward_wiggle: float = WIGGLE
+    # Bu marketin ufku. Varsayilan kapinin SAYDIGI ufuk; `SHORT_HORIZON_S`
+    # verilirse market `wrong_horizon` ile filtrelenir ve yalnizca ufuk
+    # TESHISINDE gorunur.
+    horizon_s: int = HORIZON_S
 
 
-def market_for(index: int) -> Market:
-    start = T0 + timedelta(seconds=index * HORIZON_S)
+def market_for(index: int, horizon_s: int = HORIZON_S,
+               start: datetime | None = None) -> Market:
+    """`index` numarali market. `start` verilmezse esit ufuklu dizilim.
+
+    `start` PARAMETRESI, KARISIK UFUKLU ARSIV ICIN: marketler zamanda
+    ardisik dizilir ve iki ufuk kariştiginda `index * HORIZON_S`
+    aritmetigi cakisirdi. Tek ufuklu cagirilarda (mevcut testlerin
+    tamami) sonuc BIREBIR ayni kalir.
+    """
+    if start is None:
+        start = T0 + timedelta(seconds=index * horizon_s)
+    label = f"{horizon_s // 60}m"
     return Market(
         market_id=f"m{index:05d}",
-        slug=f"btc-updown-15m-{index:05d}",
+        slug=f"btc-updown-{label}-{index:05d}",
         asset=ASSET,
-        horizon_s=HORIZON_S,
+        horizon_s=horizon_s,
         range_start=start,
-        range_end=start + timedelta(seconds=HORIZON_S),
+        range_end=start + timedelta(seconds=horizon_s),
         twap_window_s=TWAP_WINDOW_S,
         token_up=f"up{index:05d}",
         token_down=f"dn{index:05d}",
@@ -140,7 +162,13 @@ def market_for(index: int) -> Market:
 
 
 def decision_at(market: Market) -> datetime:
-    return market.range_start + timedelta(seconds=DECISION_OFFSET_S)
+    """Karar ani: `range_end - (TWAP penceresi + karar gecikmesi)`.
+
+    MARKETIN KENDISINDEN turer, modul sabitinden DEGIL: sabit ofset
+    yalnizca tek bir ufukta dogruydu.
+    """
+    return market.range_end - timedelta(
+        seconds=float(market.twap_window_s) + DECISION_LEAD_S)
 
 
 def _spot_level(model: str) -> float:
@@ -166,9 +194,9 @@ def _price_ticks(market: Market, plan: MarketPlan) -> list[PriceTick]:
             f"vol_tick_step_s {VOL_TICK_SPAN_S}'i CIFT sayida esit parcaya "
             f"bolmeli: {step}")
     wiggle = WIGGLE * math.sqrt(step / VOL_TICK_STEP_S)
+    vol_start = decision_at(market) - timedelta(seconds=VOL_TICK_SPAN_S)
     for i in range(VOL_TICK_SPAN_S // step + 1):
-        ts = market.range_start + timedelta(
-            seconds=VOL_TICK_START_S + i * step)
+        ts = vol_start + timedelta(seconds=i * step)
         # Tek indisler yukari sapar, cift indisler taban seviyede durur.
         # SON tick (indis cift) tam `level`'dedir: "coin" durumunda spot
         # ile strike'in BIREBIR esit olmasi buna dayanir.
@@ -275,8 +303,13 @@ def build_archive(tmp_path, plans: list[MarketPlan]) -> Archive:
     archive = Archive(tmp_path, flush_every=100_000)
     market_rows: list[list] = []
     resolution_rows: list[list] = []
+    # MARKETLER ZAMANDA ARDISIK DIZILIR. Tek ufuklu bir listede bu
+    # `T0 + index * HORIZON_S` ile BIREBIR ayni sonucu verir; karisik
+    # ufuklu bir listede ise cakismayi onleyen tek dogru kuraldir.
+    cursor = T0
     for index, plan in enumerate(plans):
-        market = market_for(index)
+        market = market_for(index, plan.horizon_s, cursor)
+        cursor = market.range_end
         market_rows.append([
             market.market_id, market.slug, market.asset, market.horizon_s,
             market.range_start, market.range_end, market.twap_window_s,
@@ -307,6 +340,15 @@ def build_archive(tmp_path, plans: list[MarketPlan]) -> Archive:
     return archive
 
 
-def last_range_end(count: int) -> datetime:
-    """Son marketin bitis ani - `ResearchConfig.now` icin."""
-    return T0 + timedelta(seconds=count * HORIZON_S)
+def last_range_end(count: int,
+                   plans: Sequence[MarketPlan] | None = None) -> datetime:
+    """Son marketin bitis ani - `ResearchConfig.now` icin.
+
+    `plans` verilirse ufuklar TEK TEK toplanir; verilmezse `count` adet
+    varsayilan ufuk varsayilir. Karisik ufuklu bir arsivde sayiyi
+    `count * HORIZON_S` ile hesaplamak `now`i marketlerin ILERISINE
+    tasir ve kapanmis marketler "henuz bitmedi" diye DUSERDI.
+    """
+    if plans is None:
+        return T0 + timedelta(seconds=count * HORIZON_S)
+    return T0 + timedelta(seconds=sum(p.horizon_s for p in plans))

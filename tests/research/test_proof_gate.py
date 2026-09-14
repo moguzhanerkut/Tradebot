@@ -2077,3 +2077,151 @@ def test_the_fill_chance_block_is_not_a_gate_condition(tmp_path):
     assert loud.passed is True
     assert loud.failures == ()
     assert loud.shadow_pnl == report.shadow_pnl
+
+
+# ------------- brief 2: kapinin SAYMADIGI ufuk AYRI bir TESHIS satiri olsun
+
+def test_the_paired_brier_difference_carries_its_own_spread():
+    """ELLE TURETILDI. Gozlem basina eslesmis fark
+    `d_i = (model-y)^2 - (piyasa-y)^2`:
+
+        model 0.9 / piyasa 0.8 / y=1 -> 0.01 - 0.04 = -0.03
+        model 0.2 / piyasa 0.5 / y=0 -> 0.04 - 0.25 = -0.21
+
+    ortalama -0.12; sapmalar +0.09 / -0.09, kareler toplami 0.0162;
+    ornek varyansi 0.0162, s.h. = sqrt(0.0162)/sqrt(2) = 0.09;
+    t = -0.12 / 0.09.
+    """
+    from polybot.research.proof_gate import paired_brier
+
+    rows = [_observation(model_prob=0.9, market_prob=0.8, outcome=1),
+            _observation(model_prob=0.2, market_prob=0.5, outcome=0)]
+    paired = paired_brier(rows)
+    assert paired.n == 2
+    assert paired.edge == pytest.approx(-0.12)
+    assert paired.se == pytest.approx(0.09)
+    assert paired.t == pytest.approx(-0.12 / 0.09)
+
+
+def test_a_paired_difference_needs_two_observations_to_have_a_spread():
+    from polybot.research.proof_gate import paired_brier
+
+    assert paired_brier([]) is None
+    one = paired_brier([_observation(model_prob=0.9, market_prob=0.8,
+                                     outcome=1)])
+    assert one.n == 1 and one.se is None and one.t is None
+
+
+def test_the_report_names_the_horizon_it_counts_and_the_one_it_does_not(
+        tmp_path):
+    """Kapi yalnizca TEK bir ufku sayiyor (`wrong_horizon` ile dusen her
+    market o ufkun disinda). Saymadigi ufuk hakkinda HICBIR SEY
+    SOYLEMEMEK, o ufkun olculemedigi izlenimini verir."""
+    from polybot.research.proof_gate import DIAGNOSTIC_HORIZONS_S
+
+    report = _gate_with_n_markets(tmp_path, n=24)
+    text = report.describe()
+    assert "ufuk teshisi" in text
+    counted = [h for h in report.horizon_diagnostics if h.counted_by_gate]
+    assert len(counted) == 1
+    assert counted[0].horizon_s == 900
+    others = {h.horizon_s for h in report.horizon_diagnostics
+              if not h.counted_by_gate}
+    assert others == set(DIAGNOSTIC_HORIZONS_S)
+    assert "[KAPI SARTI]" in text
+    assert "[TESHIS - KAPI SARTINA GIRMEZ]" in text
+
+
+def test_the_report_says_WHY_only_one_horizon_counts(tmp_path):
+    report = _gate_with_n_markets(tmp_path, n=24)
+    text = report.describe()
+    assert "REQUIRED_MARKETS" in text
+    assert "TEK bir Brier'de TOPLANMAZ" in text
+
+
+def test_an_empty_diagnostic_horizon_says_so_instead_of_printing_nothing(
+        tmp_path):
+    """Satirin YOKLUGU ile "o ufukta market yok" ayni goruntuyu
+    uretirdi; bu dosyadaki her sayacin kurali ayni."""
+    report = _gate_with_n_markets(tmp_path, n=24)
+    short = next(h for h in report.horizon_diagnostics
+                 if not h.counted_by_gate)
+    assert short.n == 0
+    assert short.markets_seen == 0
+    assert short.paired is None
+    line = next(x for x in report.describe().splitlines()
+                if f"{short.horizon_s} s" in x and "TESHIS" in x)
+    assert "market yok" in line
+
+
+def test_the_uncounted_horizon_is_MEASURED_not_just_dropped(tmp_path):
+    """OLCULEN KUSUR: kapi 5 dakikalik marketleri `wrong_horizon` diye
+    atiyordu ve o ufukta sonuc TARTISMASIZDI (model +0,00946 kaybediyor,
+    t=+5,66, n=2519) - baktigi ufukta ise gurultu (+0,00184, t=+0,61).
+    Kapinin HIC BAKMADIGI yerde en guclu sayi duruyordu.
+
+    BU SATIR KAPI SARTINA GIRMEZ ve 15dk ile AYNI BRIER'DE TOPLANMAZ:
+    iki ayri soru, iki ayri satir.
+    """
+    from tests.research.synthetic import SHORT_HORIZON_S
+
+    long_plans = _plans(24, 0.25, 0.25, None, True)
+    # Kisa ufukta model KASITLI olarak kotu: her market "coin" (0.25)
+    # ama piyasa sonuca 0.1 uzakta (0.01). Fark eslesmis olarak
+    # +0.24 - yani kapinin saymadigi ufukta model KAYBEDIYOR.
+    short_plans = [MarketPlan("coin", "Up" if i % 2 == 0 else "Down",
+                              0.9 if i % 2 == 0 else 0.1,
+                              horizon_s=SHORT_HORIZON_S)
+                   for i in range(12)]
+    plans = long_plans + short_plans
+
+    archive = build_archive(tmp_path, plans)
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(len(plans), plans) + timedelta(seconds=60))))
+    finally:
+        archive.close()
+
+    # KAPININ SAYDIGI SAYI DEGISMEDI: kisa ufuk ornege girmedi.
+    assert report.sample_size == 24
+    assert report.model_brier == pytest.approx(0.25)
+
+    short = next(h for h in report.horizon_diagnostics
+                 if h.horizon_s == SHORT_HORIZON_S)
+    assert short.counted_by_gate is False
+    assert short.n == 12
+    assert short.model_brier == pytest.approx(0.25)
+    assert short.market_brier == pytest.approx(0.01)
+    assert short.paired.edge == pytest.approx(0.24)
+    # AYRI BRIER, AYRI `n`: iki ufuk hicbir yerde toplanmadi.
+    assert short.n + report.sample_size != report.sample_size
+    counted = next(h for h in report.horizon_diagnostics if h.counted_by_gate)
+    assert counted.n == report.sample_size
+    assert counted.model_brier == pytest.approx(report.model_brier)
+
+
+def test_the_horizon_diagnostic_is_not_a_gate_condition(tmp_path):
+    """Kapinin saymadigi ufukta model ne kadar kaybederse kaybetsin
+    `passed` ve `failures` DEGISMEZ."""
+    from tests.research.synthetic import SHORT_HORIZON_S
+
+    long_plans = _plans(600, 0.18, 0.20, 15.0, True)
+    short_plans = [MarketPlan("coin", "Up" if i % 2 == 0 else "Down",
+                              0.9 if i % 2 == 0 else 0.1,
+                              horizon_s=SHORT_HORIZON_S)
+                   for i in range(8)]
+    plans = long_plans + short_plans
+    archive = build_archive(tmp_path, plans)
+    try:
+        report = run_proof_gate(archive, GateConfig(research=ResearchConfig(
+            now=last_range_end(len(plans), plans) + timedelta(seconds=60))))
+    finally:
+        archive.close()
+
+    short = next(h for h in report.horizon_diagnostics
+                 if h.horizon_s == SHORT_HORIZON_S)
+    assert short.n == 8
+    assert short.paired.edge > 0.0        # model o ufukta KAYBEDIYOR
+    assert report.passed is True
+    assert report.failures == ()
+    assert not any("ufuk" in r for r in report.reasons)

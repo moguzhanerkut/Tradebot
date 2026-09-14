@@ -36,7 +36,7 @@ import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -401,6 +401,114 @@ def confidence_ratio(obs: Observation) -> float:
         # Ikisi de kesinse oran 1: "esit derecede emin".
         return math.inf if market_tail > 0.0 else 1.0
     return market_tail / model_tail
+
+
+# --- KAPININ SAYMADIGI UFUKLAR ------------------------------------------
+#
+# Kapi TEK bir ufku sayar (`ResearchConfig.horizon_s`); disindaki her
+# market `wrong_horizon` ile FILTRELENIR. Filtre dogru - ama filtrelenen
+# ufuk hakkinda HICBIR SEY SOYLEMEMEK, o ufkun OLCULEMEDIGI izlenimini
+# verir.
+#
+# OLCULEN KUSUR: kapi 2948 adet 5 dakikalik marketi `wrong_horizon` diye
+# atiyordu ve tam orada raporun en guclu sayisi duruyordu -
+#
+#     5 dakika   model +0.00946 kaybediyor   t=+5.66   n=2519
+#     15 dakika  model +0.00184 kaybediyor   t=+0.61   n= 779
+#
+# yani kapinin HIC BAKMADIGI ufukta sonuc tartismasiz, baktigi ufukta
+# gurultu. Kapi "yetersiz veri" diye kapandi ve okuyan, modelin
+# olculebilir bicimde piyasadan kotu oldugunu hicbir yerden goremedi.
+#
+# BU BIR KAPI SARTI DEGIL VE OLMAMALI - ve gerekce iki katli:
+#   (a) Spec Bolum 8'in 2. sarti 15 dakikalik marketi ADLANDIRIYOR ve
+#       `REQUIRED_MARKETS` o ufkun buyuklugune gore secildi;
+#   (b) iki ufkun gozlemleri TEK bir Brier'de TOPLANAMAZ - farkli
+#       ufuklarda hem modelin hem piyasanin belirsizligi farklidir ve
+#       birlesik sayi iki soruya birden cevap verirdi.
+# Bu yuzden teshis AYRI SATIRDA durur ve hicbir yerde toplanmaz.
+DIAGNOSTIC_HORIZONS_S = (300,)
+
+
+@dataclass(frozen=True)
+class PairedBrier:
+    """Gozlem basina ESLESMIS Brier farki ve onun KENDI sacilimi.
+
+        d_i  = (model_i - y_i)^2 - (piyasa_i - y_i)^2
+        edge = ortalama(d_i),   se = sd(d_i) / sqrt(n)
+
+    `edge`, iki Brier'in farkiyla AYNI SAYIDIR - ayri bir soru degil,
+    ayni sorunun yaninda duran sacilimdir. ESLESMIS olmasi zorunlu: iki
+    Brier ayri ayri hesaplanip cikarilsaydi fark yine ayni cikardi ama
+    sacilimi olcmenin yolu kalmazdi, cunku iki skor AYNI sonuclar
+    uzerinde duruyor.
+
+    `se` `n < 2`de `None` - 0.0 DEGIL (bkz. `ConfidenceGap.se`).
+    """
+    n: int
+    edge: float
+    se: float | None
+
+    @property
+    def t(self) -> float | None:
+        if self.se is None or self.se <= 0.0:
+            return None
+        return self.edge / self.se
+
+
+def paired_brier(
+    observations: Sequence[Observation]
+) -> PairedBrier | None:
+    """Gozlemlerden eslesmis Brier farki. Gozlem yoksa None.
+
+    ISARET: POZITIF = model piyasaya KAYBEDIYOR.
+    """
+    if not observations:
+        return None
+    diffs = [(o.model_prob - o.outcome) ** 2
+             - (o.market_prob - o.outcome) ** 2
+             for o in observations]
+    n = len(diffs)
+    mean = sum(diffs) / n
+    se = (None if n < 2 else
+          math.sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1) / n))
+    return PairedBrier(n=n, edge=mean, se=se)
+
+
+@dataclass(frozen=True)
+class HorizonDiagnostic:
+    """Tek bir ufkun olculmus hali - KAPI SARTINA GIRIP GIRMEDIGIYLE.
+
+    `counted_by_gate` bu satirin dort sartin icinde mi disinda mi
+    oldugunu soyler ve ayni tabloda iki tur satir bulunmasinin TEK
+    guvencesi odur: etiketsiz durduklarinda okuyan ikisini de "kapi
+    olctu" diye okur.
+    """
+    horizon_s: int
+    counted_by_gate: bool
+    markets_seen: int
+    n: int
+    coverage: float | None
+    model_brier: float | None
+    market_brier: float | None
+    paired: PairedBrier | None
+
+
+def horizon_diagnostic(
+    horizon_s: int, counted_by_gate: bool, obs_set: ObservationSet
+) -> HorizonDiagnostic:
+    """Bir gozlem kumesini tek bir ufuk satirina indirger."""
+    rows = obs_set.observations
+    return HorizonDiagnostic(
+        horizon_s=horizon_s,
+        counted_by_gate=counted_by_gate,
+        markets_seen=obs_set.markets_seen,
+        n=len(rows),
+        coverage=obs_set.coverage,
+        model_brier=obs_set.model_brier(),
+        market_brier=obs_set.market_brier(),
+        paired=paired_brier(rows),
+    )
 
 
 # --- KAPININ VARSAYDIGI EKSENLER ----------------------------------------
@@ -983,6 +1091,10 @@ class ProofGateReport:
     # gecti"yi ayni gosterir; bu alan sifirin HANGI sifir oldugunu
     # tasir. KAPI SARTINA GIRMEZ ve dolum modelini DEGISTIRMEZ.
     shadow_fill_chances: tuple[OrderFillChance, ...] = ()
+    # UFUK TESHISI: kapinin SAYDIGI ufuk ve `DIAGNOSTIC_HORIZONS_S`teki
+    # her ufuk, AYRI satirlar halinde. Yalnizca `counted_by_gate=True`
+    # olan satir dort sarta girer; otekiler hicbir yerde TOPLANMAZ.
+    horizon_diagnostics: tuple[HorizonDiagnostic, ...] = ()
 
     @property
     def excluded_total(self) -> int:
@@ -1312,6 +1424,67 @@ class ProofGateReport:
                 f"(oran n={len(ratios)}/{total}, en dusuk {ratios[0]:.3f}, "
                 f"en yuksek {ratios[-1]:.3f}). " + tail)
 
+    def _horizon_lines(self) -> list[str]:
+        """Kapinin SAYDIGI ve SAYMADIGI ufuklar YAN YANA, etiketleriyle.
+
+        HER ZAMAN BASILIR. Saymadigi ufuk hakkinda hicbir sey
+        soylemeyen bir rapor, o ufkun OLCULEMEDIGI izlenimini verir -
+        oysa olculebiliyordu ve olculdugunde raporun EN GUCLU sayisi
+        oradan cikti.
+
+        IKI SATIR HICBIR YERDE TOPLANMAZ (bkz. `DIAGNOSTIC_HORIZONS_S`):
+        farkli ufuklarda hem modelin hem piyasanin belirsizligi
+        farklidir ve birlesik bir Brier iki soruya birden cevap verirdi.
+        """
+        lines = ["ufuk teshisi - kapinin SAYDIGI ve SAYMADIGI ufuklar "
+                 "YAN YANA:"]
+        if not self.horizon_diagnostics:
+            lines.append("    ufuk olculmedi")
+        for row in self.horizon_diagnostics:
+            tag = ("[KAPI SARTI]" if row.counted_by_gate
+                   else "[TESHIS - KAPI SARTINA GIRMEZ]")
+            if row.n == 0:
+                lines.append(
+                    f"    {row.horizon_s} s {tag}: bu ufukta olculebilir "
+                    f"market yok (tamamlanmis {row.markets_seen})")
+                continue
+            coverage = ("olculemedi" if row.coverage is None
+                        else f"{row.coverage:.1%}")
+            model = ("yok" if row.model_brier is None
+                     else f"{row.model_brier:.5f}")
+            market = ("yok" if row.market_brier is None
+                      else f"{row.market_brier:.5f}")
+            if row.paired is None:
+                paired = "eslesmis fark olculemedi"
+            elif row.paired.se is None:
+                paired = (f"eslesmis fark={row.paired.edge:+.5f} "
+                          f"s.h.=olculemedi (n<2) t=olculemedi (n<2)")
+            elif row.paired.t is None:
+                paired = (f"eslesmis fark={row.paired.edge:+.5f} "
+                          f"s.h.={row.paired.se:.5f} t=olculemedi "
+                          f"(sacilim TAM SIFIR)")
+            else:
+                paired = (f"eslesmis fark={row.paired.edge:+.5f} "
+                          f"s.h.={row.paired.se:.5f} "
+                          f"t={row.paired.t:+.2f}")
+            lines.append(
+                f"    {row.horizon_s} s {tag}: tamamlanmis "
+                f"{row.markets_seen}, n={row.n}, kapsama {coverage}, "
+                f"model={model} piyasa={market}, {paired}")
+        lines.append(
+            "    POZITIF eslesmis fark = model piyasaya KAYBEDIYOR. "
+            "Satirlar AYRI SORULARDIR ve TEK bir Brier'de TOPLANMAZ: "
+            "farkli ufukta hem modelin hem piyasanin belirsizligi "
+            "farklidir.")
+        lines.append(
+            "    SART NEDEN TEK UFKU SAYIYOR: spec Bolum 8'in 2. sarti 15 "
+            "dakikalik marketi ADLANDIRIYOR ve REQUIRED_MARKETS o ufkun "
+            "buyuklugune gore secildi. TESHIS satirlarinda aday "
+            "(konvansiyon + vol yari omru) SAYILAN ufkun walk-forward'undan "
+            "gelir; ayri bir secim YAPILMAZ - yapilsaydi satir bir teshis "
+            "degil ikinci bir model secimi olurdu.")
+        return lines
+
     def _fill_chance_lines(self) -> list[str]:
         """`dolum orani`nin SIFIRI HANGI SIFIR - kova kova.
 
@@ -1446,6 +1619,10 @@ class ProofGateReport:
         # biri kapinin NEYI SINAMADIGINI hic gormezdi - ve gormesi
         # gereken tam olarak o kisi.
         lines += self._axis_lines()
+        # UFUK TESHISI EKSEN BLOGUNUN HEMEN ALTINDA: ikisi de "kapi neyi
+        # SINAMADI" sorusunu cevapliyor ve ufuk, eksen listesindeki
+        # `AXIS_HORIZON`in olculmus karsiligi.
+        lines += self._horizon_lines()
         lines += [
             f"ornek buyuklugu : {self.sample_size} / {self.required_markets} market",
             f"tamamlanmis     : {self.markets_completed} market"
@@ -1896,6 +2073,7 @@ def _live_module_thresholds() -> dict[str, object]:
             MODEL_CONFIDENCE_RATIO_ALARM,
         "proof_gate.CONFIDENCE_GAP_ALARM": CONFIDENCE_GAP_ALARM,
     "proof_gate.AXIS_VALUE_SAMPLE": AXIS_VALUE_SAMPLE,
+    "proof_gate.DIAGNOSTIC_HORIZONS_S": DIAGNOSTIC_HORIZONS_S,
         "calibration.CLOB_PRICE_TICK": calibration.CLOB_PRICE_TICK,
         "calibration.DEFAULT_HORIZON_S": calibration.DEFAULT_HORIZON_S,
         "calibration.DEFAULT_DECISION_LEAD_S":
@@ -1975,6 +2153,10 @@ _CERTIFIED_MODULE_THRESHOLDS: Mapping[str, object] = MappingProxyType({
     # gercekten varye etmis bir eksenin degerleri raporda gorunmez olur;
     # aralik yine yazilir ama dagilim kaybolur.
     "proof_gate.AXIS_VALUE_SAMPLE": 8,
+    # Kapinin SAYMADIGI ama OLCTUGU ufuklar. Bosaltilirsa rapor yeniden
+    # yalnizca kendi ufkunu gorur ve `wrong_horizon` ile atilan her sey
+    # sessizlesir - bu satirin var olma sebebinin tam tersi.
+    "proof_gate.DIAGNOSTIC_HORIZONS_S": (300,),
     "calibration.CLOB_PRICE_TICK": 0.001,
     "calibration.DEFAULT_HORIZON_S": 900,
     "calibration.DEFAULT_DECISION_LEAD_S": 30.0,
@@ -2219,6 +2401,28 @@ def run_proof_gate(
     twap_windows = {m.market_id: float(m.twap_window_s or 0)
                     for m in data.markets}
 
+    # UFUK TESHISI. Ilk satir kapinin KENDI ufku (dort sarta giren
+    # sayilarla BIREBIR ayni gozlem kumesi); geri kalanlar kapinin
+    # `wrong_horizon` ile attigi ufuklar.
+    #
+    # ADAY YENIDEN SECILMEZ: `selected` sayilan ufkun walk-forward'undan
+    # gelir ve teshis ufuklarinda AYNEN kullanilir. Her ufuk icin ayri
+    # bir secim yapilsaydi satir bir TESHIS olmaktan cikar, ikinci bir
+    # model secimi olurdu - ve iki satir artik ayni modeli
+    # karsilastirmazdi.
+    horizons = [horizon_diagnostic(rc.horizon_s, True, obs_set)]
+    for other in DIAGNOSTIC_HORIZONS_S:
+        if other == rc.horizon_s:
+            # Kapinin ufku teshis listesinde de duruyorsa IKI KEZ
+            # basilmaz: ayni sayi iki satirda, biri "[KAPI SARTI]"
+            # oteki "[TESHIS]" etiketiyle gorunurdu.
+            continue
+        other_rc = replace(rc, horizon_s=other)
+        other_data = load_research_data(archive, other_rc)
+        horizons.append(horizon_diagnostic(
+            other, False,
+            observations_for(other_data, selected, other_rc)))
+
     orders = build_orders(observations, config)
     engine = ShadowEngine(archive, category=config.category)
     shadow: ShadowResult = engine.replay(
@@ -2388,6 +2592,7 @@ def run_proof_gate(
         # (bkz. `calibration.Observation`); ayni okumadaki `markets`
         # satirlarindan verilir - ikinci bir arsiv okumasi DEGIL.
         axis_coverage=axis_coverage(observations, twap_windows),
+        horizon_diagnostics=tuple(horizons),
         per_convention=MappingProxyType({
             name: (s.model_brier(), s.market_brier())
             for name, s in by_convention.items()
